@@ -1,0 +1,423 @@
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+import config
+from train.metrics import hierarchical_accuracy
+
+
+def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts, subtype_weight=1.0):
+    # Level 1: Classify lineage
+    lineage_loss = F.cross_entropy(outputs["lineage"], lineage_targets)
+    subtype_loss = 0.0
+
+    # Level 2: Use GROUND TRUTH lineage for training (teacher forcing)
+    # This ensures subtype targets are valid for the selected head
+    for lineage_idx in range(len(subtype_counts)):
+        mask = lineage_targets == lineage_idx
+        if mask.sum() == 0:
+            continue
+
+        head_name = f"lineage_{lineage_idx}"
+        logits = outputs["subtype_logits"][head_name][mask]
+        target = subtype_targets[mask]
+        subtype_loss = subtype_loss + F.cross_entropy(logits, target)
+
+    return lineage_loss + subtype_weight * subtype_loss
+
+
+def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):
+    total_steps = epochs * len(train_loader)
+    warmup_steps = max(1, int(total_steps * warmup_ratio))
+
+    def lr_lambda(current_step: int):
+        if current_step < warmup_steps:
+            return float(current_step) / float(max(1, warmup_steps))
+        progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _save_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoch, history, best_loss, prefix="checkpoint"):
+    print(f"Saving checkpoint for epoch {epoch} to {checkpoint_dir}...", flush=True)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = {
+        "epoch": epoch,
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "scheduler_state": scheduler.state_dict(),
+        "history": history,
+        "best_loss": best_loss,
+    }
+    path_epoch = checkpoint_dir / f"{prefix}_epoch{epoch}.pt"
+    torch.save(checkpoint, path_epoch)
+    torch.save(checkpoint, checkpoint_dir / "last_checkpoint.pt")
+    print(f"Saved checkpoint {path_epoch}", flush=True)
+    return path_epoch
+
+
+def _resolve_checkpoint_path(checkpoint_path: Path) -> Path:
+    if checkpoint_path.exists():
+        return checkpoint_path
+
+    alt_names = [
+        checkpoint_path.name.replace("checkpoint_epoch_", "checkpoint_epoch"),
+        checkpoint_path.name.replace("checkpoint_epoch", "checkpoint_epoch_"),
+        checkpoint_path.name.replace("checkpoint-epoch", "checkpoint_epoch"),
+        checkpoint_path.name.replace("checkpoint_epoch", "checkpoint-epoch"),
+    ]
+    for alt_name in alt_names:
+        alt_path = checkpoint_path.with_name(alt_name)
+        if alt_path.exists():
+            return alt_path
+
+    if checkpoint_path.is_dir():
+        candidates = sorted(checkpoint_path.glob("*.pt"))
+        if candidates:
+            return candidates[-1]
+
+    parent = checkpoint_path.parent
+    if parent.exists():
+        stem = checkpoint_path.stem
+        candidates = sorted(parent.glob(f"*{stem}*.pt"))
+        if candidates:
+            return candidates[-1]
+
+    available = []
+    if parent.exists():
+        available = [p.name for p in parent.glob("*.pt")]
+
+    raise FileNotFoundError(
+        f"Checkpoint not found: {checkpoint_path}. "
+        f"Existing .pt files in {parent}: {available}"
+    )
+
+
+def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
+    checkpoint_path = _resolve_checkpoint_path(checkpoint_path)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    model.load_state_dict(checkpoint["model_state"])
+    optimizer.load_state_dict(checkpoint["optimizer_state"])
+    scheduler.load_state_dict(checkpoint["scheduler_state"])
+    return checkpoint
+
+
+def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts, subtype_weight=1.0):
+    print("Starting train_epoch...", flush=True)
+    model.train()
+    running_loss = 0.0
+    lineage_correct = 0
+    subtype_correct = 0
+    total = 0
+    start_time = time.time()
+
+    for step, (images, lineage_targets, subtype_targets) in enumerate(loader, start=1):
+        images = images.to(device)
+        lineage_targets = lineage_targets.to(device)
+        subtype_targets = subtype_targets.to(device)
+
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts, subtype_weight)
+        loss.backward()
+        optimizer.step()
+        scheduler.step()
+
+        running_loss += loss.item() * images.size(0)
+
+        lineage_preds = outputs["lineage"].argmax(dim=1)
+        lineage_correct += (lineage_preds == lineage_targets).sum().item()
+
+        lineage_pred_np = lineage_preds.cpu().numpy()
+        subtype_pred_list = []
+        for i in range(images.size(0)):
+            head = f"lineage_{lineage_pred_np[i]}"
+            subtype_pred_list.append(int(outputs["subtype_logits"][head][i].argmax()))
+        subtype_preds = torch.tensor(subtype_pred_list, device=device)
+        subtype_correct += (subtype_preds == subtype_targets).sum().item()
+
+        total += images.size(0)
+
+        if step % 10 == 0 or step == len(loader):
+            lr = optimizer.param_groups[0]["lr"]
+            elapsed = time.time() - start_time
+            lin_acc = lineage_correct / total
+            sub_acc = subtype_correct / total
+            print(f"  train batch {step}/{len(loader)} | loss={loss.item():.4f} | lineage_acc={lin_acc:.4f} | subtype_acc={sub_acc:.4f} | lr={lr:.2e} | elapsed={elapsed:.1f}s", flush=True)
+
+    total_time = time.time() - start_time
+    print(f"Finished train_epoch in {total_time:.1f}s", flush=True)
+    return running_loss / len(loader.dataset)
+
+
+def eval_epoch(model, loader, device, subtype_counts):
+    print("Starting eval_epoch...", flush=True)
+    model.eval()
+    running_loss = 0.0
+    lineage_correct = 0
+    subtype_correct = 0
+    start_time = time.time()
+
+    with torch.no_grad():
+        for step, (images, lineage_targets, subtype_targets) in enumerate(loader, start=1):
+            images = images.to(device)
+            lineage_targets = lineage_targets.to(device)
+            subtype_targets = subtype_targets.to(device)
+
+            outputs = model(images)
+            loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts)
+            running_loss += loss.item() * images.size(0)
+
+            batch_results = hierarchical_accuracy(outputs, lineage_targets, subtype_targets)
+            lineage_correct += batch_results["lineage_correct"]
+            subtype_correct += batch_results["subtype_correct"]
+
+            if step % 10 == 0 or step == len(loader):
+                elapsed = time.time() - start_time
+                batch_lineage_acc = batch_results["lineage_correct"] / images.size(0)
+                batch_subtype_acc = batch_results["subtype_correct"] / images.size(0)
+                print(f"  eval batch {step}/{len(loader)} | loss={loss.item():.4f} | lineage_acc={batch_lineage_acc:.4f} | subtype_acc={batch_subtype_acc:.4f} | elapsed={elapsed:.1f}s", flush=True)
+
+    total = len(loader.dataset)
+    total_time = time.time() - start_time
+    print(f"Finished eval_epoch in {total_time:.1f}s", flush=True)
+    return {
+        "loss": running_loss / total,
+        "lineage_acc": lineage_correct / total,
+        "subtype_acc": subtype_correct / total,
+    }
+
+
+def train_model(
+    model,
+    train_loader,
+    val_loader,
+    device,
+    epochs=10,
+    lr=2e-4,
+    warmup_ratio=0.1,
+    checkpoint_dir=None,
+    resume_path=None,
+    subtype_counts=None,
+):
+    checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    subtype_counts = subtype_counts or [len(config.SUBTYPE_MAP[lineage]) for lineage in config.LINEAGES]
+    scheduler = _build_scheduler(optimizer, train_loader, epochs, warmup_ratio)
+
+    history = []
+    best_loss = float("inf")
+    start_epoch = 1
+
+    if resume_path is not None:
+        checkpoint = _load_checkpoint(resume_path, model, optimizer, scheduler)
+        history = checkpoint.get("history", [])
+        best_loss = checkpoint.get("best_loss", best_loss)
+        start_epoch = checkpoint.get("epoch", 0) + 1
+        print(f"Resuming from epoch {start_epoch}")
+
+    for epoch in range(start_epoch, epochs + 1):
+        start_time = time.time()
+        train_loss = train_epoch(model, train_loader, optimizer, scheduler, device, subtype_counts)
+        val_metrics = eval_epoch(model, val_loader, device, subtype_counts)
+        elapsed = time.time() - start_time
+
+        print(
+            f"Epoch {epoch}/{epochs} | "
+            f"train_loss={train_loss:.4f} | "
+            f"val_loss={val_metrics['loss']:.4f} | "
+            f"lineage_acc={val_metrics['lineage_acc']:.4f} | "
+            f"subtype_acc={val_metrics['subtype_acc']:.4f} | "
+            f"time={elapsed:.1f}s"
+        )
+
+        history.append({"epoch": epoch, **val_metrics, "train_loss": train_loss})
+        print(f"Saving checkpoint for epoch {epoch}...", flush=True)
+        saved_path = _save_checkpoint(checkpoint_dir, model, optimizer, scheduler, epoch, history, best_loss, prefix="checkpoint")
+        print(f"Checkpoint saved: {saved_path}", flush=True)
+
+        if val_metrics["loss"] < best_loss:
+            best_loss = val_metrics["loss"]
+            best_path = checkpoint_dir / "best_checkpoint.pt"
+            print(f"Saving best checkpoint to {best_path}", flush=True)
+            torch.save({
+                "epoch": epoch,
+                "model_state": model.state_dict(),
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "history": history,
+                "best_loss": best_loss,
+            }, best_path)
+            print(f"Best checkpoint saved: {best_path}", flush=True)
+
+        # Dynamic hyperparameter adjustment
+        adjust_hyperparameters_dynamically(optimizer, scheduler, history, epoch)
+
+    # Final analysis and suggestions
+    current_lr = optimizer.param_groups[0]['lr']
+    current_batch_size = train_loader.batch_size
+    analyze_training_and_suggest_hyperparameters(history, train_loader, val_loader, current_lr, current_batch_size)
+
+    return model, history
+
+
+def adjust_hyperparameters_dynamically(optimizer, scheduler, history, epoch, min_lr=1e-6, max_lr=1e-2):
+    """
+    Dynamically adjust hyperparameters based on training progress.
+    """
+    if len(history) < 2:
+        return  # Need at least 2 epochs to detect trends
+
+    current_lr = optimizer.param_groups[0]['lr']
+    recent_losses = [h['loss'] for h in history[-3:]]  # Last 3 validation losses
+    recent_train_losses = [h['train_loss'] for h in history[-3:]]
+
+    # Check for overfitting (train loss much lower than val loss)
+    if len(recent_train_losses) >= 2 and len(recent_losses) >= 2:
+        avg_train_loss = np.mean(recent_train_losses)
+        avg_val_loss = np.mean(recent_losses)
+        if avg_train_loss < avg_val_loss * 0.7:  # Overfitting detected
+            print(f"  Overfitting detected (train_loss={avg_train_loss:.4f}, val_loss={avg_val_loss:.4f})")
+            # Reduce learning rate to prevent further overfitting
+            new_lr = max(current_lr * 0.8, min_lr)
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = new_lr
+            print(f"  Reduced learning rate to {new_lr:.2e}")
+
+    # Check for slow convergence (loss not decreasing)
+    if len(recent_losses) >= 3:
+        if recent_losses[-1] > recent_losses[-2] > recent_losses[-3]:
+            print(f"  Loss increasing - reducing learning rate")
+            new_lr = max(current_lr * 0.5, min_lr)
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = new_lr
+            print(f"  Reduced learning rate to {new_lr:.2e}")
+        elif np.std(recent_losses) < 0.01 and recent_losses[-1] > 0.1:  # Stable but high loss
+            print(f"  Training stable but loss high - increasing learning rate slightly")
+            new_lr = min(current_lr * 1.2, max_lr)
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = new_lr
+            print(f"  Increased learning rate to {new_lr:.2e}")
+
+    # Check for very slow learning
+    if len(history) >= 5:
+        early_loss = history[0]['loss']
+        current_loss = history[-1]['loss']
+        improvement = (early_loss - current_loss) / early_loss
+        if improvement < 0.1 and epoch > 5:  # Less than 10% improvement after 5 epochs
+            print(f"  Slow convergence detected ({improvement:.1%} improvement) - boosting learning rate")
+            new_lr = min(current_lr * 1.5, max_lr)
+            for param_group in optimizer.param_groups:
+                param_group['lr'] = new_lr
+            print(f"  Increased learning rate to {new_lr:.2e}")
+
+
+def analyze_training_and_suggest_hyperparameters(history, train_loader, val_loader, current_lr, current_batch_size):
+    """
+    Analyze training history and provide hyperparameter tuning suggestions.
+    """
+    if len(history) < 5:
+        print("Not enough training history for analysis. Need at least 5 epochs.")
+        return
+
+    # Extract metrics
+    train_losses = [h['train_loss'] for h in history]
+    val_losses = [h['loss'] for h in history]
+    val_lineage_accs = [h['lineage_acc'] for h in history]
+    val_subtype_accs = [h['subtype_acc'] for h in history]
+
+    # Calculate trends
+    recent_train_loss = np.mean(train_losses[-3:])
+    recent_val_loss = np.mean(val_losses[-3:])
+    initial_train_loss = np.mean(train_losses[:3])
+    initial_val_loss = np.mean(val_losses[:3])
+
+    final_lineage_acc = val_lineage_accs[-1]
+    final_subtype_acc = val_subtype_accs[-1]
+
+    # Overfitting indicators
+    overfitting = recent_train_loss < recent_val_loss * 0.8  # Train loss much lower than val loss
+
+    # Convergence indicators
+    loss_decreasing = val_losses[-1] < val_losses[0] * 0.9
+    slow_convergence = np.std(val_losses[-5:]) < 0.01  # Very stable but not improving
+
+    # Accuracy indicators
+    good_lineage_acc = final_lineage_acc > 0.85
+    good_subtype_acc = final_subtype_acc > 0.75
+
+    print("\n" + "="*60)
+    print("HYPERPARAMETER TUNING ANALYSIS & SUGGESTIONS")
+    print("="*60)
+
+    suggestions = []
+
+    # Batch size analysis
+    if len(train_loader) < 50:  # Few batches per epoch
+        suggestions.append("Batch size too large - consider reducing batch_size (e.g., from {} to {}) for more gradient updates per epoch".format(
+            current_batch_size, max(8, current_batch_size // 2)))
+    elif len(train_loader) > 500:  # Too many batches
+        suggestions.append("Batch size too small - consider increasing batch_size (e.g., from {} to {}) for faster training".format(
+            current_batch_size, min(128, current_batch_size * 2)))
+
+    # Learning rate analysis
+    if not loss_decreasing and final_lineage_acc < 0.7:
+        suggestions.append("Learning rate too low - try increasing lr (e.g., from {:.0e} to {:.0e})".format(
+            current_lr, current_lr * 2))
+    elif slow_convergence and final_lineage_acc > 0.8:
+        suggestions.append("Learning rate too high - try decreasing lr (e.g., from {:.0e} to {:.0e}) for better convergence".format(
+            current_lr, current_lr * 0.5))
+
+    # Overfitting analysis
+    if overfitting:
+        suggestions.append("Overfitting detected - try increasing dropout, adding data augmentation, or using weight decay")
+        suggestions.append("Consider early stopping or reducing model complexity")
+
+    # Underfitting analysis
+    if final_lineage_acc < 0.6 and final_subtype_acc < 0.5:
+        suggestions.append("Underfitting detected - try increasing model capacity or training longer")
+        suggestions.append("Consider using a different backbone (e.g., switch from mobilenet to resnet)")
+
+    # Subtype performance
+    if final_lineage_acc > 0.8 and final_subtype_acc < 0.6:
+        suggestions.append("Good lineage accuracy but poor subtype - focus on subtype head training")
+        suggestions.append("Try increasing subtype_weight in loss function or using separate learning rates")
+
+    # Training stability
+    loss_variance = np.var(val_losses)
+    if loss_variance > 0.1:
+        suggestions.append("Unstable training - try reducing learning rate or using gradient clipping")
+    elif loss_variance < 0.001 and not good_subtype_acc:
+        suggestions.append("Training too stable but not converging - try increasing learning rate or adding noise")
+
+    # Epoch analysis
+    if len(history) >= 10 and val_losses[-1] > val_losses[-5]:
+        suggestions.append("Validation loss increasing - consider early stopping or learning rate scheduling")
+
+    # Performance-based suggestions
+    if good_lineage_acc and good_subtype_acc:
+        print("✓ Excellent performance achieved!")
+        suggestions.append("Model performing well - consider fine-tuning with smaller learning rate")
+    elif good_lineage_acc:
+        print("✓ Good lineage performance, focus on subtype improvement")
+    else:
+        print("⚠ Performance needs improvement")
+
+    print(f"\nFinal Metrics: Lineage Acc={final_lineage_acc:.4f}, Subtype Acc={final_subtype_acc:.4f}")
+    print(f"Training Trend: Loss decreased {((initial_val_loss - recent_val_loss) / initial_val_loss * 100):+.1f}%")
+
+    if suggestions:
+        print("\nSuggested Improvements:")
+        for i, suggestion in enumerate(suggestions, 1):
+            print(f"{i}. {suggestion}")
+    else:
+        print("\nNo major issues detected. Training parameters seem reasonable.")
+
+    print("="*60)
