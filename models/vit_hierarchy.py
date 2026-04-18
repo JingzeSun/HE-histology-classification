@@ -3,6 +3,31 @@ from torch import nn
 import torchvision.models as models
 
 
+def _make_subtype_head(in_dim: int, num_classes: int) -> nn.Sequential:
+    """
+    Build a per-lineage MLP subtype head.
+    - Small lineages (<=2 classes): dim -> 256 -> num_classes
+    - Larger lineages (>2 classes): dim -> 512 -> 256 -> num_classes  (Dropout 0.3)
+    """
+    if num_classes <= 2:
+        return nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.GELU(),
+            nn.Dropout(p=0.3),
+            nn.Linear(256, num_classes),
+        )
+    else:
+        return nn.Sequential(
+            nn.Linear(in_dim, 512),
+            nn.GELU(),
+            nn.Dropout(p=0.3),
+            nn.Linear(512, 256),
+            nn.GELU(),
+            nn.Dropout(p=0.3),
+            nn.Linear(256, num_classes),
+        )
+
+
 class HierarchicalViT(nn.Module):
     def __init__(self, num_lineages: int, subtype_counts: list):
         super().__init__()
@@ -20,7 +45,7 @@ class HierarchicalViT(nn.Module):
         self.lineage_head = nn.Linear(hidden_dim, num_lineages)
         self.subtype_heads = nn.ModuleDict(
             {
-                f"lineage_{idx}": nn.Linear(hidden_dim, count)
+                f"lineage_{idx}": _make_subtype_head(hidden_dim, count)
                 for idx, count in enumerate(subtype_counts)
             }
         )
