@@ -21,7 +21,7 @@ def parse_args():
     parser.add_argument("--resume", type=str, default=None, help="Path to resume checkpoint.")
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
     parser.add_argument("--output", type=str, default=None, help="Final model output path.")
-    parser.add_argument("--patience", type=int, default=10, help="Early stopping patience (epochs with no val loss improvement).")
+    parser.add_argument("--patience", type=int, default=15, help="Early stopping patience (epochs with no val loss improvement).")
     parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     return parser.parse_args()
