@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 
 import config
 from data_utils import build_loaders
-from evaluation.gradcam import GradCAM, select_target_layer
+from evaluation.gradcam import ScoreCAM, select_target_layer
 from evaluation.metrics import (
     compute_lineage_metrics,
     compute_subtype_metrics,
@@ -256,18 +256,18 @@ def main():
     plt.close(fig_sub)
     print("Saved subtype_per_class.png", flush=True)
 
-    # --- Grad-CAM ---
-    print(f"Generating Grad-CAM ({len(images_for_cam)} images collected)...", flush=True)
+    # --- Score-CAM ---
+    print(f"Generating Score-CAM ({len(images_for_cam)} images collected)...", flush=True)
     if len(images_for_cam) == 0:
         print("  WARNING: no images collected for CAM, skipping.", flush=True)
     else:
         try:
             target_layer = select_target_layer(model, args.model)
-            gradcam = GradCAM(model, target_layer)
+            scorecam = ScoreCAM(model, target_layer)
             saved_cam = 0
             for idx in range(min(args.cam_count, len(images_for_cam))):
                 try:
-                    cam_map, target_class = gradcam(images_for_cam[idx].unsqueeze(0).to(config.DEVICE))
+                    cam_map, target_class = scorecam(images_for_cam[idx].unsqueeze(0).to(config.DEVICE))
                     raw_path = sample_paths[idx]
                     overlay = overlay_cam_on_image(raw_path, cam_map)
                     # Side-by-side: original | CAM overlay
@@ -277,16 +277,16 @@ def main():
                     combined = Image.new("RGB", (orig.width * 2 + 10, orig.height), (255, 255, 255))
                     combined.paste(orig, (0, 0))
                     combined.paste(overlay, (orig.width + 10, 0))
-                    fname = cam_dir / f"gradcam_{args.model}_{idx+1}_{lineages[target_class]}.png"
+                    fname = cam_dir / f"scorecam_{args.model}_{idx+1}_{lineages[target_class]}.png"
                     combined.save(fname)
                     saved_cam += 1
                     print(f"  CAM {idx+1}/{min(args.cam_count, len(images_for_cam))} saved", flush=True)
                 except Exception as cam_err:
                     print(f"  CAM {idx+1} failed: {cam_err}", flush=True)
-            gradcam.release()
-            print(f"Grad-CAM done: {saved_cam} images saved to {cam_dir}", flush=True)
+            scorecam.release()
+            print(f"Score-CAM done: {saved_cam} images saved to {cam_dir}", flush=True)
         except Exception as setup_err:
-            print(f"  GradCAM setup failed: {setup_err}", flush=True)
+            print(f"  ScoreCAM setup failed: {setup_err}", flush=True)
 
     summary_path = output_dir / "evaluation_summary.txt"
     with summary_path.open("w", encoding="utf-8") as fp:
