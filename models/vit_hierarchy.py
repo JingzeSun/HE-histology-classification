@@ -1,0 +1,39 @@
+import torch
+from torch import nn
+import torchvision.models as models
+
+
+class HierarchicalViT(nn.Module):
+    def __init__(self, num_lineages: int, subtype_counts: list):
+        super().__init__()
+        backbone = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_V1)
+        hidden_dim = backbone.hidden_dim
+        backbone.heads = nn.Identity()
+
+        self.backbone = backbone
+        self.projection = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+        )
+
+        self.lineage_head = nn.Linear(hidden_dim, num_lineages)
+        self.subtype_heads = nn.ModuleDict(
+            {
+                f"lineage_{idx}": nn.Linear(hidden_dim, count)
+                for idx, count in enumerate(subtype_counts)
+            }
+        )
+
+    def forward(self, x):
+        features = self.backbone(x)
+        features = self.projection(features)
+        lineage_logits = self.lineage_head(features)
+        subtype_logits = {
+            name: head(features)
+            for name, head in self.subtype_heads.items()
+        }
+        return {
+            "lineage": lineage_logits,
+            "subtype_logits": subtype_logits,
+        }
