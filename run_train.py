@@ -22,12 +22,14 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
     parser.add_argument("--output", type=str, default=None, help="Final model output path.")
     parser.add_argument("--patience", type=int, default=10, help="Early stopping patience (epochs with no val loss improvement).")
+    parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
+    parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    print(f"Starting training: type={args.type} ({'stagewise' if args.type == 0 else 'end-to-end'}), model={args.model}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}", flush=True)
+    print(f"Starting training: type={args.type} ({'stagewise' if args.type == 0 else 'end-to-end'}), model={args.model}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
     if args.type == 0:
@@ -51,6 +53,10 @@ def main():
     model = model.to(config.DEVICE)
     print(f"Model initialized: {args.model}\n", flush=True)
 
+    # Build lineage_weights: [Tumour, Immune, Stromal]
+    # Index 1 = Immune; immune_weight > 1 upweights Immune lineage loss
+    lineage_weights = [1.0, args.immune_weight, 1.0]
+
     model, _ = train_end_to_end(
         model,
         train_loader,
@@ -63,6 +69,8 @@ def main():
         resume_path=Path(args.resume) if args.resume else None,
         subtype_counts=subtype_counts,
         patience=args.patience,
+        subtype_weight=args.subtype_weight,
+        lineage_weights=lineage_weights,
     )
 
     print("Training completed. Saving final weights...", flush=True)
