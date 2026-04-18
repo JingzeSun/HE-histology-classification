@@ -61,3 +61,74 @@ def cam_to_heatmap(cam_map: np.ndarray, output_size=(224, 224)):
     heatmap = Image.fromarray(np.uint8(cam_map * 255), mode="L")
     heatmap = heatmap.resize(output_size, resample=Image.BILINEAR)
     return heatmap
+
+
+class ScoreCAM:
+    """
+    Gradient-free Score-CAM for ViT and CNN backbones.
+    Selects top-k activation channels (default 64) to keep inference cost manageable.
+    For ViT-B/16 conv_proj this means 64 out of 768 channels, ~4 batched forward passes.
+    """
+
+    def __init__(self, model, target_layer, batch_size: int = 16, top_k: int = 64):
+        self.model = model.eval()
+        self.target_layer = target_layer
+        self.batch_size = batch_size
+        self.top_k = top_k
+
+    def __call__(self, input_tensor: torch.Tensor, target_index: int = None):
+        # Step 1: forward pass to capture activations and predicted class
+        activations = {}
+
+        def _hook(module, inp, out):
+            activations["feat"] = out.detach()
+
+        handle = self.target_layer.register_forward_hook(_hook)
+        with torch.no_grad():
+            output = self.model(input_tensor)
+        handle.remove()
+
+        logits = output["lineage"]
+        if target_index is None:
+            target_index = int(torch.argmax(logits, dim=1)[0])
+
+        # acts: (C, h, w)  — for ViT-B/16 conv_proj: (768, 14, 14) at 224px
+        acts = activations["feat"][0]
+        C, h, w = acts.shape
+        _, _, H, W = input_tensor.shape
+
+        # Step 2: pick top-k channels by mean absolute activation
+        importance = acts.abs().mean(dim=(1, 2))   # (C,)
+        k = min(self.top_k, C)
+        top_idx = torch.argsort(importance, descending=True)[:k]
+
+        # Step 3: upsample selected channels to input size and normalise [0, 1]
+        acts_up = F.interpolate(
+            acts[top_idx].unsqueeze(0),   # (1, k, h, w)
+            size=(H, W), mode="bilinear", align_corners=False,
+        ).squeeze(0)                       # (k, H, W)
+
+        a_min = acts_up.flatten(1).min(1)[0].view(k, 1, 1)
+        a_max = acts_up.flatten(1).max(1)[0].view(k, 1, 1)
+        acts_norm = (acts_up - a_min) / (a_max - a_min + 1e-8)
+
+        # Step 4: score each masked input in mini-batches (no gradients needed)
+        masked = input_tensor.expand(k, -1, -1, -1) * acts_norm.unsqueeze(1)  # (k,3,H,W)
+        scores = torch.zeros(k, device=input_tensor.device)
+        with torch.no_grad():
+            for start in range(0, k, self.batch_size):
+                batch = masked[start : start + self.batch_size]
+                out = self.model(batch)
+                probs = torch.softmax(out["lineage"], dim=1)
+                scores[start : start + self.batch_size] = probs[:, target_index]
+
+        # Step 5: weighted sum → ReLU → normalise
+        cam = (scores.view(k, 1, 1) * acts_norm).sum(0)   # (H, W)
+        cam = torch.relu(cam).cpu().numpy()
+        cam -= cam.min()
+        if cam.max() > 0:
+            cam /= cam.max()
+        return cam, target_index
+
+    def release(self):
+        pass  # no persistent hooks
