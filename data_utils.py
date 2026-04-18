@@ -64,12 +64,22 @@ class HierarchicalCellDataset(Dataset):
         self.samples = samples
         self.image_size = image_size
         self.augment = augment
-        self.transform = transforms.Compose([
-            transforms.Resize((image_size, image_size)),
-            transforms.RandomHorizontalFlip(p=0.5) if augment else transforms.Lambda(lambda x: x),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ])
+        if augment:
+            self.transform = transforms.Compose([
+                transforms.RandomResizedCrop(image_size, scale=(0.8, 1.0)),
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.RandomVerticalFlip(p=0.5),
+                transforms.RandomRotation(degrees=90),
+                transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15, hue=0.05),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
+        else:
+            self.transform = transforms.Compose([
+                transforms.Resize((image_size, image_size)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
 
     def __len__(self):
         return len(self.samples)
@@ -117,8 +127,9 @@ def build_loaders(
 
     if build_train_loader:
         train_dataset = HierarchicalCellDataset(train_samples, image_size=image_size, augment=True)
-        subtype_counter = Counter(subtype for _, _, subtype in train_samples)
-        sample_weights = [1.0 / subtype_counter[subtype] for _, _, subtype in train_samples]
+        # Use (lineage_idx, subtype_idx) as key to correctly distinguish same local indices across lineages
+        combo_counter = Counter((lin, sub) for _, lin, sub in train_samples)
+        sample_weights = [1.0 / combo_counter[(lin, sub)] for _, lin, sub in train_samples]
         sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
 
         train_loader = DataLoader(
