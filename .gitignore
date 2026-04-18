@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Data & large files
+Data/
+saved_models/
+results/
+
+# Jupyter / analysis
+w5_SampleAnalysis/
+
+# OS
+.DS_Store
+Thumbs.db
