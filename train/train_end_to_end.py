@@ -257,9 +257,6 @@ def train_model(
             }, best_path)
             print(f"Best checkpoint saved: {best_path}", flush=True)
 
-        # Dynamic hyperparameter adjustment
-        adjust_hyperparameters_dynamically(optimizer, scheduler, history, epoch)
-
     # Final analysis and suggestions
     current_lr = optimizer.param_groups[0]['lr']
     current_batch_size = train_loader.batch_size
