@@ -205,6 +205,7 @@ def train_model(
     checkpoint_dir=None,
     resume_path=None,
     subtype_counts=None,
+    patience=10,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -214,6 +215,7 @@ def train_model(
 
     history = []
     best_loss = float("inf")
+    no_improve = 0
     start_epoch = 1
 
     if resume_path is not None:
@@ -245,6 +247,7 @@ def train_model(
 
         if val_metrics["loss"] < best_loss:
             best_loss = val_metrics["loss"]
+            no_improve = 0
             best_path = checkpoint_dir / "best_checkpoint.pt"
             print(f"Saving best checkpoint to {best_path}", flush=True)
             torch.save({
@@ -256,6 +259,12 @@ def train_model(
                 "best_loss": best_loss,
             }, best_path)
             print(f"Best checkpoint saved: {best_path}", flush=True)
+        else:
+            no_improve += 1
+            print(f"  No improvement for {no_improve}/{patience} epochs (best_loss={best_loss:.4f})", flush=True)
+            if no_improve >= patience:
+                print(f"Early stopping at epoch {epoch} (patience={patience} reached)", flush=True)
+                break
 
     # Final analysis and suggestions
     current_lr = optimizer.param_groups[0]['lr']

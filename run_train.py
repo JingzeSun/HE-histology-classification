@@ -21,6 +21,7 @@ def parse_args():
     parser.add_argument("--resume", type=str, default=None, help="Path to resume checkpoint.")
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
     parser.add_argument("--output", type=str, default=None, help="Final model output path.")
+    parser.add_argument("--patience", type=int, default=10, help="Early stopping patience (epochs with no val loss improvement).")
     return parser.parse_args()
 
 
@@ -61,6 +62,7 @@ def main():
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else config.MODEL_ROOT,
         resume_path=Path(args.resume) if args.resume else None,
         subtype_counts=subtype_counts,
+        patience=args.patience,
     )
 
     print("Training completed. Saving final weights...", flush=True)
