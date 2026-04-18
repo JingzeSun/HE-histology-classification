@@ -11,9 +11,14 @@ import config
 from train.metrics import hierarchical_accuracy
 
 
-def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts, subtype_weight=1.0):
-    # Level 1: Classify lineage
-    lineage_loss = F.cross_entropy(outputs["lineage"], lineage_targets)
+def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
+                               subtype_weight=1.0, lineage_weights=None):
+    # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
+    if lineage_weights is not None:
+        lw = torch.tensor(lineage_weights, dtype=torch.float32, device=outputs["lineage"].device)
+        lineage_loss = F.cross_entropy(outputs["lineage"], lineage_targets, weight=lw)
+    else:
+        lineage_loss = F.cross_entropy(outputs["lineage"], lineage_targets)
     subtype_loss = 0.0
 
     # Level 2: Use GROUND TRUTH lineage for training (teacher forcing)
@@ -108,7 +113,8 @@ def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
     return checkpoint
 
 
-def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts, subtype_weight=1.0):
+def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
+                subtype_weight=1.0, lineage_weights=None):
     print("Starting train_epoch...", flush=True)
     model.train()
     running_loss = 0.0
@@ -124,7 +130,8 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts, sub
 
         optimizer.zero_grad()
         outputs = model(images)
-        loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts, subtype_weight)
+        loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
+                                          subtype_weight, lineage_weights)
         loss.backward()
         optimizer.step()
         scheduler.step()
@@ -206,6 +213,8 @@ def train_model(
     resume_path=None,
     subtype_counts=None,
     patience=10,
+    subtype_weight=1.0,
+    lineage_weights=None,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -227,7 +236,8 @@ def train_model(
 
     for epoch in range(start_epoch, epochs + 1):
         start_time = time.time()
-        train_loss = train_epoch(model, train_loader, optimizer, scheduler, device, subtype_counts)
+        train_loss = train_epoch(model, train_loader, optimizer, scheduler, device, subtype_counts,
+                                 subtype_weight=subtype_weight, lineage_weights=lineage_weights)
         val_metrics = eval_epoch(model, val_loader, device, subtype_counts)
         elapsed = time.time() - start_time
 
