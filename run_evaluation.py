@@ -5,6 +5,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from PIL import Image
 from sklearn.metrics import confusion_matrix as sk_confusion_matrix
 from torch.utils.data import DataLoader
 
@@ -157,22 +158,20 @@ def main():
     print("Saved confusion_lineage.png", flush=True)
 
     # Per-lineage subtype confusion matrices
+    # subtype_targets are LOCAL (0-based per lineage), so filter by lineage_targets
     subtype_preds_arr = subtype_metrics["predictions"]
-    lin_offset = 0
-    for lin_name in config.LINEAGES:
+    for lin_idx, lin_name in enumerate(config.LINEAGES):
         lin_subtypes = config.SUBTYPE_MAP.get(lin_name, [])
         n_sub = len(lin_subtypes)
         if n_sub == 0:
-            lin_offset += n_sub
             continue
-        lin_global_idx = list(range(lin_offset, lin_offset + n_sub))
-        mask = np.isin(subtype_targets, lin_global_idx)
+        mask = lineage_targets == lin_idx
         if mask.sum() == 0:
-            lin_offset += n_sub
             continue
-        tgt_g = subtype_targets[mask]
-        prd_g = subtype_preds_arr[mask]
-        cm = sk_confusion_matrix(tgt_g, prd_g, labels=lin_global_idx)
+        tgt_local = subtype_targets[mask]
+        prd_local = subtype_preds_arr[mask]
+        local_labels = list(range(n_sub))
+        cm = sk_confusion_matrix(tgt_local, prd_local, labels=local_labels)
         fig_sub_cm, ax_sub_cm = plt.subplots(figsize=(max(5, n_sub * 1.4), max(4, n_sub * 1.2)))
         im_sub = ax_sub_cm.imshow(cm, interpolation="nearest", cmap=plt.cm.Blues)
         fig_sub_cm.colorbar(im_sub, ax=ax_sub_cm)
@@ -196,7 +195,6 @@ def main():
         fig_sub_cm.savefig(fname_sub_cm, dpi=150, bbox_inches="tight")
         plt.close(fig_sub_cm)
         print(f"Saved confusion_subtype_{lin_name.lower()}.png", flush=True)
-        lin_offset += n_sub
 
     # Reliability diagram
     reliability_fig = plot_reliability_diagram(lineage_logits.numpy(), lineage_targets)
@@ -272,8 +270,15 @@ def main():
                     cam_map, target_class = gradcam(images_for_cam[idx].unsqueeze(0).to(config.DEVICE))
                     raw_path = sample_paths[idx]
                     overlay = overlay_cam_on_image(raw_path, cam_map)
+                    # Side-by-side: original | CAM overlay
+                    orig = Image.open(raw_path).convert("RGB").resize(
+                        (config.IMAGE_SIZE, config.IMAGE_SIZE), Image.BILINEAR
+                    )
+                    combined = Image.new("RGB", (orig.width * 2 + 10, orig.height), (255, 255, 255))
+                    combined.paste(orig, (0, 0))
+                    combined.paste(overlay, (orig.width + 10, 0))
                     fname = cam_dir / f"gradcam_{args.model}_{idx+1}_{lineages[target_class]}.png"
-                    overlay.save(fname)
+                    combined.save(fname)
                     saved_cam += 1
                     print(f"  CAM {idx+1}/{min(args.cam_count, len(images_for_cam))} saved", flush=True)
                 except Exception as cam_err:
