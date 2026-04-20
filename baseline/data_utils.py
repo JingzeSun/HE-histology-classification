@@ -99,6 +99,8 @@ def build_loaders(
     seed: int = 42,
     include_hybrid: bool = False,
     build_train_loader: bool = True,
+    augment: bool = True,
+    subset_fraction: float = 1.0,
 ):
     samples = _collect_samples(config.DATA_ROOT, include_hybrid=include_hybrid)
     if len(samples) == 0:
@@ -123,10 +125,22 @@ def build_loaders(
     train_samples = [samples[i] for i in train_idx]
     val_samples = [samples[i] for i in val_idx]
 
+    # Optionally subsample training set for quick ablation (stratified by lineage)
+    if subset_fraction < 1.0:
+        _, train_lineage_labels, _ = zip(*train_samples)
+        keep_idx, _ = train_test_split(
+            list(range(len(train_samples))),
+            train_size=subset_fraction,
+            stratify=train_lineage_labels,
+            random_state=seed,
+        )
+        train_samples = [train_samples[i] for i in keep_idx]
+        print(f"Subset mode: using {len(train_samples)} training samples ({subset_fraction*100:.0f}%)", flush=True)
+
     val_dataset = HierarchicalCellDataset(val_samples, image_size=image_size, augment=False)
 
     if build_train_loader:
-        train_dataset = HierarchicalCellDataset(train_samples, image_size=image_size, augment=True)
+        train_dataset = HierarchicalCellDataset(train_samples, image_size=image_size, augment=augment)
         # Use (lineage_idx, subtype_idx) as key to correctly distinguish same local indices across lineages
         combo_counter = Counter((lin, sub) for _, lin, sub in train_samples)
         sample_weights = [1.0 / combo_counter[(lin, sub)] for _, lin, sub in train_samples]

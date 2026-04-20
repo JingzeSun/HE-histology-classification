@@ -30,7 +30,6 @@ from models import create_model
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
     parser.add_argument("--model", choices=["vit", "mobilenet", "resnet"], default="resnet", help="Backbone model to evaluate.")
-    parser.add_argument("--type", type=int, choices=[0, 1], default=0, help="Training type: 0=stagewise, 1=end-to-end.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to save evaluation results.")
@@ -49,14 +48,10 @@ def main():
     cam_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Starting evaluation: type={args.type}, model={args.model}, "
+        f"Starting evaluation: model={args.model}, "
         f"weights={args.weights}, batch_size={args.batch_size}, cam_count={args.cam_count}",
         flush=True,
     )
-
-    if args.type == 0:
-        print("Stagewise evaluation not yet implemented. Please use type=1 for end-to-end evaluation.")
-        return
 
     # End-to-end evaluation
     print("Building validation loader...", flush=True)
@@ -222,7 +217,7 @@ def main():
                     f"{val:.3f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
     ax_sum.set_ylim(0, 1.2)
     ax_sum.set_ylabel("Score")
-    ax_sum.set_title(f"Evaluation Metrics Summary â€” {args.model.upper()}")
+    ax_sum.set_title(f"Evaluation Metrics Summary â€?{args.model.upper()}")
     ax_sum.axhline(y=1.0, color="gray", linestyle="--", alpha=0.3)
     ax_sum.grid(axis="y", alpha=0.3)
     plt.tight_layout()
@@ -309,3 +304,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
