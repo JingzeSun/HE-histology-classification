@@ -12,6 +12,7 @@ env/
 # Data & large files
 Data/
 saved_models/
+*.zip
 
 # Jupyter / analysis
 w5_SampleAnalysis/

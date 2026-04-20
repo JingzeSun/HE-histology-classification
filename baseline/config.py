@@ -1,3 +1,4 @@
+import platform
 import torch
 from pathlib import Path
 
@@ -10,7 +11,8 @@ PLOT_ROOT = RESULT_ROOT / "plots"
 
 IMAGE_SIZE = 224
 BATCH_SIZE = 16
-NUM_WORKERS = 0  # disable multiprocessing to avoid pickle errors on Windows
+# Use 0 workers on Windows (avoids multiprocessing pickle errors), 4 on Linux/macOS
+NUM_WORKERS = 0 if platform.system() == "Windows" else 4
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 LINEAGES = ["Tumour", "Immune", "Stromal"]
@@ -18,16 +20,13 @@ HYBRID_LINEAGE = "Hybrid"
 HYBRID_SUBTYPES = ["Stromal_and_T_Cell_Hybrid", "T_Cell_and_Tumor_Hybrid"]
 
 SUBTYPE_MAP = {
-    "Tumour": ["DCIS", "Invasive_Tumor"],
-    "Immune": ["B_Cells", "CD4+_T_Cells", "CD8+_T_Cells", "Macrophages", "Mast_Cells"],
+    "Tumour": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "DCIS_1", "DCIS_2"],
+    "Immune": ["CD4+_T_Cells", "CD8+_T_Cells", "B_Cells", "Macrophages_1", "Macrophages_2"],
     "Stromal": ["Endothelial", "Myoepi_ACTA2+", "Myoepi_KRT15+", "Perivascular-Like", "Stromal"],
 }
 
 FOLDER_TO_CANONICAL = {
-    "DCIS_1": "DCIS",
-    "DCIS_2": "DCIS",
-    "Macrophages_1": "Macrophages",
-    "Macrophages_2": "Macrophages",
+    # Keep empty by default: dataset folder names are used as-is for subtype labels.
 }
 
 EXCLUDED_FOLDERS = [

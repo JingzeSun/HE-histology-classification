@@ -4,6 +4,37 @@ All notable changes to the DATA3888 hierarchical H&E cell classification project
 
 ---
 
+## [v0.5.0] — 2026-04-20 — Project Restructure & Per-Subtype Weighting
+
+### Changes
+
+#### Project structure
+- **Deleted** top-level `models/`, `train/`, `evaluation/`, `run_train.py`, `run_evaluation.py`, `config.py`, `data_utils.py`, `test_quick.py`, `test_speed.py`.
+- Reorganised into two self-contained folders:
+  - `baseline/` — end-to-end hierarchical training (ViT / ResNet18 / MobileNetV2).
+  - `hierarchical/` — stagewise training (`step1_split.py` + `step2_train.py`), renamed from `hierarchical_resnet/`.
+- Added `install.sh` and root-level `requirements.txt` for server setup (CUDA 12.8).
+
+#### `baseline/run_train.py`
+- Added 14 per-subtype class-weight CLI arguments (`--weight-invasive-tumor`, `--weight-prolif-invasive-tumor`, `--weight-dcis-1`, `--weight-dcis-2`, `--weight-cd4-t-cells`, `--weight-cd8-t-cells`, `--weight-b-cells`, `--weight-macrophages-1`, `--weight-macrophages-2`, `--weight-endothelial`, `--weight-myoepi-acta2`, `--weight-myoepi-krt15`, `--weight-perivascular-like`, `--weight-stromal`).
+- Builds `subtype_class_weights` dict (keyed by lineage index) and passes it to `train_end_to_end()`.
+
+#### `baseline/train/train_end_to_end.py`
+- `_compute_hierarchical_loss()`: added `subtype_class_weights` parameter; passes per-class weight tensor to `F.cross_entropy()` for each lineage head.
+- `train_epoch()`, `train_model()`: propagate `subtype_class_weights` through call chain.
+
+#### `hierarchical/step2_train.py` (formerly `hierarchical_resnet/step2_train.py`)
+- **Added ViT-B/16 backbone support** alongside existing ResNet-18.
+- Added `build_backbone(backbone_name, num_classes)` factory: supports `'resnet18'` and `'vit_b16'` (torchvision pretrained ImageNet1K_V1).
+- Added `get_optimizer(backbone_name, model)` for differential learning rates (backbone LR vs. head LR).
+- Interactive prompt at startup: user selects backbone before selecting which models to train.
+- Output directories now include backbone suffix (e.g. `h_model_outputs/flat_vit_b16/`).
+
+#### `README.md`
+- Rewritten from stub to full documentation covering both `baseline/` and `hierarchical/` pipelines, parameters, and usage examples.
+
+---
+
 ## [v0.4.0] — 2026-04-19 — Architecture & Training Improvements
 
 ### Problems
