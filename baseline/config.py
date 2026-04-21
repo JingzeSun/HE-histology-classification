@@ -3,7 +3,7 @@ import torch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-DATA_ROOT = ROOT / "Data"
+DATA_ROOT = ROOT / "Data" if (ROOT / "Data").exists() else ROOT.parent / "Data"
 MODEL_ROOT = ROOT / "saved_models"
 RESULT_ROOT = ROOT / "results"
 CAM_ROOT = RESULT_ROOT / "cams"
