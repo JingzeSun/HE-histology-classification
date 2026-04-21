@@ -215,9 +215,12 @@ python run_train.py --model resnet --epochs 10 --subset 0.3 --no-augment --subty
 cd baseline
 python run_evaluation.py \
     --model resnet \
-    --weights saved_models/medium/best_checkpoint.pt \
+    --head linear \
+    --weights ../saved_models/medium/best_checkpoint.pt \
     --batch-size 64 \
-    --save-dir results/eval_resnet
+    --split-mode spatial \
+    --metadata-dir ../Data/metadata_code \
+    --save-dir ../results/eval_resnet
 ```
 
 **Evaluation parameter reference**
@@ -225,8 +228,12 @@ python run_evaluation.py \
 | Argument | Default | Description |
 |---|---|---|
 | `--model` | `resnet` | Backbone architecture to evaluate (`vit`, `mobilenet`, `resnet`) |
+| `--head` | `linear` | Subtype head architecture used at training time (`linear` or `mlp`) |
 | `--weights` | required | Path to model weight file (`.pt`) |
 | `--batch-size` | `16` | Validation batch size |
+| `--split-mode` | `spatial` | Validation split strategy (`spatial` recommended, or `random`) |
+| `--spatial-tile-size` | `1024` | Tile size for spatial split grouping |
+| `--metadata-dir` | `Data/metadata_code` | Metadata folder containing `cbr.csv` used by spatial split |
 | `--save-dir` | `results/plots` | Directory for metrics plots, confusion matrices, and CAM outputs |
 | `--cam-count` | `6` | Number of CAM visualisations to generate |
 | `--max-val-samples` | full validation set | Optional cap on validation samples for faster evaluation |
@@ -237,11 +244,14 @@ python run_evaluation.py \
 cd baseline
 python run_evaluation.py \
     --model vit \
-    --weights saved_models/deep_vit/best_checkpoint.pt \
+    --head linear \
+    --weights ../saved_models/deep_vit/best_checkpoint.pt \
     --batch-size 32 \
+    --split-mode spatial \
+    --metadata-dir ../Data/metadata_code \
     --max-val-samples 2000 \
     --cam-count 4 \
-    --save-dir results/eval_vit_quick
+    --save-dir ../results/eval_vit_quick
 ```
 
 ---

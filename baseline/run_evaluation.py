@@ -30,13 +30,44 @@ from models import create_model
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
     parser.add_argument("--model", choices=["vit", "mobilenet", "resnet"], default="resnet", help="Backbone model to evaluate.")
+    parser.add_argument("--head", choices=["linear", "mlp"], default="linear", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
+    parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial", help="Validation split mode, should match training setup.")
+    parser.add_argument("--spatial-tile-size", type=int, default=1024, help="Tile size used for spatial grouping when split mode is spatial.")
+    parser.add_argument("--metadata-dir", type=str, default=None, help="Path to metadata folder containing cbr.csv (defaults to Data/metadata_code).")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to save evaluation results.")
     parser.add_argument("--cam-count", type=int, default=6, help="Number of Grad-CAM samples to save.")
     parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on validation sample count for faster evaluation.")
     parser.add_argument("--hybrid", action="store_true", help="Evaluate including hybrid classes.")
     return parser.parse_args()
+
+
+def _extract_state_dict(payload):
+    if isinstance(payload, dict):
+        for key in ("model_state", "state_dict", "model"):
+            if key in payload and isinstance(payload[key], dict):
+                return payload[key]
+    return payload
+
+
+def _load_eval_weights(model, weights_path: Path):
+    payload = torch.load(weights_path, map_location=config.DEVICE)
+    state_dict = _extract_state_dict(payload)
+    if not isinstance(state_dict, dict):
+        raise RuntimeError(f"Unsupported weights format in {weights_path}")
+
+    try:
+        model.load_state_dict(state_dict)
+        return
+    except RuntimeError as exc:
+        msg = (
+            f"Failed to load weights from {weights_path}. "
+            "If this file is a training checkpoint container, pass --weights to best_checkpoint.pt or last_checkpoint.pt; "
+            "if model head differs, set --head mlp/linear to match training. "
+            "If this checkpoint was trained with an older model implementation, retrain or export a compatible state_dict."
+        )
+        raise RuntimeError(msg) from exc
 
 
 def main():
@@ -48,8 +79,8 @@ def main():
     cam_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Starting evaluation: model={args.model}, "
-        f"weights={args.weights}, batch_size={args.batch_size}, cam_count={args.cam_count}",
+        f"Starting evaluation: model={args.model}, head={args.head}, "
+        f"weights={args.weights}, batch_size={args.batch_size}, cam_count={args.cam_count}, split_mode={args.split_mode}",
         flush=True,
     )
 
@@ -59,6 +90,9 @@ def main():
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         build_train_loader=False,
+        split_mode=args.split_mode,
+        spatial_tile_size=args.spatial_tile_size,
+        metadata_dir=Path(args.metadata_dir) if args.metadata_dir else None,
     )
     val_dataset = val_loader.dataset
 
@@ -85,10 +119,11 @@ def main():
         args.model,
         num_lineages=len(lineages),
         subtype_counts=subtype_counts,
+        mlp_head=(args.head == "mlp"),
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
-    model.load_state_dict(torch.load(weights_path, map_location=config.DEVICE))
+    _load_eval_weights(model, weights_path)
     model.eval()
     print(f"Model ready on device: {config.DEVICE}", flush=True)
 
@@ -217,7 +252,7 @@ def main():
                     f"{val:.3f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
     ax_sum.set_ylim(0, 1.2)
     ax_sum.set_ylabel("Score")
-    ax_sum.set_title(f"Evaluation Metrics Summary â€?{args.model.upper()}")
+    ax_sum.set_title(f"Evaluation Metrics Summary - {args.model.upper()}")
     ax_sum.axhline(y=1.0, color="gray", linestyle="--", alpha=0.3)
     ax_sum.grid(axis="y", alpha=0.3)
     plt.tight_layout()

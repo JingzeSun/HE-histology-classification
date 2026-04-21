@@ -20,3 +20,6 @@ w5_SampleAnalysis/
 # OS
 .DS_Store
 Thumbs.db
+
+# Markdown
+EXPERIEMNT_PLAYBOOK.md

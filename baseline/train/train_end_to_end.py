@@ -12,14 +12,48 @@ import config
 from train.metrics import hierarchical_accuracy
 
 
+def _classification_loss(logits, targets, weight=None, label_smoothing=0.0, focal_gamma=0.0):
+    if focal_gamma <= 0.0:
+        return F.cross_entropy(
+            logits,
+            targets,
+            weight=weight,
+            label_smoothing=label_smoothing,
+        )
+
+    ce = F.cross_entropy(
+        logits,
+        targets,
+        weight=weight,
+        reduction="none",
+        label_smoothing=label_smoothing,
+    )
+    pt = torch.exp(-ce)
+    focal = ((1.0 - pt) ** focal_gamma) * ce
+    return focal.mean()
+
+
 def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
-                               subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None):
+                               subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
+                               label_smoothing=0.0, focal_gamma=0.0):
     # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
     if lineage_weights is not None:
         lw = torch.tensor(lineage_weights, dtype=torch.float32, device=outputs["lineage"].device)
-        lineage_loss = F.cross_entropy(outputs["lineage"], lineage_targets, weight=lw)
+        lineage_loss = _classification_loss(
+            outputs["lineage"],
+            lineage_targets,
+            weight=lw,
+            label_smoothing=label_smoothing,
+            focal_gamma=focal_gamma,
+        )
     else:
-        lineage_loss = F.cross_entropy(outputs["lineage"], lineage_targets)
+        lineage_loss = _classification_loss(
+            outputs["lineage"],
+            lineage_targets,
+            weight=None,
+            label_smoothing=label_smoothing,
+            focal_gamma=focal_gamma,
+        )
     subtype_loss = 0.0
 
     # Level 2: Use GROUND TRUTH lineage for training (teacher forcing)
@@ -41,7 +75,13 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
                 dtype=torch.float32,
                 device=logits.device,
             )
-        subtype_loss = subtype_loss + F.cross_entropy(logits, target, weight=sw)
+        subtype_loss = subtype_loss + _classification_loss(
+            logits,
+            target,
+            weight=sw,
+            label_smoothing=label_smoothing,
+            focal_gamma=focal_gamma,
+        )
 
     return lineage_loss + subtype_weight * subtype_loss
 
@@ -171,7 +211,8 @@ def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
 
 
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
-                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None):
+                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
+                label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0):
     print("Starting train_epoch...", flush=True)
     model.train()
     running_loss = 0.0
@@ -188,8 +229,11 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
         optimizer.zero_grad()
         outputs = model(images)
         loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
-                                          subtype_weight, lineage_weights, subtype_class_weights)
+                                          subtype_weight, lineage_weights, subtype_class_weights,
+                                          label_smoothing=label_smoothing, focal_gamma=focal_gamma)
         loss.backward()
+        if grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
         optimizer.step()
         scheduler.step()
 
@@ -220,7 +264,7 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
     return running_loss / len(loader.dataset)
 
 
-def eval_epoch(model, loader, device, subtype_counts):
+def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0):
     print("Starting eval_epoch...", flush=True)
     model.eval()
     running_loss = 0.0
@@ -235,7 +279,14 @@ def eval_epoch(model, loader, device, subtype_counts):
             subtype_targets = subtype_targets.to(device)
 
             outputs = model(images)
-            loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts)
+            loss = _compute_hierarchical_loss(
+                outputs,
+                lineage_targets,
+                subtype_targets,
+                subtype_counts,
+                label_smoothing=label_smoothing,
+                focal_gamma=focal_gamma,
+            )
             running_loss += loss.item() * images.size(0)
 
             batch_results = hierarchical_accuracy(outputs, lineage_targets, subtype_targets)
@@ -265,6 +316,7 @@ def train_model(
     device,
     epochs=10,
     lr=2e-4,
+    weight_decay=1e-4,
     warmup_ratio=0.1,
     checkpoint_dir=None,
     resume_path=None,
@@ -273,10 +325,15 @@ def train_model(
     subtype_weight=1.0,
     lineage_weights=None,
     subtype_class_weights=None,
+    label_smoothing=0.0,
+    focal_gamma=0.0,
+    grad_clip_norm=0.0,
+    deferred_reweight_start=1,
+    deferred_reweight_ramp_epochs=0,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     subtype_counts = subtype_counts or [len(config.SUBTYPE_MAP[lineage]) for lineage in config.LINEAGES]
     scheduler = _build_scheduler(optimizer, train_loader, epochs, warmup_ratio)
 
@@ -292,12 +349,60 @@ def train_model(
         start_epoch = checkpoint.get("epoch", 0) + 1
         print(f"Resuming from epoch {start_epoch}")
 
+    if start_epoch > epochs:
+        print(
+            f"Resume checkpoint already reached target epochs (start_epoch={start_epoch}, target_epochs={epochs}). "
+            f"Skipping training and returning loaded model.",
+            flush=True,
+        )
+        return model, history
+
+    def _scheduled_weight(target, alpha):
+        return 1.0 + alpha * (target - 1.0)
+
+    def _scheduled_lineage_weights(epoch):
+        if lineage_weights is None:
+            return None
+        if epoch < deferred_reweight_start:
+            alpha = 0.0
+        elif deferred_reweight_ramp_epochs <= 0:
+            alpha = 1.0
+        else:
+            alpha = min(1.0, float(epoch - deferred_reweight_start + 1) / float(deferred_reweight_ramp_epochs))
+        return [_scheduled_weight(w, alpha) for w in lineage_weights]
+
+    def _scheduled_subtype_weights(epoch):
+        if subtype_class_weights is None:
+            return None
+        if epoch < deferred_reweight_start:
+            alpha = 0.0
+        elif deferred_reweight_ramp_epochs <= 0:
+            alpha = 1.0
+        else:
+            alpha = min(1.0, float(epoch - deferred_reweight_start + 1) / float(deferred_reweight_ramp_epochs))
+        return {
+            lin_idx: [_scheduled_weight(w, alpha) for w in weights]
+            for lin_idx, weights in subtype_class_weights.items()
+        }
+
     for epoch in range(start_epoch, epochs + 1):
         start_time = time.time()
+        active_lineage_weights = _scheduled_lineage_weights(epoch)
+        active_subtype_weights = _scheduled_subtype_weights(epoch)
         train_loss = train_epoch(model, train_loader, optimizer, scheduler, device, subtype_counts,
-                                 subtype_weight=subtype_weight, lineage_weights=lineage_weights,
-                                 subtype_class_weights=subtype_class_weights)
-        val_metrics = eval_epoch(model, val_loader, device, subtype_counts)
+                                 subtype_weight=subtype_weight, lineage_weights=active_lineage_weights,
+                                 subtype_class_weights=active_subtype_weights,
+                                 label_smoothing=label_smoothing,
+                                 focal_gamma=focal_gamma,
+                                 grad_clip_norm=grad_clip_norm)
+        val_metrics = eval_epoch(
+            model,
+            val_loader,
+            device,
+            subtype_counts,
+            label_smoothing=label_smoothing,
+            focal_gamma=focal_gamma,
+        )
         elapsed = time.time() - start_time
 
         print(
@@ -306,6 +411,8 @@ def train_model(
             f"val_loss={val_metrics['loss']:.4f} | "
             f"lineage_acc={val_metrics['lineage_acc']:.4f} | "
             f"subtype_acc={val_metrics['subtype_acc']:.4f} | "
+            f"focal_gamma={focal_gamma:.2f} | "
+            f"label_smoothing={label_smoothing:.3f} | "
             f"time={elapsed:.1f}s"
         )
 

@@ -8,13 +8,56 @@ from models import create_model
 from train.train_end_to_end import train_model as train_end_to_end
 
 
+def _parse_int_list(text: str):
+    values = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        values.append(int(part))
+    return values
+
+
+def _load_backbone_init_weights(model, ckpt_path: Path):
+    """Best-effort load for external ViT pretraining checkpoints (including many DINO exports)."""
+    payload = torch.load(ckpt_path, map_location="cpu")
+    if isinstance(payload, dict):
+        for key in ("teacher", "student", "model", "state_dict"):
+            if key in payload and isinstance(payload[key], dict):
+                payload = payload[key]
+                break
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Unsupported checkpoint format in {ckpt_path}")
+
+    model_state = model.backbone.state_dict()
+    loaded = {}
+    for k, v in payload.items():
+        key = k
+        for prefix in ("module.", "backbone.", "encoder.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+        if key in model_state and model_state[key].shape == v.shape:
+            loaded[key] = v
+
+    missing, unexpected = model.backbone.load_state_dict(loaded, strict=False)
+    print(
+        f"Backbone init: loaded {len(loaded)} tensors from {ckpt_path} | missing={len(missing)} unexpected={len(unexpected)}",
+        flush=True,
+    )
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train hierarchical cell classifiers (end-to-end).")
     parser.add_argument("--model", choices=["vit", "mobilenet", "resnet"], default="resnet", help="Backbone model to train.")
     parser.add_argument("--epochs", type=int, default=12, help="Number of training epochs.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for training and validation.")
     parser.add_argument("--lr", type=float, default=2e-4, help="Initial learning rate.")
+    parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay.")
     parser.add_argument("--warmup-ratio", type=float, default=0.1, help="Fraction of total steps used for warmup.")
+    parser.add_argument("--grad-clip-norm", type=float, default=0.0, help="Gradient clipping max norm (0 disables clipping).")
+    parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing value for CE/Focal losses.")
+    parser.add_argument("--focal-gamma", type=float, default=0.0, help="Focal loss gamma (>0 enables focal loss, 0 keeps CE).")
     parser.add_argument("--hybrid", action="store_true", help="Include hybrid classes in training.")
     parser.add_argument("--resume", type=str, default=None, help="Path to resume checkpoint.")
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
@@ -24,6 +67,22 @@ def parse_args():
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
     parser.add_argument("--subset", type=float, default=1.0, help="Fraction of training set to use (e.g. 0.2 for quick ablation). Stratified by lineage.")
+    parser.add_argument("--deferred-reweight-start", type=int, default=1,
+                        help="Epoch to start applying class weights (deferred reweighting).")
+    parser.add_argument("--deferred-reweight-ramp-epochs", type=int, default=0,
+                        help="Ramp-up epochs from weight 1.0 to target weights after start epoch (0=step switch).")
+
+    parser.add_argument("--multiscale-train", action="store_true",
+                        help="Enable multi-scale training augmentation (for ablation).")
+    parser.add_argument("--multiscale-sizes", type=str, default="192,224,256",
+                        help="Comma-separated resize sizes used when --multiscale-train is enabled.")
+    parser.add_argument("--crop-scale-min", type=float, default=0.8,
+                        help="Min crop scale for RandomResizedCrop when multiscale is disabled.")
+    parser.add_argument("--crop-scale-max", type=float, default=1.0,
+                        help="Max crop scale for RandomResizedCrop when multiscale is disabled.")
+
+    parser.add_argument("--dino-init", type=str, default=None,
+                        help="Optional external ViT backbone checkpoint (e.g., DINO) for initialization.")
     parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial",
                         help="Train/val split mode. 'spatial' reduces leakage by grouping nearby cells using metadata coordinates.")
     parser.add_argument("--spatial-tile-size", type=int, default=1024,
@@ -67,6 +126,10 @@ def main():
         spatial_tile_size=args.spatial_tile_size,
         metadata_dir=Path(args.metadata_dir) if args.metadata_dir else None,
         split_export_path=Path(args.split_export) if args.split_export else None,
+        multiscale_train=args.multiscale_train,
+        multiscale_sizes=_parse_int_list(args.multiscale_sizes),
+        crop_scale_min=args.crop_scale_min,
+        crop_scale_max=args.crop_scale_max,
     )
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
@@ -77,6 +140,10 @@ def main():
         subtype_counts=subtype_counts,
         mlp_head=(args.head == "mlp"),
     )
+    if args.dino_init:
+        if args.model != "vit":
+            raise ValueError("--dino-init is only supported with --model vit")
+        _load_backbone_init_weights(model, Path(args.dino_init))
     model = model.to(config.DEVICE)
     print(f"Model initialized: {args.model}, head={args.head}\n", flush=True)
 
@@ -112,6 +179,7 @@ def main():
         device=config.DEVICE,
         epochs=args.epochs,
         lr=args.lr,
+        weight_decay=args.weight_decay,
         warmup_ratio=args.warmup_ratio,
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else config.MODEL_ROOT,
         resume_path=Path(args.resume) if args.resume else None,
@@ -120,10 +188,16 @@ def main():
         subtype_weight=args.subtype_weight,
         lineage_weights=lineage_weights,
         subtype_class_weights=subtype_class_weights,
+        label_smoothing=args.label_smoothing,
+        focal_gamma=args.focal_gamma,
+        grad_clip_norm=args.grad_clip_norm,
+        deferred_reweight_start=args.deferred_reweight_start,
+        deferred_reweight_ramp_epochs=args.deferred_reweight_ramp_epochs,
     )
 
     print("Training completed. Saving final weights...", flush=True)
     output_path = Path(args.output) if args.output else config.MODEL_ROOT / f"{args.model}_hierarchical.pt"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), output_path)
     print(f"Saved final model weights to {output_path}", flush=True)
 

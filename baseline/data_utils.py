@@ -170,13 +170,38 @@ def _export_split_manifest(path: Path, samples, train_idx, val_idx, group_ids):
 
 
 class HierarchicalCellDataset(Dataset):
-    def __init__(self, samples, image_size: int, augment: bool = False):
+    def __init__(
+        self,
+        samples,
+        image_size: int,
+        augment: bool = False,
+        multiscale_train: bool = False,
+        multiscale_sizes: List[int] = None,
+        crop_scale_min: float = 0.8,
+        crop_scale_max: float = 1.0,
+    ):
         self.samples = samples
         self.image_size = image_size
         self.augment = augment
+        self.multiscale_train = multiscale_train
+        self.multiscale_sizes = multiscale_sizes or [192, 224, 256]
         if augment:
-            self.transform = transforms.Compose([
-                transforms.RandomResizedCrop(image_size, scale=(0.8, 1.0)),
+            aug_ops = []
+            if self.multiscale_train:
+                size_choices = [transforms.Resize((s, s)) for s in self.multiscale_sizes]
+                aug_ops.extend([
+                    transforms.RandomChoice(size_choices),
+                    transforms.RandomCrop(image_size, pad_if_needed=True),
+                ])
+            else:
+                aug_ops.append(
+                    transforms.RandomResizedCrop(
+                        image_size,
+                        scale=(crop_scale_min, crop_scale_max),
+                    )
+                )
+
+            aug_ops.extend([
                 transforms.RandomHorizontalFlip(p=0.5),
                 transforms.RandomVerticalFlip(p=0.5),
                 transforms.RandomRotation(degrees=90),
@@ -184,6 +209,7 @@ class HierarchicalCellDataset(Dataset):
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ])
+            self.transform = transforms.Compose(aug_ops)
         else:
             self.transform = transforms.Compose([
                 transforms.Resize((image_size, image_size)),
@@ -215,6 +241,10 @@ def build_loaders(
     spatial_tile_size: int = 1024,
     metadata_dir: Path = None,
     split_export_path: Path = None,
+    multiscale_train: bool = False,
+    multiscale_sizes: List[int] = None,
+    crop_scale_min: float = 0.8,
+    crop_scale_max: float = 1.0,
 ):
     samples = _collect_samples(config.DATA_ROOT, include_hybrid=include_hybrid)
     if len(samples) == 0:
@@ -267,7 +297,15 @@ def build_loaders(
     val_dataset = HierarchicalCellDataset(val_samples, image_size=image_size, augment=False)
 
     if build_train_loader:
-        train_dataset = HierarchicalCellDataset(train_samples, image_size=image_size, augment=augment)
+        train_dataset = HierarchicalCellDataset(
+            train_samples,
+            image_size=image_size,
+            augment=augment,
+            multiscale_train=multiscale_train,
+            multiscale_sizes=multiscale_sizes,
+            crop_scale_min=crop_scale_min,
+            crop_scale_max=crop_scale_max,
+        )
         # Use (lineage_idx, subtype_idx) as key to correctly distinguish same local indices across lineages
         combo_counter = Counter((lin, sub) for _, lin, sub in train_samples)
         sample_weights = [1.0 / combo_counter[(lin, sub)] for _, lin, sub in train_samples]
