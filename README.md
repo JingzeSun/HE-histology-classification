@@ -58,6 +58,10 @@ Trains a single model end-to-end with a two-level hierarchical loss: lineage hea
 | `--weight-<subtype>` | `1.0` | Per-class weight inside each lineage head's cross-entropy |
 | `--no-augment` | — | Use only resize+normalise (disable flip/rotate/jitter) |
 | `--subset` | `1.0` | Stratified fraction of training data (e.g. `0.1` = 10%) |
+| `--split-mode` | `spatial` | Train/val split strategy: `spatial` (leakage-safe) or `random` |
+| `--spatial-tile-size` | `1024` | Spatial grouping tile size for `--split-mode spatial` |
+| `--metadata-dir` | `Data/metadata_code` | Metadata folder containing `cbr.csv` for spatial grouping |
+| `--split-export` | — | Optional CSV output path for resolved train/val split manifest |
 | `--resume` | — | Path to checkpoint to resume from |
 | `--checkpoint-dir` | `saved_models/` | Directory for saved checkpoints |
 | `--output` | auto | Path for final weight file |
@@ -176,6 +180,25 @@ python run_train.py \
 
 ---
 
+#### 6.1 Leakage-safe split (recommended)
+Use coordinate metadata to keep nearby cells in the same split.
+```bash
+cd baseline
+python run_train.py \
+    --model vit \
+    --head linear \
+    --epochs 20 \
+    --batch-size 32 \
+    --split-mode spatial \
+    --spatial-tile-size 1024 \
+    --metadata-dir ../Data/metadata_code \
+    --split-export ../results/splits/vit_linear_spatial.csv \
+    --checkpoint-dir ../saved_models/e2e_vit_linear \
+    --output ../saved_models/e2e_vit_linear/final_model.pt
+```
+
+---
+
 #### 7. Ablation — single variable change
 Use `--subset 0.3` + `--no-augment` to hold everything constant while changing one hyperparameter.
 ```bash
@@ -191,8 +214,34 @@ python run_train.py --model resnet --epochs 10 --subset 0.3 --no-augment --subty
 ```bash
 cd baseline
 python run_evaluation.py \
-    --model-path saved_models/medium/best_checkpoint.pt \
-    --model resnet
+    --model resnet \
+    --weights saved_models/medium/best_checkpoint.pt \
+    --batch-size 64 \
+    --save-dir results/eval_resnet
+```
+
+**Evaluation parameter reference**
+
+| Argument | Default | Description |
+|---|---|---|
+| `--model` | `resnet` | Backbone architecture to evaluate (`vit`, `mobilenet`, `resnet`) |
+| `--weights` | required | Path to model weight file (`.pt`) |
+| `--batch-size` | `16` | Validation batch size |
+| `--save-dir` | `results/plots` | Directory for metrics plots, confusion matrices, and CAM outputs |
+| `--cam-count` | `6` | Number of CAM visualisations to generate |
+| `--max-val-samples` | full validation set | Optional cap on validation samples for faster evaluation |
+| `--hybrid` | off | Evaluate with hybrid classes included |
+
+**Quick evaluation (faster, sampled validation set)**
+```bash
+cd baseline
+python run_evaluation.py \
+    --model vit \
+    --weights saved_models/deep_vit/best_checkpoint.pt \
+    --batch-size 32 \
+    --max-val-samples 2000 \
+    --cam-count 4 \
+    --save-dir results/eval_vit_quick
 ```
 
 ---
