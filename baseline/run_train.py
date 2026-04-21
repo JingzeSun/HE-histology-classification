@@ -39,12 +39,15 @@ def parse_args():
     parser.add_argument("--weight-myoepi-krt15",          type=float, default=1.0, help="Class weight for Myoepi_KRT15+.")
     parser.add_argument("--weight-perivascular-like",     type=float, default=1.0, help="Class weight for Perivascular-Like.")
     parser.add_argument("--weight-stromal",               type=float, default=1.0, help="Class weight for Stromal.")
+    parser.add_argument("--head", choices=["linear", "mlp"], default="linear",
+                        help="Subtype head architecture. 'linear' = single Linear layer (default). "
+                             "'mlp' = deep MLP with GELU+Dropout (dim->512->256->num_classes).")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    print(f"Starting training: model={args.model}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
+    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
     train_loader, val_loader, lineages, subtype_counts = build_loaders(
@@ -60,9 +63,10 @@ def main():
         args.model,
         num_lineages=len(lineages),
         subtype_counts=subtype_counts,
+        mlp_head=(args.head == "mlp"),
     )
     model = model.to(config.DEVICE)
-    print(f"Model initialized: {args.model}\n", flush=True)
+    print(f"Model initialized: {args.model}, head={args.head}\n", flush=True)
 
     # Build lineage_weights: [Tumour, Immune, Stromal]
     lineage_weights = [1.0, args.immune_weight, 1.0]
