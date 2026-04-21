@@ -1,4 +1,5 @@
 import math
+import pickle
 import time
 from pathlib import Path
 
@@ -113,13 +114,60 @@ def _resolve_checkpoint_path(checkpoint_path: Path) -> Path:
     )
 
 
+def _build_fallback_checkpoint_candidates(checkpoint_path: Path):
+    """Build fallback checkpoint candidates in most-recent-first order."""
+    candidates = []
+    seen = set()
+
+    def _add(path: Path):
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(path)
+
+    _add(checkpoint_path)
+
+    parent = checkpoint_path.parent
+    if parent.exists():
+        # Prioritize epoch checkpoints by descending epoch number.
+        epoch_ckpts = sorted(parent.glob("checkpoint_epoch*.pt"), reverse=True)
+        for p in epoch_ckpts:
+            _add(p)
+
+        # Common aliases used by this training loop.
+        _add(parent / "best_checkpoint.pt")
+        _add(parent / "last_checkpoint.pt")
+
+        # Finally, try any remaining .pt files.
+        for p in sorted(parent.glob("*.pt"), reverse=True):
+            _add(p)
+
+    return [p for p in candidates if p.exists()]
+
+
 def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
-    checkpoint_path = _resolve_checkpoint_path(checkpoint_path)
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
-    model.load_state_dict(checkpoint["model_state"])
-    optimizer.load_state_dict(checkpoint["optimizer_state"])
-    scheduler.load_state_dict(checkpoint["scheduler_state"])
-    return checkpoint
+    resolved_path = _resolve_checkpoint_path(checkpoint_path)
+    candidates = _build_fallback_checkpoint_candidates(resolved_path)
+
+    last_error = None
+    for candidate in candidates:
+        try:
+            checkpoint = torch.load(candidate, map_location="cpu")
+            model.load_state_dict(checkpoint["model_state"])
+            optimizer.load_state_dict(checkpoint["optimizer_state"])
+            scheduler.load_state_dict(checkpoint["scheduler_state"])
+            if candidate != checkpoint_path:
+                print(f"Resume fallback used checkpoint: {candidate}", flush=True)
+            return checkpoint
+        except (RuntimeError, EOFError, pickle.UnpicklingError, KeyError) as exc:
+            # Corrupt/incomplete checkpoint or unexpected schema; try older candidate.
+            print(f"Skipping invalid checkpoint {candidate}: {exc}", flush=True)
+            last_error = exc
+
+    raise RuntimeError(
+        f"Failed to load any valid checkpoint near {checkpoint_path}. "
+        f"Tried: {[str(p) for p in candidates]}"
+    ) from last_error
 
 
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
