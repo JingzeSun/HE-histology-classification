@@ -214,23 +214,44 @@ print("\n" + "=" * 60)
 print("Step 5: Class weights")
 print("=" * 60)
 
-def compute_weights(labels, label_names):
-    """Inverse frequency weights."""
-    counts = labels.value_counts()
-    n_total = len(labels)
-    n_classes = len(label_names)
+def compute_inverse_count_weights(counts, label_names):
+    """Compute weights as w_i = 1 / count_i."""
     weights = []
     for name in label_names:
-        c = counts.get(name, 1)
-        weights.append(n_total / (n_classes * c))
+        count = int(counts.get(name, 0))
+        if count <= 0:
+            raise ValueError(f"Missing training samples for label: {name}")
+        weights.append(1.0 / count)
     return weights
 
+
+def compute_pair_weights(df, parent_col, child_col, parent_child_pairs):
+    """Compute weights as w_i = 1 / count(parent_i, child_i)."""
+    pair_counts = df.groupby([parent_col, child_col]).size()
+    counts = []
+    weights = []
+
+    for parent_name, child_name in parent_child_pairs:
+        count = int(pair_counts.get((parent_name, child_name), 0))
+        if count <= 0:
+            raise ValueError(
+                f"Missing training samples for pair: ({parent_name}, {child_name})"
+            )
+        counts.append(count)
+        weights.append(1.0 / count)
+
+    return counts, weights
+
 # Flat weights
-flat_weights = compute_weights(df_train["class_name"], flat_label_names)
+flat_pairs = [(SUBTYPE_TO_LINEAGE[name], name) for name in flat_label_names]
+flat_counts, flat_weights = compute_pair_weights(
+    df_train, "lineage", "class_name", flat_pairs
+)
 flat_weights_df = pd.DataFrame({
     "label": range(len(flat_label_names)),
+    "lineage": [lineage for lineage, _ in flat_pairs],
     "class_name": flat_label_names,
-    "count": [df_train["class_name"].value_counts().get(n, 0) for n in flat_label_names],
+    "count": flat_counts,
     "weight": flat_weights
 })
 flat_weights_df.to_csv(os.path.join(OUTPUT_DIR, "weights_flat.csv"), index=False)
@@ -238,11 +259,12 @@ print("Flat model weights:")
 print(flat_weights_df.to_string(index=False))
 
 # L1 weights
-l1_weights = compute_weights(df_train["lineage"], l1_label_names)
+l1_counts = df_train["lineage"].value_counts()
+l1_weights = compute_inverse_count_weights(l1_counts, l1_label_names)
 l1_weights_df = pd.DataFrame({
     "label": range(len(l1_label_names)),
     "lineage": l1_label_names,
-    "count": [df_train["lineage"].value_counts().get(n, 0) for n in l1_label_names],
+    "count": [int(l1_counts.get(n, 0)) for n in l1_label_names],
     "weight": l1_weights
 })
 l1_weights_df.to_csv(os.path.join(OUTPUT_DIR, "weights_l1.csv"), index=False)
@@ -252,12 +274,15 @@ print(l1_weights_df.to_string(index=False))
 # L2 weights (per lineage)
 for lineage in sorted(HIERARCHY.keys()):
     subtypes = sorted(HIERARCHY[lineage])
-    df_lineage = df_train[df_train["lineage"] == lineage]
-    l2_weights = compute_weights(df_lineage["class_name"], subtypes)
+    l2_pairs = [(lineage, subtype) for subtype in subtypes]
+    l2_counts, l2_weights = compute_pair_weights(
+        df_train, "lineage", "class_name", l2_pairs
+    )
     l2_weights_df = pd.DataFrame({
         "label": range(len(subtypes)),
+        "lineage": [lineage] * len(subtypes),
         "class_name": subtypes,
-        "count": [df_lineage["class_name"].value_counts().get(n, 0) for n in subtypes],
+        "count": l2_counts,
         "weight": l2_weights
     })
     l2_weights_df.to_csv(os.path.join(OUTPUT_DIR, f"weights_l2_{lineage}.csv"), index=False)
