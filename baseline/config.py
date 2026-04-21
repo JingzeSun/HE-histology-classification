@@ -3,9 +3,10 @@ import torch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-DATA_ROOT = ROOT / "Data" if (ROOT / "Data").exists() else ROOT.parent / "Data"
-MODEL_ROOT = ROOT / "saved_models"
-RESULT_ROOT = ROOT / "results"
+PROJECT_ROOT = ROOT.parent
+DATA_ROOT = PROJECT_ROOT / "Data" if (PROJECT_ROOT / "Data").exists() else ROOT / "Data"
+MODEL_ROOT = PROJECT_ROOT / "saved_models" if (PROJECT_ROOT / "saved_models").exists() else ROOT / "saved_models"
+RESULT_ROOT = PROJECT_ROOT / "results" if (PROJECT_ROOT / "results").exists() else ROOT / "results"
 CAM_ROOT = RESULT_ROOT / "cams"
 PLOT_ROOT = RESULT_ROOT / "plots"
 
