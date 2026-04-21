@@ -63,6 +63,12 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
     parser.add_argument("--output", type=str, default=None, help="Final model output path.")
     parser.add_argument("--patience", type=int, default=15, help="Early stopping patience (epochs with no val loss improvement).")
+    parser.add_argument("--best-criterion", choices=["weighted_acc", "weighted_f1", "loss"], default="weighted_f1",
+                        help="Criterion for selecting best_checkpoint. Use weighted lineage/subtype val metrics or val loss.")
+    parser.add_argument("--best-lineage-weight", type=float, default=0.5,
+                        help="Lineage weight in weighted best criterion.")
+    parser.add_argument("--best-subtype-weight", type=float, default=0.5,
+                        help="Subtype weight in weighted best criterion.")
     parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
@@ -193,6 +199,9 @@ def main():
         grad_clip_norm=args.grad_clip_norm,
         deferred_reweight_start=args.deferred_reweight_start,
         deferred_reweight_ramp_epochs=args.deferred_reweight_ramp_epochs,
+        best_criterion=args.best_criterion,
+        best_lineage_weight=args.best_lineage_weight,
+        best_subtype_weight=args.best_subtype_weight,
     )
 
     print("Training completed. Saving final weights...", flush=True)

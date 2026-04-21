@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from sklearn.metrics import f1_score
 from torch import nn
 
 import config
@@ -99,8 +100,8 @@ def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-def _save_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoch, history, best_loss, prefix="checkpoint"):
-    print(f"Saving checkpoint for epoch {epoch} to {checkpoint_dir}...", flush=True)
+def _save_last_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoch, history, best_loss, best_score, best_criterion):
+    print(f"Saving last checkpoint for epoch {epoch} to {checkpoint_dir}...", flush=True)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = {
         "epoch": epoch,
@@ -109,12 +110,13 @@ def _save_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoch, h
         "scheduler_state": scheduler.state_dict(),
         "history": history,
         "best_loss": best_loss,
+        "best_score": best_score,
+        "best_criterion": best_criterion,
     }
-    path_epoch = checkpoint_dir / f"{prefix}_epoch{epoch}.pt"
-    torch.save(checkpoint, path_epoch)
-    torch.save(checkpoint, checkpoint_dir / "last_checkpoint.pt")
-    print(f"Saved checkpoint {path_epoch}", flush=True)
-    return path_epoch
+    path_last = checkpoint_dir / "last_checkpoint.pt"
+    torch.save(checkpoint, path_last)
+    print(f"Saved checkpoint {path_last}", flush=True)
+    return path_last
 
 
 def _resolve_checkpoint_path(checkpoint_path: Path) -> Path:
@@ -271,6 +273,10 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
     lineage_correct = 0
     subtype_correct = 0
     start_time = time.time()
+    all_lineage_targets = []
+    all_lineage_preds = []
+    all_subtype_targets = []
+    all_subtype_preds = []
 
     with torch.no_grad():
         for step, (images, lineage_targets, subtype_targets) in enumerate(loader, start=1):
@@ -293,6 +299,18 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
             lineage_correct += batch_results["lineage_correct"]
             subtype_correct += batch_results["subtype_correct"]
 
+            lineage_preds = outputs["lineage"].argmax(dim=1)
+            subtype_pred_list = []
+            for i in range(images.size(0)):
+                head = f"lineage_{int(lineage_preds[i])}"
+                subtype_pred_list.append(int(outputs["subtype_logits"][head][i].argmax()))
+            subtype_preds = torch.tensor(subtype_pred_list, device=device)
+
+            all_lineage_targets.extend(lineage_targets.cpu().tolist())
+            all_lineage_preds.extend(lineage_preds.cpu().tolist())
+            all_subtype_targets.extend(subtype_targets.cpu().tolist())
+            all_subtype_preds.extend(subtype_preds.cpu().tolist())
+
             if step % 10 == 0 or step == len(loader):
                 elapsed = time.time() - start_time
                 batch_lineage_acc = batch_results["lineage_correct"] / images.size(0)
@@ -302,10 +320,14 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
     total = len(loader.dataset)
     total_time = time.time() - start_time
     print(f"Finished eval_epoch in {total_time:.1f}s", flush=True)
+    lineage_macro_f1 = f1_score(all_lineage_targets, all_lineage_preds, average="macro", zero_division=0)
+    subtype_macro_f1 = f1_score(all_subtype_targets, all_subtype_preds, average="macro", zero_division=0)
     return {
         "loss": running_loss / total,
         "lineage_acc": lineage_correct / total,
         "subtype_acc": subtype_correct / total,
+        "lineage_macro_f1": lineage_macro_f1,
+        "subtype_macro_f1": subtype_macro_f1,
     }
 
 
@@ -330,6 +352,9 @@ def train_model(
     grad_clip_norm=0.0,
     deferred_reweight_start=1,
     deferred_reweight_ramp_epochs=0,
+    best_criterion="weighted_f1",
+    best_lineage_weight=0.5,
+    best_subtype_weight=0.5,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -339,6 +364,7 @@ def train_model(
 
     history = []
     best_loss = float("inf")
+    best_score = float("-inf")
     no_improve = 0
     start_epoch = 1
 
@@ -346,6 +372,7 @@ def train_model(
         checkpoint = _load_checkpoint(resume_path, model, optimizer, scheduler)
         history = checkpoint.get("history", [])
         best_loss = checkpoint.get("best_loss", best_loss)
+        best_score = checkpoint.get("best_score", best_score)
         start_epoch = checkpoint.get("epoch", 0) + 1
         print(f"Resuming from epoch {start_epoch}")
 
@@ -411,6 +438,8 @@ def train_model(
             f"val_loss={val_metrics['loss']:.4f} | "
             f"lineage_acc={val_metrics['lineage_acc']:.4f} | "
             f"subtype_acc={val_metrics['subtype_acc']:.4f} | "
+            f"lineage_f1={val_metrics['lineage_macro_f1']:.4f} | "
+            f"subtype_f1={val_metrics['subtype_macro_f1']:.4f} | "
             f"focal_gamma={focal_gamma:.2f} | "
             f"label_smoothing={label_smoothing:.3f} | "
             f"time={elapsed:.1f}s"
@@ -418,11 +447,40 @@ def train_model(
 
         history.append({"epoch": epoch, **val_metrics, "train_loss": train_loss})
         print(f"Saving checkpoint for epoch {epoch}...", flush=True)
-        saved_path = _save_checkpoint(checkpoint_dir, model, optimizer, scheduler, epoch, history, best_loss, prefix="checkpoint")
+
+        weighted_acc_score = (
+            best_lineage_weight * val_metrics["lineage_acc"]
+            + best_subtype_weight * val_metrics["subtype_acc"]
+        )
+        weighted_f1_score = (
+            best_lineage_weight * val_metrics["lineage_macro_f1"]
+            + best_subtype_weight * val_metrics["subtype_macro_f1"]
+        )
+        if best_criterion == "weighted_f1":
+            current_score = weighted_f1_score
+        else:
+            current_score = weighted_acc_score
+        if best_criterion == "loss":
+            improved = val_metrics["loss"] < best_loss
+        else:
+            improved = current_score > best_score
+
+        saved_path = _save_last_checkpoint(
+            checkpoint_dir,
+            model,
+            optimizer,
+            scheduler,
+            epoch,
+            history,
+            best_loss,
+            best_score,
+            best_criterion,
+        )
         print(f"Checkpoint saved: {saved_path}", flush=True)
 
-        if val_metrics["loss"] < best_loss:
+        if improved:
             best_loss = val_metrics["loss"]
+            best_score = current_score
             no_improve = 0
             best_path = checkpoint_dir / "best_checkpoint.pt"
             print(f"Saving best checkpoint to {best_path}", flush=True)
@@ -433,11 +491,17 @@ def train_model(
                 "scheduler_state": scheduler.state_dict(),
                 "history": history,
                 "best_loss": best_loss,
+                "best_score": best_score,
+                "best_criterion": best_criterion,
             }, best_path)
             print(f"Best checkpoint saved: {best_path}", flush=True)
         else:
             no_improve += 1
-            print(f"  No improvement for {no_improve}/{patience} epochs (best_loss={best_loss:.4f})", flush=True)
+            print(
+                f"  No improvement for {no_improve}/{patience} epochs "
+                f"(best_loss={best_loss:.4f}, best_score={best_score:.4f}, criterion={best_criterion})",
+                flush=True,
+            )
             if no_improve >= patience:
                 print(f"Early stopping at epoch {epoch} (patience={patience} reached)", flush=True)
                 break
