@@ -1,7 +1,9 @@
 import random
+import csv
+import re
 from collections import Counter
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import torch
 from PIL import Image
@@ -12,6 +14,7 @@ from torchvision import transforms
 import config
 
 VALID_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+CELL_ID_RE = re.compile(r"cell_(\d+)_")
 
 
 def _canonical_subtype(folder_name: str) -> str:
@@ -59,6 +62,113 @@ def _collect_samples(root: Path, include_hybrid: bool = False):
     return samples
 
 
+def _extract_cell_id(image_path: Path):
+    match = CELL_ID_RE.search(image_path.name)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _load_cell_centers(metadata_dir: Path) -> Dict[int, Tuple[float, float]]:
+    cbr_path = metadata_dir / "cbr.csv"
+    if not cbr_path.exists():
+        return {}
+
+    centers: Dict[int, Tuple[float, float]] = {}
+    with cbr_path.open("r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            idx_raw = row.get("index")
+            x_raw = row.get("axis-0")
+            y_raw = row.get("axis-1")
+            if idx_raw is None or x_raw is None or y_raw is None:
+                continue
+            try:
+                cell_id = int(float(idx_raw))
+                x = float(x_raw)
+                y = float(y_raw)
+            except ValueError:
+                continue
+            centers[cell_id] = (x, y)
+    return centers
+
+
+def _group_id_for_sample(image_path: Path, centers: Dict[int, Tuple[float, float]], tile_size: int):
+    cell_id = _extract_cell_id(image_path)
+    if cell_id is not None and cell_id in centers:
+        x, y = centers[cell_id]
+        gx = int(x // tile_size)
+        gy = int(y // tile_size)
+        return f"tile_{gx}_{gy}"
+    # Fall back to per-image group if we cannot map metadata.
+    return f"file_{image_path.stem}"
+
+
+def _split_indices_random(samples, train_fraction: float, seed: int):
+    _, lineage_labels, _ = zip(*samples)
+    return train_test_split(
+        list(range(len(samples))),
+        train_size=train_fraction,
+        stratify=lineage_labels,
+        random_state=seed,
+    )
+
+
+def _split_indices_spatial(samples, train_fraction: float, seed: int, metadata_dir: Path, tile_size: int):
+    centers = _load_cell_centers(metadata_dir)
+    groups = [_group_id_for_sample(path, centers, tile_size) for path, _, _ in samples]
+
+    group_to_indices = {}
+    for idx, group_id in enumerate(groups):
+        group_to_indices.setdefault(group_id, []).append(idx)
+
+    unique_groups = sorted(group_to_indices.keys())
+    group_labels = []
+    for group_id in unique_groups:
+        lineage_counts = Counter(samples[idx][1] for idx in group_to_indices[group_id])
+        group_labels.append(lineage_counts.most_common(1)[0][0])
+
+    # Prefer stratified group split; fall back to non-stratified if class/group counts are too small.
+    try:
+        train_groups, _ = train_test_split(
+            unique_groups,
+            train_size=train_fraction,
+            stratify=group_labels,
+            random_state=seed,
+        )
+    except ValueError:
+        train_groups, _ = train_test_split(
+            unique_groups,
+            train_size=train_fraction,
+            random_state=seed,
+        )
+
+    train_group_set = set(train_groups)
+    train_idx = [idx for idx, group_id in enumerate(groups) if group_id in train_group_set]
+    val_idx = [idx for idx, group_id in enumerate(groups) if group_id not in train_group_set]
+    return train_idx, val_idx, groups
+
+
+def _export_split_manifest(path: Path, samples, train_idx, val_idx, group_ids):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    train_idx_set = set(train_idx)
+    val_idx_set = set(val_idx)
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["image_path", "lineage_idx", "subtype_idx", "split", "group_id"])
+        for idx, (image_path, lineage_idx, subtype_idx) in enumerate(samples):
+            if idx in train_idx_set:
+                split = "train"
+            elif idx in val_idx_set:
+                split = "val"
+            else:
+                split = "unknown"
+            writer.writerow([str(image_path), lineage_idx, subtype_idx, split, group_ids[idx]])
+
+
 class HierarchicalCellDataset(Dataset):
     def __init__(self, samples, image_size: int, augment: bool = False):
         self.samples = samples
@@ -101,6 +211,10 @@ def build_loaders(
     build_train_loader: bool = True,
     augment: bool = True,
     subset_fraction: float = 1.0,
+    split_mode: str = "spatial",
+    spatial_tile_size: int = 1024,
+    metadata_dir: Path = None,
+    split_export_path: Path = None,
 ):
     samples = _collect_samples(config.DATA_ROOT, include_hybrid=include_hybrid)
     if len(samples) == 0:
@@ -113,14 +227,27 @@ def build_loaders(
 
     random.seed(seed)
     samples = random.sample(samples, len(samples))
-    _, lineage_labels, _ = zip(*samples)
+    if split_mode == "spatial":
+        metadata_root = Path(metadata_dir) if metadata_dir else (config.DATA_ROOT / "metadata_code")
+        train_idx, val_idx, group_ids = _split_indices_spatial(
+            samples,
+            train_fraction=train_fraction,
+            seed=seed,
+            metadata_dir=metadata_root,
+            tile_size=spatial_tile_size,
+        )
+        print(
+            f"Split mode: spatial | tile_size={spatial_tile_size} | metadata={metadata_root} | train={len(train_idx)} val={len(val_idx)}",
+            flush=True,
+        )
+    else:
+        train_idx, val_idx = _split_indices_random(samples, train_fraction=train_fraction, seed=seed)
+        group_ids = [f"random_{idx}" for idx in range(len(samples))]
+        print(f"Split mode: random | train={len(train_idx)} val={len(val_idx)}", flush=True)
 
-    train_idx, val_idx = train_test_split(
-        list(range(len(samples))),
-        train_size=train_fraction,
-        stratify=lineage_labels,
-        random_state=seed,
-    )
+    if split_export_path:
+        _export_split_manifest(Path(split_export_path), samples, train_idx, val_idx, group_ids)
+        print(f"Saved split manifest to {split_export_path}", flush=True)
 
     train_samples = [samples[i] for i in train_idx]
     val_samples = [samples[i] for i in val_idx]

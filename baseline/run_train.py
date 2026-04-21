@@ -24,6 +24,14 @@ def parse_args():
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
     parser.add_argument("--subset", type=float, default=1.0, help="Fraction of training set to use (e.g. 0.2 for quick ablation). Stratified by lineage.")
+    parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial",
+                        help="Train/val split mode. 'spatial' reduces leakage by grouping nearby cells using metadata coordinates.")
+    parser.add_argument("--spatial-tile-size", type=int, default=1024,
+                        help="Tile size (in coordinate units) used for spatial grouping when --split-mode spatial.")
+    parser.add_argument("--metadata-dir", type=str, default=None,
+                        help="Path to metadata folder containing cbr.csv (defaults to Data/metadata_code).")
+    parser.add_argument("--split-export", type=str, default=None,
+                        help="Optional CSV path to export the resolved train/val split manifest.")
     # Per-subtype class weights (applied inside each lineage head's cross-entropy loss)
     parser.add_argument("--weight-invasive-tumor",        type=float, default=1.0, help="Class weight for Invasive_Tumor.")
     parser.add_argument("--weight-prolif-invasive-tumor", type=float, default=1.0, help="Class weight for Prolif_Invasive_Tumor.")
@@ -55,6 +63,10 @@ def main():
         include_hybrid=args.hybrid,
         augment=not args.no_augment,
         subset_fraction=args.subset,
+        split_mode=args.split_mode,
+        spatial_tile_size=args.spatial_tile_size,
+        metadata_dir=Path(args.metadata_dir) if args.metadata_dir else None,
+        split_export_path=Path(args.split_export) if args.split_export else None,
     )
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
