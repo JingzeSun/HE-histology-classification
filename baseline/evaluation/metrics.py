@@ -11,6 +11,15 @@ from sklearn.metrics import (
 import config
 
 
+def _subtype_offsets():
+    offsets = []
+    running = 0
+    for lineage in config.LINEAGES:
+        offsets.append(running)
+        running += len(config.SUBTYPE_MAP[lineage])
+    return offsets, running
+
+
 def softmax(logits: np.ndarray) -> np.ndarray:
     exp = np.exp(logits - np.max(logits, axis=1, keepdims=True))
     return exp / exp.sum(axis=1, keepdims=True)
@@ -33,15 +42,43 @@ def compute_lineage_metrics(logits: np.ndarray, targets: np.ndarray):
     }
 
 
-def compute_subtype_metrics(subtype_logits_per_sample, lineage_logits: np.ndarray, targets: np.ndarray):
-    preds = []
-    for sample_logits, lineage_logit in zip(subtype_logits_per_sample, lineage_logits):
+def compute_subtype_metrics(
+    subtype_logits_per_sample,
+    lineage_logits: np.ndarray,
+    lineage_targets: np.ndarray,
+    subtype_targets_local: np.ndarray,
+):
+    offsets, total_subtypes = _subtype_offsets()
+
+    global_targets = []
+    global_preds = []
+    for sample_logits, lineage_logit, lineage_target, subtype_target_local in zip(
+        subtype_logits_per_sample,
+        lineage_logits,
+        lineage_targets,
+        subtype_targets_local,
+    ):
         lineage_pred = int(np.argmax(lineage_logit))
         head_name = f"lineage_{lineage_pred}"
-        preds.append(int(np.argmax(sample_logits[head_name])))
+        subtype_pred_local = int(np.argmax(sample_logits[head_name]))
 
-    macro_f1 = f1_score(targets, preds, average="macro")
-    precision, recall, f1, support = precision_recall_fscore_support(targets, preds, average=None, zero_division=0)
+        global_target = offsets[int(lineage_target)] + int(subtype_target_local)
+        global_pred = offsets[lineage_pred] + subtype_pred_local
+        global_targets.append(global_target)
+        global_preds.append(global_pred)
+
+    global_targets = np.array(global_targets)
+    global_preds = np.array(global_preds)
+
+    macro_f1 = f1_score(global_targets, global_preds, average="macro", zero_division=0)
+    labels = list(range(total_subtypes))
+    precision, recall, f1, support = precision_recall_fscore_support(
+        global_targets,
+        global_preds,
+        labels=labels,
+        average=None,
+        zero_division=0,
+    )
 
     return {
         "macro_f1": macro_f1,
@@ -49,7 +86,7 @@ def compute_subtype_metrics(subtype_logits_per_sample, lineage_logits: np.ndarra
         "recall_per_class": recall.tolist(),
         "f1_per_class": f1.tolist(),
         "support_per_class": support.tolist(),
-        "predictions": np.array(preds),
+        "predictions": global_preds,
     }
 
 

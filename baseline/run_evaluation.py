@@ -169,7 +169,12 @@ def main():
     subtype_targets = torch.cat(subtype_targets, dim=0).numpy()
 
     lineage_metrics = compute_lineage_metrics(lineage_logits.numpy(), lineage_targets)
-    subtype_metrics = compute_subtype_metrics(subtype_logits_per_sample, lineage_logits.numpy(), subtype_targets)
+    subtype_metrics = compute_subtype_metrics(
+        subtype_logits_per_sample,
+        lineage_logits.numpy(),
+        lineage_targets,
+        subtype_targets,
+    )
     hierarchical = hierarchical_accuracy_result(lineage_logits.numpy(), lineage_targets, subtype_logits_per_sample, subtype_targets)
 
     print("\nEvaluation Results")
@@ -189,7 +194,6 @@ def main():
 
     # Per-lineage subtype confusion matrices
     # subtype_targets are LOCAL (0-based per lineage), so filter by lineage_targets
-    subtype_preds_arr = subtype_metrics["predictions"]
     for lin_idx, lin_name in enumerate(config.LINEAGES):
         lin_subtypes = config.SUBTYPE_MAP.get(lin_name, [])
         n_sub = len(lin_subtypes)
@@ -199,7 +203,13 @@ def main():
         if mask.sum() == 0:
             continue
         tgt_local = subtype_targets[mask]
-        prd_local = subtype_preds_arr[mask]
+        prd_local = []
+        sample_indices = np.where(mask)[0]
+        for sample_idx in sample_indices:
+            head_name = f"lineage_{lin_idx}"
+            local_pred = int(np.argmax(subtype_logits_per_sample[sample_idx][head_name]))
+            prd_local.append(local_pred)
+        prd_local = np.array(prd_local)
         local_labels = list(range(n_sub))
         cm = sk_confusion_matrix(tgt_local, prd_local, labels=local_labels)
         fig_sub_cm, ax_sub_cm = plt.subplots(figsize=(max(5, n_sub * 1.4), max(4, n_sub * 1.2)))

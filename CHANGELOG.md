@@ -4,6 +4,70 @@ All notable changes to the DATA3888 hierarchical H&E cell classification project
 
 ---
 
+## [v0.6.0] — 2026-04-22 — E2E Training/Evaluation Overhaul, Leakage-Safe Split, and Experiment Framework
+
+### Changes
+
+#### Defaults and model-selection policy
+- **Default subtype head remains `linear`** for baseline training/evaluation (`--head linear` by default).
+- Best-checkpoint selection is now configurable via `--best-criterion` with support for:
+  - `weighted_acc`
+  - `weighted_f1`
+  - `loss`
+- **New default best policy**: `weighted_f1` with equal weights (`--best-lineage-weight 0.5`, `--best-subtype-weight 0.5`).
+
+#### Checkpoint policy simplification
+- Removed per-epoch checkpoint artifacts (`checkpoint_epoch*.pt`) from normal training flow.
+- Training now keeps only:
+  - `last_checkpoint.pt` (latest state, overwritten each epoch)
+  - `best_checkpoint.pt` (according to selected best criterion)
+- Final model file (`--output`) is still saved after training.
+
+#### Resume and save robustness
+- If `--resume` already reached target `--epochs`, training loop is skipped and the loaded model is directly saved as final output.
+- Final output path now auto-creates parent directory before saving (prevents runtime failure on missing dirs).
+- Resume loading improved with fallback search over nearby checkpoint candidates when a resume file is invalid/corrupted.
+
+#### Leakage-safe split integration
+- Added spatial split support for baseline data loading using metadata coordinates (`Data/metadata_code/cbr.csv`).
+- New loader/training controls:
+  - `--split-mode {spatial,random}`
+  - `--spatial-tile-size`
+  - `--metadata-dir`
+  - `--split-export`
+- Spatial split groups nearby cells to reduce train/val leakage risk.
+
+#### Long-tail, regularisation, and ablation controls
+- Added configurable training knobs for single-variable experiments:
+  - `--focal-gamma`
+  - `--label-smoothing`
+  - `--weight-decay`
+  - `--grad-clip-norm`
+  - deferred reweighting: `--deferred-reweight-start`, `--deferred-reweight-ramp-epochs`
+  - multi-scale aug: `--multiscale-train`, `--multiscale-sizes`, `--crop-scale-min`, `--crop-scale-max`
+  - optional ViT backbone init: `--dino-init`
+
+#### Evaluation pipeline updates
+- Evaluation now accepts head and split-alignment options:
+  - `--head`
+  - `--split-mode`, `--spatial-tile-size`, `--metadata-dir`
+- Weight loading made robust for both raw `state_dict` and container checkpoints (`model_state`/`state_dict` keys).
+- Fixed non-UTF-8 character issue in evaluation plotting title.
+
+#### Output root alignment
+- Baseline config now prefers project-root directories for defaults:
+  - `Data/`
+  - `saved_models/`
+  - `results/`
+- Falls back to `baseline/` local dirs when project-root paths do not exist.
+
+#### Tooling and documentation additions
+- Added `baseline/suggest_weights.py` to suggest class-weight flags from evaluation summary (optionally with PCA overlap hints).
+- Added `EXPERIMENT_PLAYBOOK.md` with single-variable ablation matrix, expected effects, fallback logic, and command templates.
+- README refreshed to reflect current training/evaluation parameters and checkpoint policy.
+
+---
+
 ## [v0.5.0] — 2026-04-20 — Project Restructure & Per-Subtype Weighting
 
 ### Changes

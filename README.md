@@ -51,13 +51,27 @@ Trains a single model end-to-end with a two-level hierarchical loss: lineage hea
 | `--epochs` | `12` | Maximum training epochs |
 | `--batch-size` | `16` | Samples per batch |
 | `--lr` | `2e-4` | Peak learning rate (cosine schedule) |
+| `--weight-decay` | `1e-4` | AdamW weight decay |
 | `--warmup-ratio` | `0.1` | Fraction of steps used for LR warmup |
+| `--grad-clip-norm` | `0.0` | Gradient clipping max norm (0 disables clipping) |
+| `--label-smoothing` | `0.0` | Label smoothing for CE/Focal losses |
+| `--focal-gamma` | `0.0` | Focal loss gamma (>0 enables focal loss, 0 keeps CE) |
 | `--patience` | `15` | Early-stop if val loss doesn't improve for N epochs |
+| `--best-criterion` | `weighted_f1` | Best checkpoint rule: `weighted_f1`, `weighted_acc`, or `loss` |
+| `--best-lineage-weight` | `0.5` | Lineage weight used in weighted best criterion |
+| `--best-subtype-weight` | `0.5` | Subtype weight used in weighted best criterion |
 | `--subtype-weight` | `1.0` | Global scale factor for all subtype head losses |
 | `--immune-weight` | `1.0` | Extra class weight for Immune lineage in lineage loss |
 | `--weight-<subtype>` | `1.0` | Per-class weight inside each lineage head's cross-entropy |
 | `--no-augment` | — | Use only resize+normalise (disable flip/rotate/jitter) |
 | `--subset` | `1.0` | Stratified fraction of training data (e.g. `0.1` = 10%) |
+| `--deferred-reweight-start` | `1` | Epoch to start applying class weights (deferred reweighting) |
+| `--deferred-reweight-ramp-epochs` | `0` | Ramp epochs from 1.0 to target weights (0 = step switch) |
+| `--multiscale-train` | off | Enable multi-scale train augmentation |
+| `--multiscale-sizes` | `192,224,256` | Candidate sizes for multi-scale augmentation |
+| `--crop-scale-min` | `0.8` | Min RandomResizedCrop scale when multi-scale is off |
+| `--crop-scale-max` | `1.0` | Max RandomResizedCrop scale when multi-scale is off |
+| `--dino-init` | — | Optional external ViT backbone checkpoint for initialisation |
 | `--split-mode` | `spatial` | Train/val split strategy: `spatial` (leakage-safe) or `random` |
 | `--spatial-tile-size` | `1024` | Spatial grouping tile size for `--split-mode spatial` |
 | `--metadata-dir` | `Data/metadata_code` | Metadata folder containing `cbr.csv` for spatial grouping |
@@ -66,6 +80,12 @@ Trains a single model end-to-end with a two-level hierarchical loss: lineage hea
 | `--checkpoint-dir` | `saved_models/` | Directory for saved checkpoints |
 | `--output` | auto | Path for final weight file |
 | `--hybrid` | — | Include hybrid-lineage classes in training |
+
+**Checkpoint policy (current behaviour):**
+- `last_checkpoint.pt`: overwritten every epoch with latest state.
+- `best_checkpoint.pt`: updated by `--best-criterion` (default `weighted_f1`, lineage/subtype weights `0.5/0.5`).
+- Per-epoch `checkpoint_epoch*.pt` files are no longer written.
+- Final `--output` model is still saved at end of run.
 
 **Per-subtype weight flags** (all default `1.0`, higher = stronger penalty for misclassifying that class):  
 `--weight-invasive-tumor` `--weight-prolif-invasive-tumor` `--weight-dcis-1` `--weight-dcis-2`  
