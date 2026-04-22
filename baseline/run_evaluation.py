@@ -1,4 +1,5 @@
 import argparse
+import re
 import time
 from pathlib import Path
 
@@ -29,8 +30,8 @@ from models import create_model
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
-    parser.add_argument("--model", choices=["vit", "mobilenet", "resnet"], default="resnet", help="Backbone model to evaluate.")
-    parser.add_argument("--head", choices=["linear", "mlp"], default="linear", help="Subtype head architecture used when training the checkpoint.")
+    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint.")
+    parser.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
     parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial", help="Validation split mode, should match training setup.")
@@ -51,9 +52,27 @@ def _extract_state_dict(payload):
     return payload
 
 
-def _load_eval_weights(model, weights_path: Path):
-    payload = torch.load(weights_path, map_location=config.DEVICE)
-    state_dict = _extract_state_dict(payload)
+def _infer_model_from_state_dict(state_dict):
+    if not isinstance(state_dict, dict):
+        return "resnet"
+    keys = state_dict.keys()
+    if any(k.startswith("backbone.class_token") or k.startswith("backbone.encoder") for k in keys):
+        return "vit"
+    if any(k.startswith("backbone.features.") for k in keys):
+        return "mobilenet"
+    return "resnet"
+
+
+def _infer_head_from_state_dict(state_dict):
+    if not isinstance(state_dict, dict):
+        return "linear"
+    for key in state_dict.keys():
+        if re.match(r"^subtype_heads\.lineage_\d+\.0\.weight$", key):
+            return "mlp"
+    return "linear"
+
+
+def _load_eval_weights(model, state_dict, weights_path: Path):
     if not isinstance(state_dict, dict):
         raise RuntimeError(f"Unsupported weights format in {weights_path}")
 
@@ -78,8 +97,34 @@ def main():
     cam_dir = output_dir / "cams"
     cam_dir.mkdir(parents=True, exist_ok=True)
 
+    weights_path = Path(args.weights)
+    if not weights_path.exists():
+        raise FileNotFoundError(f"Weights file not found: {weights_path}")
+
+    payload = torch.load(weights_path, map_location=config.DEVICE)
+    state_dict = _extract_state_dict(payload)
+
+    inferred_model = _infer_model_from_state_dict(state_dict)
+    inferred_head = _infer_head_from_state_dict(state_dict)
+
+    resolved_model = inferred_model if args.model == "auto" else args.model
+    resolved_head = inferred_head if args.head == "auto" else args.head
+
+    if resolved_model != inferred_model:
+        print(
+            f"Warning: requested --model {args.model} conflicts with checkpoint ({inferred_model}); using inferred model {inferred_model}.",
+            flush=True,
+        )
+        resolved_model = inferred_model
+    if resolved_head != inferred_head:
+        print(
+            f"Warning: requested --head {args.head} conflicts with checkpoint ({inferred_head}); using inferred head {inferred_head}.",
+            flush=True,
+        )
+        resolved_head = inferred_head
+
     print(
-        f"Starting evaluation: model={args.model}, head={args.head}, "
+        f"Starting evaluation: model={resolved_model}, head={resolved_head}, "
         f"weights={args.weights}, batch_size={args.batch_size}, cam_count={args.cam_count}, split_mode={args.split_mode}",
         flush=True,
     )
@@ -111,19 +156,15 @@ def main():
 
     print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
-    weights_path = Path(args.weights)
-    if not weights_path.exists():
-        raise FileNotFoundError(f"Weights file not found: {weights_path}")
-
     model = create_model(
-        args.model,
+        resolved_model,
         num_lineages=len(lineages),
         subtype_counts=subtype_counts,
-        mlp_head=(args.head == "mlp"),
+        mlp_head=(resolved_head == "mlp"),
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
-    _load_eval_weights(model, weights_path)
+    _load_eval_weights(model, state_dict, weights_path)
     model.eval()
     print(f"Model ready on device: {config.DEVICE}", flush=True)
 
