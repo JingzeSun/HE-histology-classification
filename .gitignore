@@ -13,7 +13,7 @@ env/
 Data/
 saved_models/
 *.zip
-
+pca/features/
 # Jupyter / analysis
 w5_SampleAnalysis/
 

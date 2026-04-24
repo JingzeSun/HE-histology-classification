@@ -506,3 +506,92 @@ The per-class weight mechanism (`--weight-<classname>`) is implemented correctly
 ### Fix
 
 See Run F in Section 13. Targeted weights of 6.0 and 5.0 for the two collapsed classes, with deferred ramp to preserve early training stability.
+
+---
+
+## 15. Update After vit_v2_focal (Run E)
+
+### Results
+
+| Metric | vit_linear_v2 (baseline) | vit_v2_focal | Delta |
+|---|---:|---:|---:|
+| Lineage macro F1 | 0.6992 | 0.6968 | −0.24 pp |
+| Lineage balanced acc | 0.6906 | 0.6871 | −0.35 pp |
+| top-2 accuracy | 0.9418 | **0.9466** | **+0.47 pp** |
+| Subtype macro F1 | 0.2972 | 0.2923 | −0.49 pp |
+| lineage_acc | 0.7283 | **0.7330** | **+0.47 pp** |
+| subtype_acc | 0.5833 | **0.5925** | **+0.92 pp** |
+| hierarchical_accuracy | 0.5412 | **0.5501** | **+0.89 pp** |
+
+### Per-class F1 changes (focal vs v2_linear)
+
+| Class | v2_linear | v2_focal | Delta |
+|---|---:|---:|---:|
+| Invasive_Tumor | 0.7707 | 0.7638 | −0.7 pp |
+| **Prolif_Invasive_Tumor** | **0.0** | **0.0** | **still collapsed** |
+| DCIS_1 | 0.5883 | 0.5780 | −1.0 pp |
+| DCIS_2 | 0.7072 | 0.7114 | +0.4 pp |
+| CD4+_T_Cells | 0.3297 | 0.3842 | **+5.5 pp** |
+| CD8+_T_Cells | 0.2122 | 0.1567 | −5.6 pp |
+| B_Cells | 0.0771 | 0.0789 | +0.2 pp |
+| Macrophages_1 | 0.1176 | 0.0460 | **−7.2 pp** |
+| **Macrophages_2** | **0.0** | **0.0** | **still collapsed** |
+| Endothelial | 0.2025 | 0.1069 | **−9.6 pp** |
+| Myoepi_ACTA2+ | 0.2871 | 0.2856 | −0.1 pp |
+| Myoepi_KRT15+ | 0.1771 | 0.3103 | **+13.3 pp** |
+| Perivascular-Like | 0.0444 | 0.0244 | −2.0 pp |
+| Stromal | 0.6468 | 0.6453 | −0.1 pp |
+
+### Gate result: FAILED
+
+- Hierarchical accuracy 0.5501 >= 0.530 ✓
+- Subtype macro F1 0.292 < 0.305 ✗ (missed by 1.3 pp)
+- Prolif_Invasive_Tumor F1 = 0 ✗ (collapse not resolved)
+- Macrophages_2 F1 = 0 ✗ (collapse not resolved)
+
+### Interpretation
+
+Focal loss with γ=1.0 produced **mixed, class-specific effects**. It substantially helped some medium-difficulty classes (Myoepi_KRT15+ +13 pp, CD4+_T_Cells +5 pp) while actively hurting others (Endothelial −10 pp, Macrophages_1 −7 pp, CD8+_T_Cells −6 pp). This suggests focal loss redistributes attention across mid-range classes but cannot break a complete class collapse — the collapsed classes have so little gradient signal that hard-example weighting has nothing to amplify.
+
+Hierarchical accuracy and subtype_acc improved marginally (+0.9 pp each), indicating the model's overall decision path is slightly better, but the collapsed classes are still drag factors on subtype macro F1.
+
+**Conclusion: focal loss alone is insufficient. The two collapsed classes need explicit per-class loss weights as planned in Run F.**
+
+---
+
+## 16. Next Step: Run F — Targeted Collapse Fix
+
+This is now unambiguously the correct path. Both collapsed classes survived focal loss unchanged; explicit per-class weights are the only remaining lever that directly targets intra-head imbalance.
+
+Run the command from Section 13:
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 32 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_collapse_fix \
+  --output saved_models/e2e/vit_v2_collapse_fix/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 6.0 \
+  --weight-macrophages-2 5.0 \
+  --deferred-reweight-start 8 --deferred-reweight-ramp-epochs 4
+```
+
+### What to watch during training
+
+- From epoch 8 onward, watch whether the Tumour subtype head starts predicting class index 1 (Prolif_Invasive_Tumor). If train diagnostics show subtype_acc dropping at epoch 8, that is expected — the head is being re-weighted.
+- If lineage_acc starts degrading significantly (> 2 pp), the weights may be pulling too hard; consider dropping `--weight-prolif-invasive-tumor` to 4.0.
+
+### Acceptance gate for Run F
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Hierarchical accuracy | >= 0.535 | Maintain the v2 + focal improvement |
+| Subtype macro F1 | >= 0.305 | Recover past focal run |
+| Prolif_Invasive_Tumor F1 | > 0.05 | Collapse must be broken |
+| Macrophages_2 F1 | > 0.05 | Collapse must be broken |
+| Lineage macro F1 | >= 0.685 | Hard floor — any lower means distribution distortion |
+
+If Run F meets the gate → this becomes the new best model. If lineage F1 collapses below 0.685, reduce both weights by 30% and retry.

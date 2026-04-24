@@ -2,7 +2,8 @@
 Step 1 — Feature Extraction (run on server)
 =============================================
 Extracts HOG features and ViT backbone embeddings for one or all lineages,
-then saves .npy arrays so pca_evaluation.py can be run locally with no data.
+applies PCA on the server, then saves small .npy arrays so pca_evaluation.py
+can be run locally with no data and no large files.
 
 Usage:
     python pca/extract_hog_features.py --lineage immune
@@ -16,16 +17,22 @@ Usage:
         --model-path /path/to/vit_hierarchical.pt
 
 Outputs saved to pca/features/<lineage>/:
-    hog_features.npy   (N, hog_dim)  float32
-    cnn_features.npy   (N, 768)      float32   [if model found]
-    labels.npy         (N,)          str
-    image_paths.npy    (N,)          str
+    hog_pca_coords.npy  (N, n_pca)  float32   PCA-reduced HOG coords
+    hog_evr.npy         (n_pca,)    float32   explained variance ratios
+    cnn_pca_coords.npy  (N, n_pca)  float32   [if model found]
+    cnn_evr.npy         (n_pca,)    float32   [if model found]
+    labels.npy          (N,)        str
+    image_paths.npy     (N,)        str
+
+These files are ~800 KB per lineage (vs 50-70 MB for raw features).
 """
 
 import argparse
 import sys
 import numpy as np
 from pathlib import Path
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
 
 SCRIPT_DIR   = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
@@ -50,6 +57,8 @@ def parse_args():
     p.add_argument("--data-dir",   type=str, default=None)
     p.add_argument("--model-path", type=str, default=None)
     p.add_argument("--max-per-class", type=int, default=MAX_PER_CLASS)
+    p.add_argument("--n-pca", type=int, default=50,
+                   help="Number of PCA components to save (default: 50)")
     p.add_argument("--no-cnn", action="store_true",
                    help="Skip CNN extraction (HOG only, much faster)")
     return p.parse_args()
@@ -132,7 +141,7 @@ def _extract_cnn(images: np.ndarray, model_path: Path) -> np.ndarray:
 
 
 def extract_one(lineage: str, data_root: Path, model_path: Path,
-                max_per_class: int, no_cnn: bool):
+                max_per_class: int, no_cnn: bool, n_pca: int = 50):
     import warnings
     warnings.filterwarnings("ignore")
 
@@ -156,11 +165,18 @@ def extract_one(lineage: str, data_root: Path, model_path: Path,
 
     print("\n  Extracting HOG features ...")
     x_hog = _extract_hog(images)
-    print(f"\n  HOG matrix: {x_hog.shape}")
-    np.save(out_dir / "hog_features.npy", x_hog)
-    np.save(out_dir / "labels.npy",       labels)
-    np.save(out_dir / "image_paths.npy",  paths)
-    print("  Saved hog_features.npy  labels.npy  image_paths.npy")
+    print(f"\n  HOG matrix: {x_hog.shape}  — applying PCA (n={n_pca}) on server ...")
+    n_comp_hog = min(n_pca, x_hog.shape[1], n - 1)
+    pca_hog = PCA(n_components=n_comp_hog, random_state=42)
+    x_hog_pca = pca_hog.fit_transform(StandardScaler().fit_transform(x_hog))
+    evr_hog   = pca_hog.explained_variance_ratio_
+    ev90_hog  = int(np.searchsorted(np.cumsum(evr_hog) * 100, 90)) + 1
+    print(f"  HOG PCA coords: {x_hog_pca.shape}  (PCs for 90% var: {ev90_hog})")
+    np.save(out_dir / "hog_pca_coords.npy", x_hog_pca)
+    np.save(out_dir / "hog_evr.npy",        evr_hog)
+    np.save(out_dir / "labels.npy",          labels)
+    np.save(out_dir / "image_paths.npy",     paths)
+    print("  Saved hog_pca_coords.npy  hog_evr.npy  labels.npy  image_paths.npy")
 
     if no_cnn:
         print("  Skipping CNN (--no-cnn)")
@@ -171,9 +187,16 @@ def extract_one(lineage: str, data_root: Path, model_path: Path,
         print("\n  Extracting CNN features (hierarchical ViT backbone) ...")
         try:
             x_cnn = _extract_cnn(images, model_path)
-            print(f"\n  CNN matrix: {x_cnn.shape}")
-            np.save(out_dir / "cnn_features.npy", x_cnn)
-            print("  Saved cnn_features.npy")
+            print(f"\n  CNN matrix: {x_cnn.shape}  — applying PCA (n={n_pca}) on server ...")
+            n_comp_cnn = min(n_pca, x_cnn.shape[1], n - 1)
+            pca_cnn    = PCA(n_components=n_comp_cnn, random_state=42)
+            x_cnn_pca  = pca_cnn.fit_transform(x_cnn)
+            evr_cnn    = pca_cnn.explained_variance_ratio_
+            ev90_cnn   = int(np.searchsorted(np.cumsum(evr_cnn) * 100, 90)) + 1
+            print(f"  CNN PCA coords: {x_cnn_pca.shape}  (PCs for 90% var: {ev90_cnn})")
+            np.save(out_dir / "cnn_pca_coords.npy", x_cnn_pca)
+            np.save(out_dir / "cnn_evr.npy",        evr_cnn)
+            print("  Saved cnn_pca_coords.npy  cnn_evr.npy")
         except Exception as e:
             print(f"  CNN failed: {e}")
             import traceback
@@ -183,7 +206,8 @@ def extract_one(lineage: str, data_root: Path, model_path: Path,
     print(f"\n  Done — {lineage.upper()}")
     for f in sorted(out_dir.iterdir()):
         arr = np.load(f, allow_pickle=True)
-        print(f"    {f.name:<30} shape={arr.shape}")
+        mb  = arr.nbytes / 1024 / 1024
+        print(f"    {f.name:<30} shape={arr.shape}  ({mb:.2f} MB)")
 
 
 def main():
@@ -195,7 +219,7 @@ def main():
 
     targets = list(LINEAGE_SUBTYPES.keys()) if args.lineage == "all" else [args.lineage]
     for lineage in targets:
-        extract_one(lineage, data_root, model_path, args.max_per_class, args.no_cnn)
+        extract_one(lineage, data_root, model_path, args.max_per_class, args.no_cnn, args.n_pca)
 
     print("\n" + "="*60)
     print("All extractions complete.")
