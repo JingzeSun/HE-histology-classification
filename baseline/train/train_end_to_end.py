@@ -358,7 +358,28 @@ def train_model(
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    # Differential learning rates: backbone gets 0.1x, projection 0.5x, heads 1x, subtype heads 2x
+    # This prevents the large pretrained backbone from dominating and lets classification heads learn faster.
+    if hasattr(model, "backbone"):
+        # ViT / ResNet: backbone attribute
+        param_groups = [
+            {"params": model.backbone.parameters(),     "lr": lr * 0.1},
+            {"params": model.projection.parameters(),   "lr": lr * 0.5},
+            {"params": model.lineage_head.parameters(), "lr": lr},
+            {"params": model.subtype_heads.parameters(),"lr": lr * 2.0},
+        ]
+    elif hasattr(model, "features"):
+        # MobileNet: features attribute
+        param_groups = [
+            {"params": model.features.parameters(),     "lr": lr * 0.1},
+            {"params": model.projection.parameters(),   "lr": lr * 0.5},
+            {"params": model.lineage_head.parameters(), "lr": lr},
+            {"params": model.subtype_heads.parameters(),"lr": lr * 2.0},
+        ]
+    else:
+        param_groups = list(model.parameters())
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
     subtype_counts = subtype_counts or [len(config.SUBTYPE_MAP[lineage]) for lineage in config.LINEAGES]
     scheduler = _build_scheduler(optimizer, train_loader, epochs, warmup_ratio)
 
@@ -666,4 +687,26 @@ def analyze_training_and_suggest_hyperparameters(history, train_loader, val_load
     else:
         print("\nNo major issues detected. Training parameters seem reasonable.")
 
-    print("="*60)
+    print("="*60)y) >= 10 and val_losses[-1] > val_losses[-5]:
+        suggestions.append("Validation loss increasing - consider early stopping or learning rate scheduling")
+
+    # Performance-based suggestions
+    if good_lineage_acc and good_subtype_acc:
+        print("\u2713 Excellent performance achieved!")
+        suggestions.append("Model performing well - consider fine-tuning with smaller learning rate")
+    elif good_lineage_acc:
+        print("\u2713 Good lineage performance, focus on subtype improvement")
+    else:
+        print("\u26a0 Performance needs improvement")
+
+    print(f"\nFinal Metrics: Lineage Acc={final_lineage_acc:.4f}, Subtype Acc={final_subtype_acc:.4f}")
+    print(f"Training Trend: Loss decreased {((initial_val_loss - recent_val_loss) / initial_val_loss * 100):+.1f}%")
+
+    if suggestions:
+        print("\nSuggested Improvements:")
+        for i, suggestion in enumerate(suggestions, 1):
+            print(f"{i}. {suggestion}")
+    else:
+        print("\nNo major issues detected. Training parameters seem reasonable.")
+
+    print("=" * 60)

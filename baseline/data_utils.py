@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
 import config
@@ -205,7 +205,8 @@ class HierarchicalCellDataset(Dataset):
                 transforms.RandomHorizontalFlip(p=0.5),
                 transforms.RandomVerticalFlip(p=0.5),
                 transforms.RandomRotation(degrees=90),
-                transforms.ColorJitter(brightness=0.05, contrast=0.05, saturation=0.05, hue=0.0),
+                transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.02),
+                transforms.RandomGrayscale(p=0.05),
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ])
@@ -306,15 +307,10 @@ def build_loaders(
             crop_scale_min=crop_scale_min,
             crop_scale_max=crop_scale_max,
         )
-        # Use (lineage_idx, subtype_idx) as key to correctly distinguish same local indices across lineages
-        combo_counter = Counter((lin, sub) for _, lin, sub in train_samples)
-        sample_weights = [1.0 / combo_counter[(lin, sub)] for _, lin, sub in train_samples]
-        sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
-
         train_loader = DataLoader(
             train_dataset,
             batch_size=batch_size,
-            sampler=sampler,
+            shuffle=True,
             num_workers=num_workers,
             pin_memory=False,
         )
