@@ -33,6 +33,7 @@ FOLDER_TO_CANONICAL = {
 EXCLUDED_FOLDERS = [
     "IRF7+_DCs",
     "LAMP3+_DCs",
+    "Mast_Cells",           # only 167 samples — too few to learn, drags down Immune macro F1
     "Unlabeled",
 ]
 
