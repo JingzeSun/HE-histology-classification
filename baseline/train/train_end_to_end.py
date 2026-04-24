@@ -687,26 +687,4 @@ def analyze_training_and_suggest_hyperparameters(history, train_loader, val_load
     else:
         print("\nNo major issues detected. Training parameters seem reasonable.")
 
-    print("="*60)y) >= 10 and val_losses[-1] > val_losses[-5]:
-        suggestions.append("Validation loss increasing - consider early stopping or learning rate scheduling")
-
-    # Performance-based suggestions
-    if good_lineage_acc and good_subtype_acc:
-        print("\u2713 Excellent performance achieved!")
-        suggestions.append("Model performing well - consider fine-tuning with smaller learning rate")
-    elif good_lineage_acc:
-        print("\u2713 Good lineage performance, focus on subtype improvement")
-    else:
-        print("\u26a0 Performance needs improvement")
-
-    print(f"\nFinal Metrics: Lineage Acc={final_lineage_acc:.4f}, Subtype Acc={final_subtype_acc:.4f}")
-    print(f"Training Trend: Loss decreased {((initial_val_loss - recent_val_loss) / initial_val_loss * 100):+.1f}%")
-
-    if suggestions:
-        print("\nSuggested Improvements:")
-        for i, suggestion in enumerate(suggestions, 1):
-            print(f"{i}. {suggestion}")
-    else:
-        print("\nNo major issues detected. Training parameters seem reasonable.")
-
-    print("=" * 60)
+    print("="*60)
