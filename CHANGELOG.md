@@ -4,6 +4,101 @@ All notable changes to the DATA3888 hierarchical H&E cell classification project
 
 ---
 
+## [v0.6.0] — 2026-04-22 — E2E Training/Evaluation Overhaul, Leakage-Safe Split, and Experiment Framework
+
+### Changes
+
+#### Defaults and model-selection policy
+- **Default subtype head remains `linear`** for baseline training/evaluation (`--head linear` by default).
+- Best-checkpoint selection is now configurable via `--best-criterion` with support for:
+  - `weighted_acc`
+  - `weighted_f1`
+  - `loss`
+- **New default best policy**: `weighted_f1` with equal weights (`--best-lineage-weight 0.5`, `--best-subtype-weight 0.5`).
+
+#### Checkpoint policy simplification
+- Removed per-epoch checkpoint artifacts (`checkpoint_epoch*.pt`) from normal training flow.
+- Training now keeps only:
+  - `last_checkpoint.pt` (latest state, overwritten each epoch)
+  - `best_checkpoint.pt` (according to selected best criterion)
+- Final model file (`--output`) is still saved after training.
+
+#### Resume and save robustness
+- If `--resume` already reached target `--epochs`, training loop is skipped and the loaded model is directly saved as final output.
+- Final output path now auto-creates parent directory before saving (prevents runtime failure on missing dirs).
+- Resume loading improved with fallback search over nearby checkpoint candidates when a resume file is invalid/corrupted.
+
+#### Leakage-safe split integration
+- Added spatial split support for baseline data loading using metadata coordinates (`Data/metadata_code/cbr.csv`).
+- New loader/training controls:
+  - `--split-mode {spatial,random}`
+  - `--spatial-tile-size`
+  - `--metadata-dir`
+  - `--split-export`
+- Spatial split groups nearby cells to reduce train/val leakage risk.
+
+#### Long-tail, regularisation, and ablation controls
+- Added configurable training knobs for single-variable experiments:
+  - `--focal-gamma`
+  - `--label-smoothing`
+  - `--weight-decay`
+  - `--grad-clip-norm`
+  - deferred reweighting: `--deferred-reweight-start`, `--deferred-reweight-ramp-epochs`
+  - multi-scale aug: `--multiscale-train`, `--multiscale-sizes`, `--crop-scale-min`, `--crop-scale-max`
+  - optional ViT backbone init: `--dino-init`
+
+#### Evaluation pipeline updates
+- Evaluation now accepts head and split-alignment options:
+  - `--head`
+  - `--split-mode`, `--spatial-tile-size`, `--metadata-dir`
+- Weight loading made robust for both raw `state_dict` and container checkpoints (`model_state`/`state_dict` keys).
+- Fixed non-UTF-8 character issue in evaluation plotting title.
+
+#### Output root alignment
+- Baseline config now prefers project-root directories for defaults:
+  - `Data/`
+  - `saved_models/`
+  - `results/`
+- Falls back to `baseline/` local dirs when project-root paths do not exist.
+
+#### Tooling and documentation additions
+- Added `baseline/suggest_weights.py` to suggest class-weight flags from evaluation summary (optionally with PCA overlap hints).
+- Added `EXPERIMENT_PLAYBOOK.md` with single-variable ablation matrix, expected effects, fallback logic, and command templates.
+- README refreshed to reflect current training/evaluation parameters and checkpoint policy.
+
+---
+
+## [v0.5.0] — 2026-04-20 — Project Restructure & Per-Subtype Weighting
+
+### Changes
+
+#### Project structure
+- **Deleted** top-level `models/`, `train/`, `evaluation/`, `run_train.py`, `run_evaluation.py`, `config.py`, `data_utils.py`, `test_quick.py`, `test_speed.py`.
+- Reorganised into two self-contained folders:
+  - `baseline/` — end-to-end hierarchical training (ViT / ResNet18 / MobileNetV2).
+  - `hierarchical/` — stagewise training (`step1_split.py` + `step2_train.py`), renamed from `hierarchical_resnet/`.
+- Added `install.sh` and root-level `requirements.txt` for server setup (CUDA 12.8).
+
+#### `baseline/run_train.py`
+- Added 14 per-subtype class-weight CLI arguments (`--weight-invasive-tumor`, `--weight-prolif-invasive-tumor`, `--weight-dcis-1`, `--weight-dcis-2`, `--weight-cd4-t-cells`, `--weight-cd8-t-cells`, `--weight-b-cells`, `--weight-macrophages-1`, `--weight-macrophages-2`, `--weight-endothelial`, `--weight-myoepi-acta2`, `--weight-myoepi-krt15`, `--weight-perivascular-like`, `--weight-stromal`).
+- Builds `subtype_class_weights` dict (keyed by lineage index) and passes it to `train_end_to_end()`.
+
+#### `baseline/train/train_end_to_end.py`
+- `_compute_hierarchical_loss()`: added `subtype_class_weights` parameter; passes per-class weight tensor to `F.cross_entropy()` for each lineage head.
+- `train_epoch()`, `train_model()`: propagate `subtype_class_weights` through call chain.
+
+#### `hierarchical/step2_train.py` (formerly `hierarchical_resnet/step2_train.py`)
+- **Added ViT-B/16 backbone support** alongside existing ResNet-18.
+- Added `build_backbone(backbone_name, num_classes)` factory: supports `'resnet18'` and `'vit_b16'` (torchvision pretrained ImageNet1K_V1).
+- Added `get_optimizer(backbone_name, model)` for differential learning rates (backbone LR vs. head LR).
+- Interactive prompt at startup: user selects backbone before selecting which models to train.
+- Output directories now include backbone suffix (e.g. `h_model_outputs/flat_vit_b16/`).
+
+#### `README.md`
+- Rewritten from stub to full documentation covering both `baseline/` and `hierarchical/` pipelines, parameters, and usage examples.
+
+---
+
 ## [v0.4.0] — 2026-04-19 — Architecture & Training Improvements
 
 ### Problems

@@ -1,0 +1,597 @@
+# E2E Spatial Experiment Record and Next-Step Plan
+
+## Scope
+This report compares the two latest spatial E2E runs:
+- ViT + Linear head: results/e2e/vit_linear_spatial/evaluation_summary.txt
+- ViT + MLP head: results/e2e/vit_mlp_spatial/evaluation_summary.txt
+
+Reference workflow and ablation principles follow EXPERIMENT_PLAYBOOK.md.
+
+---
+
+## 1. Head Comparison (Spatial Only)
+
+### Summary table
+
+| Metric | ViT + Linear | ViT + MLP | Better |
+|---|---:|---:|---|
+| Lineage macro F1 | 0.6597 | 0.6588 | Linear (tiny) |
+| Lineage balanced acc | 0.6689 | 0.6724 | MLP (tiny) |
+| Lineage top-2 acc | 0.9202 | 0.9294 | MLP |
+| Subtype macro F1 (14-class global) | 0.3105 | 0.3025 | Linear |
+| Subtype accuracy | 0.5029 | 0.4825 | Linear |
+| Hierarchical accuracy | 0.4469 | 0.4289 | Linear |
+
+### Decision
+For spatial runs, the Linear head is currently the stronger deployment candidate.
+Reason: the target metrics (Subtype accuracy and Hierarchical accuracy) are clearly higher with Linear.
+
+---
+
+## 2. Class-Level Diagnosis (from ViT + Linear Spatial)
+
+Current subtype order (global 14 classes):
+1. Invasive_Tumor
+2. Prolif_Invasive_Tumor
+3. DCIS_1
+4. DCIS_2
+5. CD4+_T_Cells
+6. CD8+_T_Cells
+7. B_Cells
+8. Macrophages_1
+9. Macrophages_2
+10. Endothelial
+11. Myoepi_ACTA2+
+12. Myoepi_KRT15+
+13. Perivascular-Like
+14. Stromal
+
+### Most critical weak classes (F1)
+- Perivascular-Like: F1 0.0447, recall 0.0265 (critical failure)
+- Macrophages_2: F1 0.0757
+- Macrophages_1: F1 0.1488
+- Prolif_Invasive_Tumor: F1 0.1605
+- B_Cells: F1 0.1662
+- CD8+_T_Cells: F1 0.1784
+- Endothelial: F1 0.2046
+
+### Stronger classes
+- DCIS_2: F1 0.6935
+- Invasive_Tumor: F1 0.6297
+- DCIS_1: F1 0.5679
+- Stromal: F1 0.5720
+
+Interpretation: the long-tail and immune/stromal minority subtypes are still the main bottleneck.
+
+---
+
+## 3. Weighting Strategy Recommendation
+
+Use ViT + Linear as baseline and increase attention to weak immune/stromal classes.
+
+### Recommended initial weights (v1)
+- immune-weight: 1.30
+- subtype-weight: 1.20
+
+Per-subtype:
+- weight-perivascular-like: 3.00
+- weight-macrophages-2: 2.60
+- weight-macrophages-1: 2.20
+- weight-prolif-invasive-tumor: 2.00
+- weight-b-cells: 2.00
+- weight-cd8-t-cells: 1.90
+- weight-endothelial: 1.70
+- weight-cd4-t-cells: 1.60
+- weight-myoepi-krt15: 1.40
+- weight-myoepi-acta2: 1.30
+- weight-invasive-tumor: 1.00
+- weight-dcis-1: 1.00
+- weight-dcis-2: 1.00
+- weight-stromal: 1.00
+
+Why this direction:
+- It directly targets lowest-F1 and lowest-recall classes.
+- It avoids over-penalizing already-strong tumor classes.
+- It preserves optimization stability by using moderate boosts first, then escalating only where needed.
+
+---
+
+## 4. Next-Step Ablation Plan (single variable changes)
+
+All runs keep:
+- model vit
+- head linear
+- split-mode spatial
+- same metadata path and split export policy
+- best criterion weighted_f1 (0.5 lineage + 0.5 subtype)
+
+### Run A: Weighted baseline (weights only)
+Goal: check if class reweighting alone lifts subtype/hierarchical.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 20 --batch-size 32 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_linear_spatial_w1 \
+  --output saved_models/e2e/vit_linear_spatial_w1/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --immune-weight 1.30 --subtype-weight 1.20 \
+  --weight-perivascular-like 3.0 \
+  --weight-macrophages-2 2.6 --weight-macrophages-1 2.2 \
+  --weight-prolif-invasive-tumor 2.0 --weight-b-cells 2.0 --weight-cd8-t-cells 1.9 \
+  --weight-endothelial 1.7 --weight-cd4-t-cells 1.6 \
+  --weight-myoepi-krt15 1.4 --weight-myoepi-acta2 1.3
+```
+
+### Run B: Deferred reweight only
+Goal: improve stability vs immediate heavy weighting.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 20 --batch-size 32 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_linear_spatial_w1_deferred \
+  --output saved_models/e2e/vit_linear_spatial_w1_deferred/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --immune-weight 1.30 --subtype-weight 1.20 \
+  --deferred-reweight-start 6 --deferred-reweight-ramp-epochs 5 \
+  --weight-perivascular-like 3.0 \
+  --weight-macrophages-2 2.6 --weight-macrophages-1 2.2 \
+  --weight-prolif-invasive-tumor 2.0 --weight-b-cells 2.0 --weight-cd8-t-cells 1.9 \
+  --weight-endothelial 1.7 --weight-cd4-t-cells 1.6 \
+  --weight-myoepi-krt15 1.4 --weight-myoepi-acta2 1.3
+```
+
+### Run C: Focal only (same as baseline, no extra class weights)
+Goal: test if hard-example focus helps weak classes without manual reweight complexity.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 20 --batch-size 32 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_linear_spatial_focal \
+  --output saved_models/e2e/vit_linear_spatial_focal/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --focal-gamma 1.5
+```
+
+### Run D: Regularization stabilization
+Goal: reduce overfitting while preserving minority gains.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 20 --batch-size 32 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_linear_spatial_reg \
+  --output saved_models/e2e/vit_linear_spatial_reg/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-decay 5e-4 --label-smoothing 0.05 --grad-clip-norm 1.0
+```
+
+---
+
+## 5. Evaluation Rules (accept/reject)
+
+Use the same evaluation command style for each run and compare against ViT + Linear spatial baseline.
+
+Accept an experiment only if at least one condition is met without major collapse elsewhere:
+- Hierarchical accuracy +1.0 pp or more
+- Subtype macro F1 +1.5 pp or more
+- Perivascular-Like recall at least doubles from baseline
+
+Reject or revise if:
+- Lineage macro F1 drops by more than 1.0 pp
+- Strong classes (DCIS_2 / Invasive_Tumor / Stromal) collapse significantly
+- Validation curves become unstable across repeated runs
+
+---
+
+## 6. Immediate Recommendation
+
+Proceed with ViT + Linear as the main branch.
+Start with Run A (weighted baseline), then Run B (deferred reweight) for stability.
+Keep MLP as a secondary branch only if a future regularized MLP run beats Linear on hierarchical accuracy and subtype macro F1.
+
+---
+
+## 7. Update After Running vit_linear_spatial_w1
+
+Latest result path:
+- results/e2e/vit_linear_spatial_w1/evaluation_summary.txt
+
+Compared with the original ViT + Linear spatial baseline, this weighted run is an overall regression.
+
+### Key deltas (w1 minus baseline)
+- Lineage macro F1: 0.6436 vs 0.6597 (-1.61 pp)
+- Subtype macro F1: 0.2941 vs 0.3105 (-1.64 pp)
+- Subtype accuracy: 0.4591 vs 0.5029 (-4.37 pp)
+- Hierarchical accuracy: 0.4020 vs 0.4469 (-4.49 pp)
+
+### What improved
+- Perivascular-Like recall: 0.0397 vs 0.0265 (improved, but still very low)
+
+### What degraded most
+- Invasive_Tumor recall: 0.4406 vs 0.5519 (major drop)
+- Stromal recall: 0.4292 vs 0.5122 (major drop)
+
+Interpretation: current weighting is too aggressive and shifts decision boundaries away from major classes.
+
+## 8. Recommended Next Tuning (v2)
+
+### Strategy
+- Keep reweighting, but reduce all boosts to avoid global distribution distortion.
+- Enable deferred reweighting so early optimization stays stable.
+- Keep Perivascular-Like as the top-priority class, but lower its boost from 3.0.
+
+### Suggested weights v2
+- immune-weight 1.15
+- subtype-weight 1.10
+- deferred-reweight-start 8
+- deferred-reweight-ramp-epochs 6
+- weight-perivascular-like 2.2
+- weight-macrophages-2 2.0
+- weight-macrophages-1 1.7
+- weight-prolif-invasive-tumor 1.6
+- weight-b-cells 1.6
+- weight-cd8-t-cells 1.5
+- weight-endothelial 1.4
+- weight-cd4-t-cells 1.3
+- weight-myoepi-krt15 1.2
+- weight-myoepi-acta2 1.15
+
+### Run command (v2)
+
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 20 --batch-size 32 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_linear_spatial_w2_deferred \
+  --output saved_models/e2e/vit_linear_spatial_w2_deferred/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --immune-weight 1.15 --subtype-weight 1.10 \
+  --deferred-reweight-start 8 --deferred-reweight-ramp-epochs 6 \
+  --weight-perivascular-like 2.2 \
+  --weight-macrophages-2 2.0 --weight-macrophages-1 1.7 \
+  --weight-prolif-invasive-tumor 1.6 --weight-b-cells 1.6 --weight-cd8-t-cells 1.5 \
+  --weight-endothelial 1.4 --weight-cd4-t-cells 1.3 \
+  --weight-myoepi-krt15 1.2 --weight-myoepi-acta2 1.15
+
+### Acceptance gate for v2
+- Hierarchical accuracy must recover to at least 0.440.
+- Subtype macro F1 must recover to at least 0.305.
+- Perivascular-Like recall should stay >= 0.035.
+
+If these are not met, next action is to keep deferred reweighting but cut all class boosts by another 10-15%.
+
+---
+
+## 9. Update After Running vit_w1_deferred and vit_w2_deferred
+
+Latest result paths:
+- results/e2e/vit_w1_deferred/evaluation_summary.txt
+- results/e2e/vit_w2_deferred/evaluation_summary.txt
+
+### Delta versus original ViT + Linear spatial baseline
+
+Baseline (for reference):
+- lineage macro F1: 0.6597
+- subtype macro F1: 0.3105
+- hierarchical accuracy: 0.4469
+
+vit_w1_deferred:
+- lineage macro F1: 0.6518 (-0.79 pp)
+- subtype macro F1: 0.2993 (-1.13 pp)
+- hierarchical accuracy: 0.4207 (-2.62 pp)
+
+vit_w2_deferred:
+- lineage macro F1: 0.6522 (-0.76 pp)
+- subtype macro F1: 0.3009 (-0.97 pp)
+- hierarchical accuracy: 0.4305 (-1.64 pp)
+
+### Interpretation
+- Deferred reweighting helps compared with immediate reweighting (w2_deferred > w1_deferred and > w1).
+- But both deferred runs still underperform the original unweighted spatial baseline.
+- Minority uplift exists (Perivascular-Like F1/recall improved relative to baseline), but trade-off on major classes is still too large.
+
+## 10. Next Adjustment (v3: target-only, lighter)
+
+### Tuning logic
+- Keep deferred schedule (stability retained).
+- Reduce global scaling further.
+- Focus boost on only the most problematic classes; keep medium classes close to 1.0.
+
+### Suggested v3 parameters
+- immune-weight 1.08
+- subtype-weight 1.05
+- deferred-reweight-start 10
+- deferred-reweight-ramp-epochs 6
+- weight-perivascular-like 1.90
+- weight-macrophages-2 1.70
+- weight-macrophages-1 1.45
+- weight-prolif-invasive-tumor 1.35
+- weight-b-cells 1.35
+- weight-cd8-t-cells 1.30
+- weight-endothelial 1.25
+- weight-cd4-t-cells 1.15
+- weight-myoepi-krt15 1.10
+- weight-myoepi-acta2 1.08
+
+### Run command (v3)
+
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 20 --batch-size 32 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_w3_deferred_light \
+  --output saved_models/e2e/vit_w3_deferred_light/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --immune-weight 1.08 --subtype-weight 1.05 \
+  --deferred-reweight-start 10 --deferred-reweight-ramp-epochs 6 \
+  --weight-perivascular-like 1.9 \
+  --weight-macrophages-2 1.7 --weight-macrophages-1 1.45 \
+  --weight-prolif-invasive-tumor 1.35 --weight-b-cells 1.35 --weight-cd8-t-cells 1.3 \
+  --weight-endothelial 1.25 --weight-cd4-t-cells 1.15 \
+  --weight-myoepi-krt15 1.1 --weight-myoepi-acta2 1.08
+
+### Acceptance gate for v3
+- hierarchical accuracy >= 0.440
+- subtype macro F1 >= 0.306
+- lineage macro F1 >= 0.655
+- Perivascular-Like recall >= 0.035
+
+If v3 still misses these gates, stop increasing class weights and switch to a focal-only run (gamma 1.0) with all class weights reset to 1.0.
+
+---
+
+## 11. Update After Running vit_w3_deferred_light
+
+Latest result path:
+- results/e2e/vit_w3_deferred_light/evaluation_summary.txt
+
+### Comparison versus baseline and deferred runs
+
+Baseline (vit_linear_spatial):
+- lineage macro F1: 0.6597
+- subtype macro F1: 0.3105
+- hierarchical accuracy: 0.4469
+
+v1_deferred:
+- lineage macro F1: 0.6518
+- subtype macro F1: 0.2993
+- hierarchical accuracy: 0.4207
+
+v2_deferred:
+- lineage macro F1: 0.6522
+- subtype macro F1: 0.3009
+- hierarchical accuracy: 0.4305
+
+v3_deferred_light:
+- lineage macro F1: 0.6577
+- subtype macro F1: 0.3014
+- hierarchical accuracy: 0.4268
+
+### Interpretation
+- v3 improves lineage macro F1 and top-2 accuracy, and is the best deferred setting for lineage stability so far.
+- However, subtype macro F1 and hierarchical accuracy are still below baseline.
+- This confirms that further class-weight tuning is giving diminishing returns; the optimization is still paying too much cost on global subtype consistency.
+
+## 12. Update After vit_linear_v2 / vit_mlp_v2 (No-WRS Training)
+
+> **This supersedes the v4 focal-only plan.** v2 results establish a new baseline that is substantially above all prior spatial runs, making recovery-oriented plans from the old baseline obsolete.
+
+### What changed in the v2 training setup
+
+- `WeightedRandomSampler` removed → `shuffle=True`; imbalance handled via loss weighting instead
+- ColorJitter strengthened (`brightness=0.2, contrast=0.2, saturation=0.1, hue=0.02`); `RandomGrayscale(p=0.05)` added
+- Differential LR: backbone ×0.1, projection ×0.5, lineage head ×1.0, subtype heads ×2.0
+- `--subtype-weight 2.0` — global upweight for the subtype loss term
+- `--grad-clip-norm 1.0` — stabilises early ViT fine-tuning
+
+### Full comparison across all runs
+
+| Run | Lineage macro F1 | Subtype macro F1 | Subtype acc | Hierarchical acc |
+|---|---:|---:|---:|---:|
+| vit_linear_spatial (original baseline) | 0.6597 | 0.3105 | 0.5029 | 0.4469 |
+| vit_linear_spatial_w1 | 0.6436 | 0.2941 | 0.4591 | 0.4020 |
+| vit_w1_deferred | 0.6518 | 0.2993 | — | 0.4207 |
+| vit_w2_deferred | 0.6522 | 0.3009 | — | 0.4305 |
+| vit_w3_deferred_light | 0.6577 | 0.3014 | — | 0.4268 |
+| **vit_linear_v2** | **0.6992** | 0.2972 | **0.5833** | **0.5412** |
+| **vit_mlp_v2** | **0.6957** | 0.2834 | **0.5873** | **0.5481** |
+
+### Takeaways
+
+- v2 gains **+9 to +12 pp hierarchical accuracy** over everything before. The class reweighting experiments all failed because the real bottleneck was training setup, not loss weights.
+- Subtype macro F1 in v2 (0.297) is slightly below the original spatial baseline (0.311). The global gains came at a modest cost on rare-class recall balance.
+- Subtype accuracy (per-sample correct subtype rate) is substantially better in v2: 0.583 vs 0.503, meaning the model as a whole is far more reliable.
+
+**New baseline: vit_linear_v2** — lineage_acc 0.7283, subtype_acc 0.5833, hierarchical_accuracy 0.5412.
+
+---
+
+## 13. Revised Next Steps (from v2 Baseline)
+
+The remaining gap is **subtype macro F1**: v2 sits at 0.297, slightly below the old spatial run's 0.311. The weak classes are identical to before (Perivascular-Like, Macrophages_2, Prolif_Invasive_Tumor, B_Cells). The question is whether we can recover rare-class F1 without sacrificing the +10 pp hierarchical gain.
+
+All runs below inherit the full v2 setup:
+- `--model vit --head linear --batch-size 32 --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1`
+- `--split-mode spatial --metadata-dir Data/metadata_code`
+- `--best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5`
+
+### Run E: Focal loss on top of v2
+
+Goal: let the loss function naturally upweight hard examples without manual per-class boosting (which has repeatedly destabilised results).
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 32 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_focal \
+  --output saved_models/e2e/vit_v2_focal/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --focal-gamma 1.0
+```
+
+### Run F: Targeted reweighting for collapsed classes on v2
+
+Goal: fix the two class-collapse cases confirmed in post-run diagnosis (see Section 14).
+Only Prolif_Invasive_Tumor and Macrophages_2 get elevated weights; all other classes stay
+at 1.0 to avoid the broad-reweighting instability seen in w1/w2/w3.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 32 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_collapse_fix \
+  --output saved_models/e2e/vit_v2_collapse_fix/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 6.0 \
+  --weight-macrophages-2 5.0 \
+  --deferred-reweight-start 8 --deferred-reweight-ramp-epochs 4
+```
+
+Weight rationale:
+- Prolif_Invasive_Tumor: 656 / 5769 (Invasive_Tumor) ≈ 8.8× imbalance → weight 6.0 (slightly below inverse freq to avoid over-correction)
+- Macrophages_2: 286 / 1910 (Macrophages_1) ≈ 6.7× imbalance → weight 5.0
+- Deferred start at epoch 8 so the backbone stabilises before heavy class pressure is applied
+
+### Acceptance gate for both runs
+
+Accept if, relative to vit_linear_v2:
+- Hierarchical accuracy does not drop below **0.530** (no more than −1 pp)
+- Subtype macro F1 reaches **>= 0.305** (+0.8 pp recovery)
+- Prolif_Invasive_Tumor F1 > 0 and Macrophages_2 F1 > 0.05 (class collapse resolved)
+
+Reject and stop further tuning if lineage macro F1 drops below 0.685 — this signals the same distribution distortion seen in w1/w2/w3.
+
+### Priority
+
+Run E first (focal, lower risk — may also fix collapse via hard-example focus).
+Run F only if E still leaves Prolif_Invasive_Tumor or Macrophages_2 at F1 = 0.
+
+---
+
+## 14. Class Collapse Diagnosis — Prolif_Invasive_Tumor and Macrophages_2
+
+### Observation (from vit_linear_v2 confusion matrix)
+
+- **Prolif_Invasive_Tumor**: the entire predicted column is 0 — the model never outputs class index 1 of the Tumour subtype head across the full validation set. F1 = 0.
+- **Macrophages_2**: near-zero precision/recall/F1 despite n=286 in the validation set.
+
+### Root cause
+
+Both are **intra-head class collapse** caused by extreme imbalance within a single subtype head, without compensating per-class loss weights.
+
+| Class | Val support | Dominant class in same head | Ratio |
+|---|---:|---|---:|
+| Prolif_Invasive_Tumor | 656 | Invasive_Tumor (5769) | 8.8× |
+| Macrophages_2 | 286 | Macrophages_1 (1910) | 6.7× |
+
+The v2 training run used `--subtype-weight 2.0`, which multiplies the **entire** subtype loss term. This helps across all subtype heads equally but does **not** address imbalance *within* a single head — the cross-entropy for Invasive_Tumor still dominates the Tumour head, driving the model to ignore class index 1 entirely.
+
+Additionally, Prolif_Invasive_Tumor is morphologically very similar to Invasive_Tumor (they are related cell types), so the feature boundary is easily overwhelmed by the 8.8× sample imbalance.
+
+### Why it is a training-configuration problem, not a code bug
+
+The per-class weight mechanism (`--weight-<classname>`) is implemented correctly in `run_train.py` (line 160–178) and `train_end_to_end.py` (`_compute_hierarchical_loss`). The v2 run simply did not pass non-default values for these two classes, so both defaulted to 1.0 — no compensation.
+
+### Fix
+
+See Run F in Section 13. Targeted weights of 6.0 and 5.0 for the two collapsed classes, with deferred ramp to preserve early training stability.
+
+---
+
+## 15. Update After vit_v2_focal (Run E)
+
+### Results
+
+| Metric | vit_linear_v2 (baseline) | vit_v2_focal | Delta |
+|---|---:|---:|---:|
+| Lineage macro F1 | 0.6992 | 0.6968 | −0.24 pp |
+| Lineage balanced acc | 0.6906 | 0.6871 | −0.35 pp |
+| top-2 accuracy | 0.9418 | **0.9466** | **+0.47 pp** |
+| Subtype macro F1 | 0.2972 | 0.2923 | −0.49 pp |
+| lineage_acc | 0.7283 | **0.7330** | **+0.47 pp** |
+| subtype_acc | 0.5833 | **0.5925** | **+0.92 pp** |
+| hierarchical_accuracy | 0.5412 | **0.5501** | **+0.89 pp** |
+
+### Per-class F1 changes (focal vs v2_linear)
+
+| Class | v2_linear | v2_focal | Delta |
+|---|---:|---:|---:|
+| Invasive_Tumor | 0.7707 | 0.7638 | −0.7 pp |
+| **Prolif_Invasive_Tumor** | **0.0** | **0.0** | **still collapsed** |
+| DCIS_1 | 0.5883 | 0.5780 | −1.0 pp |
+| DCIS_2 | 0.7072 | 0.7114 | +0.4 pp |
+| CD4+_T_Cells | 0.3297 | 0.3842 | **+5.5 pp** |
+| CD8+_T_Cells | 0.2122 | 0.1567 | −5.6 pp |
+| B_Cells | 0.0771 | 0.0789 | +0.2 pp |
+| Macrophages_1 | 0.1176 | 0.0460 | **−7.2 pp** |
+| **Macrophages_2** | **0.0** | **0.0** | **still collapsed** |
+| Endothelial | 0.2025 | 0.1069 | **−9.6 pp** |
+| Myoepi_ACTA2+ | 0.2871 | 0.2856 | −0.1 pp |
+| Myoepi_KRT15+ | 0.1771 | 0.3103 | **+13.3 pp** |
+| Perivascular-Like | 0.0444 | 0.0244 | −2.0 pp |
+| Stromal | 0.6468 | 0.6453 | −0.1 pp |
+
+### Gate result: FAILED
+
+- Hierarchical accuracy 0.5501 >= 0.530 ✓
+- Subtype macro F1 0.292 < 0.305 ✗ (missed by 1.3 pp)
+- Prolif_Invasive_Tumor F1 = 0 ✗ (collapse not resolved)
+- Macrophages_2 F1 = 0 ✗ (collapse not resolved)
+
+### Interpretation
+
+Focal loss with γ=1.0 produced **mixed, class-specific effects**. It substantially helped some medium-difficulty classes (Myoepi_KRT15+ +13 pp, CD4+_T_Cells +5 pp) while actively hurting others (Endothelial −10 pp, Macrophages_1 −7 pp, CD8+_T_Cells −6 pp). This suggests focal loss redistributes attention across mid-range classes but cannot break a complete class collapse — the collapsed classes have so little gradient signal that hard-example weighting has nothing to amplify.
+
+Hierarchical accuracy and subtype_acc improved marginally (+0.9 pp each), indicating the model's overall decision path is slightly better, but the collapsed classes are still drag factors on subtype macro F1.
+
+**Conclusion: focal loss alone is insufficient. The two collapsed classes need explicit per-class loss weights as planned in Run F.**
+
+---
+
+## 16. Next Step: Run F — Targeted Collapse Fix
+
+This is now unambiguously the correct path. Both collapsed classes survived focal loss unchanged; explicit per-class weights are the only remaining lever that directly targets intra-head imbalance.
+
+Run the command from Section 13:
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 32 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_collapse_fix \
+  --output saved_models/e2e/vit_v2_collapse_fix/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 6.0 \
+  --weight-macrophages-2 5.0 \
+  --deferred-reweight-start 8 --deferred-reweight-ramp-epochs 4
+```
+
+### What to watch during training
+
+- From epoch 8 onward, watch whether the Tumour subtype head starts predicting class index 1 (Prolif_Invasive_Tumor). If train diagnostics show subtype_acc dropping at epoch 8, that is expected — the head is being re-weighted.
+- If lineage_acc starts degrading significantly (> 2 pp), the weights may be pulling too hard; consider dropping `--weight-prolif-invasive-tumor` to 4.0.
+
+### Acceptance gate for Run F
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Hierarchical accuracy | >= 0.535 | Maintain the v2 + focal improvement |
+| Subtype macro F1 | >= 0.305 | Recover past focal run |
+| Prolif_Invasive_Tumor F1 | > 0.05 | Collapse must be broken |
+| Macrophages_2 F1 | > 0.05 | Collapse must be broken |
+| Lineage macro F1 | >= 0.685 | Hard floor — any lower means distribution distortion |
+
+If Run F meets the gate → this becomes the new best model. If lineage F1 collapses below 0.685, reduce both weights by 30% and retry.
