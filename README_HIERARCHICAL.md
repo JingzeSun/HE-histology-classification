@@ -12,7 +12,6 @@ This repository supports two training workflows selected by `--type` in `run_tra
 Implemented in `train/train_stagewise.py`.
 
 - Trains multiple models sequentially (flat, lineage, and lineage-specific subtype models)
-- Uses class-balanced sampling (`WeightedRandomSampler`)
 - Uses automatic lineage augmentation policy selection (`minimal` / `moderate` / `strong`) based on training set size and imbalance
 - Uses stronger augmentation for subtype classifiers
 
@@ -87,9 +86,20 @@ python run_train.py --type 1 --model vit --epochs 30 --lr 2e-4 --warmup-ratio 0.
 | `--model` | `resnet` | `vit`, `mobilenet`, `resnet` |
 | `--epochs` | `12` | End-to-end epoch count; stagewise script has its own internal defaults |
 | `--batch-size` | `config.BATCH_SIZE` | Used by end-to-end path |
-| `--lr` | `2e-4` | Used by end-to-end path |
+| `--lr` | `2e-4` | Base LR; backbone gets `×0.1`, projection `×0.5`, subtype heads `×2.0` via differential LR |
 | `--warmup-ratio` | `0.1` | Used by end-to-end path |
+| `--head` | `linear` | Classification head type: `linear` or `mlp` |
+| `--subtype-weight` | `1.0` | Loss weight multiplier for subtype heads; `>1` forces more subtype focus |
+| `--grad-clip-norm` | `0.0` | Gradient clipping max norm; `0` disables clipping |
+| `--label-smoothing` | `0.0` | Label smoothing for cross-entropy loss |
+| `--focal-gamma` | `0.0` | Focal loss gamma; `>0` enables focal loss instead of CE |
+| `--patience` | `15` | Early stopping patience (epochs with no val loss improvement) |
+| `--best-criterion` | `weighted_f1` | Checkpoint selection metric: `weighted_f1`, `weighted_acc`, or `loss` |
+| `--split-mode` | `spatial` | Train/val split strategy: `spatial` (tile-aware, prevents leakage) or `random` |
+| `--spatial-tile-size` | `1024` | Tile size in pixels used for spatial split |
 | `--hybrid` | `False` | Include hybrid classes |
+| `--no-augment` | `False` | Disable training augmentation (use only resize + normalize) |
+| `--subset` | `1.0` | Fraction of training set to use; stratified by lineage (e.g. `0.2` for ablation) |
 | `--resume` | `None` | End-to-end checkpoint resume path |
 | `--checkpoint-dir` | `config.MODEL_ROOT` | End-to-end checkpoint directory |
 | `--output` | auto | Final end-to-end weights path |
@@ -111,9 +121,12 @@ python run_train.py --type 1 --model vit --epochs 30 --lr 2e-4 --warmup-ratio 0.
 When evaluation runs (`--type 1`), outputs include:
 
 - `confusion_lineage.png`
+- `confusion_subtype_<lineage>.png` (one per lineage)
+- `subtype_per_class.png`
+- `metrics_summary.png`
 - `reliability_diagram.png`
-- `evaluation_summary.txt`
-- `cams/gradcam_*.png`
+- `evaluation_summary.txt` (lineage macro_f1, subtype macro_f1, hierarchical_accuracy, per-class precision/recall/f1)
+- `cams/scorecam_*.png`
 
 ## Parameter Configuration Recommendations
 
@@ -156,7 +169,7 @@ python run_train.py --type 1 --model resnet --epochs 30 --batch-size 32 --lr 2e-
 
 | Parameter | Value | Why |
 |---|---|---|
-| `--epochs` | `30–50` | Enough epochs for convergence; early stopping (patience=12) prevents overfitting |
+| `--epochs` | `30–50` | Enough epochs for convergence; early stopping (patience=15) prevents overfitting |
 | `--batch-size` | `32` | Good gradient signal without running out of memory |
 | `--lr` | `2e-4` | Standard AdamW LR for fine-tuning |
 | `--warmup-ratio` | `0.1` | 10% warmup stabilises early training |
@@ -171,17 +184,23 @@ python run_train.py --type 1 --model resnet --epochs 30 --batch-size 32 --lr 2e-
 # Stagewise with hybrid classes included
 python run_train.py --model resnet --epochs 80 --hybrid
 
-# End-to-end with ViT backbone
-python run_train.py --type 1 --model vit --epochs 50 --batch-size 16 --lr 5e-5 --warmup-ratio 0.15
+# End-to-end with ViT backbone (validated best configuration)
+python run_train.py --type 1 --model vit --epochs 30 --batch-size 32 \
+    --lr 2e-4 --subtype-weight 2.0 --head linear \
+    --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+    --checkpoint-dir saved_models/vit_linear_v2
 ```
 
 | Parameter | Value | Why |
 |---|---|---|
 | `--model` | `vit` | ViT generally achieves higher ceiling accuracy than ResNet on cell images |
-| `--epochs` | `50–80` | More epochs; early stopping will still terminate when progress plateaus |
-| `--batch-size` | `16` | Smaller batch → noisier gradients → better generalisation for ViT |
-| `--lr` | `5e-5` | Conservative LR avoids destroying pre-trained ViT weights |
-| `--warmup-ratio` | `0.15` | Longer warmup critical for ViT fine-tuning stability |
+| `--epochs` | `30–50` | More epochs; early stopping (patience=15) will terminate when progress plateaus |
+| `--batch-size` | `32` | Good gradient signal; smaller batches did not help ViT here |
+| `--lr` | `2e-4` | Base LR for heads; backbone receives `2e-5` (×0.1) via differential LR — avoids destroying pre-trained weights without needing a globally low LR |
+| `--subtype-weight` | `2.0` | Upweights subtype loss, compensating for the harder subtype task |
+| `--head` | `linear` | Linear head converges faster and generalises better than MLP at this scale |
+| `--grad-clip-norm` | `1.0` | Prevents gradient spikes during early fine-tuning of ViT |
+| `--warmup-ratio` | `0.1` | 10% warmup stabilises early ViT training |
 | `--hybrid` | flag | Adds hybrid-lineage samples to increase training data diversity |
 
 ---
@@ -191,16 +210,22 @@ python run_train.py --type 1 --model vit --epochs 50 --batch-size 16 --lr 5e-5 -
 **Goal**: Improve per-class recall when some cell classes are very underrepresented.
 
 ```bash
-python run_train.py --model resnet --epochs 60 --hybrid
+# End-to-end: upweight subtype loss and boost rare subtype heads
+python run_train.py --type 1 --model vit --epochs 30 --batch-size 32 \
+    --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --hybrid
+
+# Further boost a specific rare class (example: Prolif_Invasive_Tumor)
+python run_train.py --type 1 --model vit --epochs 30 --batch-size 32 \
+    --lr 2e-4 --subtype-weight 2.0 --weight-prolif-invasive-tumor 2.0
 ```
 
-The stagewise pipeline (`--type 0`) handles imbalance automatically:
+Current imbalance handling strategy:
 
-- `WeightedRandomSampler` is used in every dataloader so minority classes appear proportionally
-- `auto_select_lineage_augmentation()` detects high imbalance ratios (> 5×) and switches to `minimal` augmentation strategy to avoid over-distorting rare class images
+- Dataloaders use `shuffle=True` without `WeightedRandomSampler`; bias is addressed through loss weighting rather than resampling, which avoids double-counting minority samples and keeps training variance lower
+- `--subtype-weight` multiplies the subtype head loss globally — the primary lever for improving subtype recall without touching the dataloader
+- Per-class weights (`--weight-<classname>`) allow fine-grained penalty adjustment for individual rare subtypes
+- `auto_select_lineage_augmentation()` detects high imbalance ratios (> 5×) and switches to `minimal` augmentation to avoid over-distorting rare class images (stagewise path only)
 - Including `--hybrid` brings in additional borderline samples that can improve decision boundaries
-
-No extra CLI flags needed; imbalance handling is automatic.
 
 ---
 
@@ -245,14 +270,14 @@ python run_train.py --type 1 --model resnet --epochs 30 \
 
 ### Summary Table
 
-| Scenario | `--type` | `--model` | `--epochs` | `--batch-size` | `--lr` | `--warmup-ratio` | `--hybrid` |
-|---|---|---|---|---|---|---|---|
-| Quick prototype | 1 | resnet | 5 | 64 | 5e-4 | 0.0 | — |
-| Balanced default | 0 | resnet | 50 | *(auto)* | *(auto)* | *(auto)* | — |
-| Max accuracy | 1 | vit | 50 | 16 | 5e-5 | 0.15 | ✓ |
-| Class imbalance | 0 | resnet | 60 | *(auto)* | *(auto)* | *(auto)* | ✓ |
-| Small dataset | 1 | mobilenet | 40 | 16 | 1e-4 | 0.2 | — |
-| Resume run | 1 | resnet | 30 | 32 | 2e-4 | 0.1 | — |
+| Scenario | `--type` | `--model` | `--epochs` | `--batch-size` | `--lr` | `--subtype-weight` | `--grad-clip-norm` | `--warmup-ratio` | `--hybrid` |
+|---|---|---|---|---|---|---|---|---|---|
+| Quick prototype | 1 | resnet | 5 | 64 | 5e-4 | 1.0 | 0.0 | 0.0 | — |
+| Balanced default | 0 | resnet | 50 | *(auto)* | *(auto)* | — | — | *(auto)* | — |
+| Max accuracy | 1 | vit | 30 | 32 | 2e-4 | 2.0 | 1.0 | 0.1 | ✓ |
+| Class imbalance | 1 | vit | 30 | 32 | 2e-4 | 2.0 | 1.0 | 0.1 | ✓ |
+| Small dataset | 1 | mobilenet | 40 | 16 | 1e-4 | 1.0 | 0.0 | 0.2 | — |
+| Resume run | 1 | resnet | 30 | 32 | 2e-4 | 1.0 | 0.0 | 0.1 | — |
 
 > **Note**: `--type 0` (stagewise) manages its own `BATCH_SIZE`, `BACKBONE_LR`, `HEAD_LR`, and `EPOCHS` constants internally in `train/train_stagewise.py`. The `--batch-size`, `--lr`, and `--warmup-ratio` CLI flags only take effect when `--type 1` is used.
 
@@ -264,3 +289,13 @@ Data loading and folder inclusion/exclusion are controlled via `config.py` and `
 
 - Hybrid inclusion is controlled by `--hybrid`
 - Lineage/subtype mappings are dynamic and derived from current config
+- Excluded folders (e.g. `Mast_Cells`) are defined in `config.EXCLUDED_FOLDERS`
+
+### Train/Val Split Modes
+
+| Mode | Flag | Behaviour |
+|---|---|---|
+| `spatial` (default) | `--split-mode spatial` | Groups patches by tile (using `--spatial-tile-size`, default 1024 px) and assigns whole tiles to train or val. Prevents patches from the same tissue region appearing in both splits, giving a more honest generalisation estimate. |
+| `random` | `--split-mode random` | Randomly shuffles all patches before splitting. Faster to set up but can leak spatial context between train and val, inflating reported accuracy. |
+
+Use `spatial` for any result you intend to report. Use `random` only for quick ablations where split leakage is acceptable.
