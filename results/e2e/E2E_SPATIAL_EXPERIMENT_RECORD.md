@@ -1139,15 +1139,60 @@ batch_size=128 improved hierarchical_accuracy (+0.94 pp over b64_defer) and main
 
 This run uses the same "collapse fix + deferred" approach as v2_collapse (b32) and v2_b64_defer (b64). The ablation variable is **batch_size**: 32 → 64 → 128.
 
-The batch_size=128 result shows a **non-monotonic relationship**: b32 (v2_collapse) and b128 both fail to break collapse, while b64 succeeds. The likely explanation: at b128, the per-batch counts of Invasive_Tumor (~26) and Stromal (~36) grow proportionally larger, diluting the effective weight pressure on Prolif (~2.9) and Mac2 (~1.3). The weights (prolif=5.0, mac2=4.0) were already reduced relative to b64 (prolif=7.0, mac2=5.5) — the combination of lower weights AND larger dominant-class batches was insufficient. At b64 with prolif=7.0/mac2=5.5, the sweet spot existed between too-small batches (b32) and too-dilute dominant-class presence (b128).
+The batch_size=128 result shows a **non-monotonic relationship**: b32 (v2_collapse) and b128 both fail to break collapse, while b64 succeeds.
+
+**Root cause — effective gradient ratio was halved when it should have stayed the same.**
+
+When batch size doubles, both minority and dominant classes scale proportionally. To maintain the same effective loss pressure ratio between Prolif and Invasive_Tumor, the per-class weights must stay the same (not be reduced):
+
+| Config | Prolif expected/batch | Effective loss | Invasive_Tumor loss | Pressure ratio |
+|---|:---:|:---:|:---:|:---:|
+| b64, prolif=7.0 (v2_b64_defer) | 1.46 | 1.46×7.0 = 10.2 | 14.7×1.0 = 14.7 | **0.695** |
+| b128, prolif=5.0 (this run) | 2.92 | 2.92×5.0 = 14.6 | 29.4×1.0 = 29.4 | **0.497** — too low |
+| b128, prolif=7.0 (proposed) | 2.92 | 2.92×7.0 = 20.4 | 29.4×1.0 = 29.4 | **0.694** ≈ b64 |
+
+The weights were reduced (prolif 7.0→5.0, mac2 5.5→4.0) when the batch size was doubled, dropping the effective pressure ratio from 0.695 to 0.497. This is why the collapse re-appeared despite the larger batch. The correct approach is to keep the same weights — the larger batch already provides more stable gradient estimates without changing the effective class pressure balance.
 
 ---
 
-## 28. Series Conclusion — Final Model Selection
+## 28. Next Run — batch_size=128 with Correct Weights (vit_v2_b128_same_weights)
 
-All training levers have now been exhausted: augmentation, differential LR, subtype loss weighting, focal loss, per-class weights, deferred scheduling, batch size (32/64/128), and two modes of balanced sampling.
+The b128 run used halved weights (prolif=5.0, mac2=4.0) which dropped the effective pressure ratio below the threshold that breaks collapse. The correct approach is to keep the same weights as b64_defer (prolif=7.0, mac2=5.5, periv=2.5) — the larger batch already provides more stable gradients without changing the class pressure balance.
 
-**Naming clarification**: vit_v2_collapse, vit_v2_b64_defer, and vit_v2_b128_defer are all "collapse fix + deferred reweighting" runs. Despite different names, they share the same structure: targeted per-class weights (prolif/mac2/perivascular) with a deferred ramp. The key ablation dimension across these three is **batch_size** (32 / 64 / 128). batch_size=64 is the only value that broke all collapses while maintaining lineage quality.
+If this works, b128 + same weights could achieve **both** the higher hierarchical accuracy seen in b128 (+0.94 pp vs b64) AND the broken collapses seen in b64_defer — the best of both worlds.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 128 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_b128_same_weights \
+  --output saved_models/e2e/vit_v2_b128_same_weights/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 7.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
+```
+
+### Acceptance gate
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Hierarchical accuracy | >= 0.550 | Above b64_defer (0.545), leveraging larger batch |
+| Prolif_Invasive_Tumor F1 | > 0.10 | Maintain b64_defer breakthrough |
+| Macrophages_2 F1 | > 0.03 | Maintain b64_defer breakthrough |
+| Lineage macro F1 | >= 0.695 | Match b64_defer quality |
+| Subtype macro F1 | >= 0.305 | Match b64_defer |
+
+---
+
+## 29. Series Conclusion — Final Model Selection
+
+All training levers have now been explored: augmentation, differential LR, subtype loss weighting, focal loss, per-class weights, deferred scheduling, batch size (32/64/128), and two modes of balanced sampling.
+
+**Naming clarification**: vit_v2_collapse, vit_v2_b64_defer, and vit_v2_b128_defer are all "collapse fix + deferred reweighting" runs. The key ablation dimension across these three is **batch_size** (32 / 64 / 128). batch_size=64 with b64_defer weights is currently the only configuration that breaks all collapses while maintaining lineage quality.
 
 ### Best model by objective
 
