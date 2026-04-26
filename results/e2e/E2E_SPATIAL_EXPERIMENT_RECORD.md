@@ -598,7 +598,7 @@ If Run F meets the gate → this becomes the new best model. If lineage F1 colla
 
 ---
 
-## 17. Update After vit_v2_collapse (Run F)
+## 17. Update After vit_v2_collapse (Collapse Fix — batch_size=32, deferred start=8)
 
 ### Results
 
@@ -800,7 +800,7 @@ If this run meets the gate, it becomes the **best overall model** — the only o
 
 ---
 
-## 21. Update After vit_v2_b64_defer (Calibrated Batch-64)
+## 21. Update After vit_v2_b64_defer (Collapse Fix — batch_size=64, deferred start=5)
 
 ### Results — complete run history
 
@@ -850,11 +850,11 @@ If this run meets the gate, it becomes the **best overall model** — the only o
 - Achieve the highest lineage macro F1 (0.702) in the series
 - Achieve the highest subtype macro F1 (0.306) in the series
 
-The deferred reweighting (start epoch 5, ramp 3 epochs) was the critical difference vs raw batch64: it gave the lineage head 5 stable epochs before minority-class pressure was applied, preventing the −1.5 pp lineage regression seen in the raw batch64 run.
+**Note on naming consistency**: vit_v2_collapse, vit_v2_b64_defer, and vit_v2_b128_defer are all "collapse fix + deferred reweighting" runs. The actual ablation variable across them is **batch_size** (32 / 64 / 128). The deferred schedule is used in all three; what made v2_b64_defer succeed where v2_collapse (b32) failed is the larger batch providing enough gradient signal to the minority classes, not the deferred schedule itself. The difference between v2_b64_defer and the raw vit_v2_batch64 is that the raw run used immediate weights (no deferred), which caused lineage regression; the deferred schedule here protected the lineage head.
 
 **Remaining tradeoff vs v2_collapse:**
-- v2_collapse still holds the record for **hierarchical_accuracy** (0.5627 vs 0.5447) and **subtype_acc** (0.6048 vs 0.5867)
-- v2_b64_defer wins on **lineage quality** and **per-class balance** (non-zero collapsed classes)
+- v2_collapse (b32+deferred) still holds the record for **hierarchical_accuracy** (0.5627 vs 0.5447) and **subtype_acc** (0.6048 vs 0.5867), but collapses Prolif and Mac2 — smaller batches provide insufficient gradient for these classes even with deferred weights
+- v2_b64_defer wins on **lineage quality** and **per-class balance** (no zero-F1 classes)
 - The choice of "best model" depends on the evaluation objective:
   - Reporting hierarchical joint accuracy → use v2_collapse
   - Reporting balanced per-class subtype recall → use v2_b64_defer
@@ -1090,7 +1090,7 @@ If batch128 also fails the gate, **declare v2_b64_defer as the final best model*
 
 ---
 
-## 27. Update After vit_v2_b128_defer (Path 2 — batch_size=128 + Deferred Weights)
+## 27. Update After vit_v2_b128_defer (Collapse Fix — batch_size=128, deferred start=5)
 
 ### Results — complete series comparison
 
@@ -1137,13 +1137,17 @@ If batch128 also fails the gate, **declare v2_b64_defer as the final best model*
 
 batch_size=128 improved hierarchical_accuracy (+0.94 pp over b64_defer) and maintained lineage quality (0.701 macro F1), but caused three classes to re-collapse (Prolif, Mac2, Perivascular-Like) and Endothelial to near-collapse (F1=0.003). Subtype macro F1 is 0.286 — the worst across all weighted runs.
 
-The deferred start at epoch 5 with batch_size=128 was likely **too conservative**: by the time weights kick in, the model has already converged on a trajectory that ignores the minority subtypes. At batch_size=64, the smaller batch size meant minority classes received proportionally more weight pressure relative to the dominant class — enough to break the collapse. At batch_size=128, the dominant classes (Invasive_Tumor, Stromal) are represented by more samples per batch, diluting the effective weight signal on the minority classes despite the same weight values.
+This run uses the same "collapse fix + deferred" approach as v2_collapse (b32) and v2_b64_defer (b64). The ablation variable is **batch_size**: 32 → 64 → 128.
+
+The batch_size=128 result shows a **non-monotonic relationship**: b32 (v2_collapse) and b128 both fail to break collapse, while b64 succeeds. The likely explanation: at b128, the per-batch counts of Invasive_Tumor (~26) and Stromal (~36) grow proportionally larger, diluting the effective weight pressure on Prolif (~2.9) and Mac2 (~1.3). The weights (prolif=5.0, mac2=4.0) were already reduced relative to b64 (prolif=7.0, mac2=5.5) — the combination of lower weights AND larger dominant-class batches was insufficient. At b64 with prolif=7.0/mac2=5.5, the sweet spot existed between too-small batches (b32) and too-dilute dominant-class presence (b128).
 
 ---
 
 ## 28. Series Conclusion — Final Model Selection
 
-All training levers have now been exhausted: augmentation, differential LR, subtype loss weighting, focal loss, per-class weights, batch size, deferred scheduling, and two modes of balanced sampling.
+All training levers have now been exhausted: augmentation, differential LR, subtype loss weighting, focal loss, per-class weights, deferred scheduling, batch size (32/64/128), and two modes of balanced sampling.
+
+**Naming clarification**: vit_v2_collapse, vit_v2_b64_defer, and vit_v2_b128_defer are all "collapse fix + deferred reweighting" runs. Despite different names, they share the same structure: targeted per-class weights (prolif/mac2/perivascular) with a deferred ramp. The key ablation dimension across these three is **batch_size** (32 / 64 / 128). batch_size=64 is the only value that broke all collapses while maintaining lineage quality.
 
 ### Best model by objective
 
