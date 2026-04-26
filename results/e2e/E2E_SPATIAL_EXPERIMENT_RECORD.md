@@ -1054,3 +1054,36 @@ Run **Path 1** (within-lineage sampler) and **Path 2** (batch128 defer) in paral
 | Prolif_Invasive_Tumor F1 | > 0.10 |
 | Macrophages_2 F1 | > 0.03 |
 | Subtype macro F1 | >= 0.305 |
+
+---
+
+## 26. Update After vit_v2_balanced_wl (Path 1 — Within-Lineage Sampler)
+
+### Results (from terminal output — full evaluation_summary.txt pending)
+
+| Metric | v2_b64_defer (best) | **v2_balanced_wl** | Δ |
+|---|---:|---:|---:|
+| Lineage macro F1 | **0.702** | 0.677 | −2.5 pp |
+| Lineage balanced acc | **0.696** | 0.675 | −2.1 pp |
+| top-2 accuracy | **0.947** | 0.937 | −1.0 pp |
+| lineage_acc | **0.730** | 0.706 | −2.4 pp |
+| subtype_acc | 0.587 | 0.528 | −5.9 pp |
+| hierarchical_accuracy | 0.545 | 0.480 | −6.5 pp |
+
+### Gate result: FAILED — same pattern as global sampler
+
+Despite using within-lineage weights, the lineage accuracy still collapsed significantly (−2.5 pp macro F1, hierarchical accuracy 0.480 vs target 0.545). The within-lineage fix was insufficient — even though Mac2/Invasive_Tumor ratio dropped from 20× to 8.8×, the 8.8× distortion of Tumour head's training distribution is still enough to degrade lineage classification.
+
+Additionally, a bug was found in `run_evaluation.py`: `args.model` was passed to `select_target_layer` instead of `resolved_model`, causing ScoreCAM to fail when `--model auto` is used. This has been fixed.
+
+### Interpretation — why balanced sampling consistently hurts
+
+All three sampler runs (v2_balanced global, v2_balanced_wl within-lineage) show the same failure mode: any sampler that over-represents minority subtype classes at the expense of the dominant classes (Invasive_Tumor, Stromal) degrades both lineage accuracy and hierarchical accuracy. The model's lineage head sees a distorted class distribution during training regardless of whether balancing is global or within-lineage.
+
+**The v2_b64_defer configuration remains the best model.** Balanced sampling has now been ruled out as a lever for this architecture and dataset.
+
+### Remaining options
+
+Path 2 (batch_size=128 + deferred weights) is the only untried approach. This avoids sampler distortion entirely — the lineage distribution stays natural, and rare classes get gradient only from larger batches making them appear more often per batch.
+
+If batch128 also fails the gate, **declare v2_b64_defer as the final best model** and shift focus to inference-time improvements (threshold calibration for collapsed classes).
