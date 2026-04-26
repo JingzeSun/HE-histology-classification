@@ -887,7 +887,7 @@ The experiment series has explored: learning rate scheduling, augmentation, diff
 ### If further improvement is needed
 
 The only levers not yet tried that could meaningfully move these metrics:
-- **`--subtype-balanced-sampling`** — now implemented as a CLI flag (no code change needed); uses `WeightedRandomSampler` keyed on subtype frequency so every subtype appears at equal expected rate each epoch. This is structurally stronger than batch_size alone because it guarantees appearances even at batch_size 32.
+- **`--subtype-balanced-sampling within-lineage`** — three-way CLI flag (`off` / `global` / `within-lineage`); the `within-lineage` mode equalises subtypes inside each lineage while preserving natural lineage proportions, guaranteeing rare subtypes appear every epoch without distorting the lineage distribution (unlike the failed `global` mode used in vit_v2_balanced).
 - **Longer training** (40–50 epochs) with v2_b64_defer config — the deferred schedule may benefit from more time
 - **Class-specific threshold calibration** at inference time — post-hoc fix for Prolif/Mac2 without retraining
 
@@ -895,11 +895,12 @@ The only levers not yet tried that could meaningfully move these metrics:
 
 ## 23. Next Step — Subtype-Balanced Sampling Run
 
-`--subtype-balanced-sampling` is now available as a CLI flag. This is the strongest remaining tool for the collapsed classes: it acts at the data level rather than the loss level, guaranteeing every subtype appears proportionally in every epoch regardless of raw class frequency.
+`--subtype-balanced-sampling` is a three-way CLI parameter (`off` / `global` / `within-lineage`). This section used `global` mode — see Section 24/25 for the diagnosis and the corrected `within-lineage` mode.
 
-Strategy: use the proven v2_b64_defer config as the base, replace batch_size 64 with 32 (the sampler removes the need for large batches to get rare-class appearances), and add `--subtype-balanced-sampling`. Reduce per-class weights since the sampler already equalises class frequency — weights on top of balanced sampling would over-correct.
+The `global` mode run (vit_v2_balanced) used the command below. **Do not rerun this** — it was the failed experiment that revealed the lineage distortion problem.
 
 ```bash
+# vit_v2_balanced — FAILED run (global mode), kept for reference only
 python3 baseline/run_train.py \
   --model vit --head linear \
   --epochs 30 --batch-size 32 \
@@ -908,7 +909,7 @@ python3 baseline/run_train.py \
   --checkpoint-dir saved_models/e2e/vit_v2_balanced \
   --output saved_models/e2e/vit_v2_balanced/final_model.pt \
   --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
-  --subtype-balanced-sampling \
+  --subtype-balanced-sampling global \
   --weight-prolif-invasive-tumor 3.0 \
   --weight-macrophages-2 2.5 \
   --weight-perivascular-like 1.5 \
@@ -993,12 +994,12 @@ The per-class pattern confirms this:
 
 The global sampler has a fundamental design flaw. Two paths forward are available:
 
-**Path 1 — Within-lineage balanced sampler (new `--subtype-balanced-sampling within-lineage` mode)**
+**Path 1 — Within-lineage balanced sampler (`--subtype-balanced-sampling within-lineage`)**
 
-The `--subtype-balanced-sampling` flag will be extended from a boolean into a three-way choice:
-- `off` (default): current `shuffle=True`, no sampler
-- `global`: existing 1/global_count behaviour (kept for ablation reference only — shown to hurt lineage)
-- `within-lineage`: correct implementation
+`--subtype-balanced-sampling` is now a three-way choice (implemented):
+- `off` (default): `shuffle=True`, no sampler
+- `global`: 1/global_count — ablation only, shown to collapse lineage accuracy (vit_v2_balanced)
+- `within-lineage`: correct mode — equalises subtypes inside each lineage, preserves lineage proportions
 
 Within-lineage weight formula per sample with lineage L, subtype S:
 ```
