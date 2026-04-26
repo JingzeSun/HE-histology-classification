@@ -115,10 +115,14 @@ def parse_args():
     parser.add_argument("--head", choices=["linear", "mlp"], default="linear",
                         help="Subtype head architecture. 'linear' = single Linear layer (default). "
                              "'mlp' = deep MLP with GELU+Dropout (dim->512->256->num_classes).")
-    parser.add_argument("--subtype-balanced-sampling", action="store_true",
-                        help="Use subtype-balanced WeightedRandomSampler so every subtype is "
-                             "drawn at equal rate per epoch (fixes batch-level sparsity for rare "
-                             "subtypes). Default OFF — standard shuffle=True is used.")
+    parser.add_argument("--subtype-balanced-sampling",
+                        choices=["off", "global", "within-lineage"], default="off",
+                        help="Subtype-balanced WeightedRandomSampler mode. "
+                             "'off' (default): standard shuffle=True. "
+                             "'within-lineage': equalises subtypes inside each lineage while "
+                             "preserving natural lineage proportions — recommended for rare subtypes. "
+                             "'global': equalises all subtypes globally (distorts lineage distribution, "
+                             "ablation only).")
     return parser.parse_args()
 
 
@@ -129,13 +133,17 @@ def _build_loaders_from_args(args):
         augment=not args.no_augment,
         subset_fraction=args.subset,
         split_mode=args.split_mode,
-        spatial_tile_size=args.spatial_tile_size,
-        metadata_dir=Path(args.metadata_dir) if args.metadata_dir else None,
-        split_export_path=Path(args.split_export) if args.split_export else None,
-        multiscale_train=args.multiscale_train,
-        multiscale_sizes=_parse_int_list(args.multiscale_sizes),
-        crop_scale_min=args.crop_scale_min,
-        crop_scale_max=args.crop_scale_max,
+        split_options={
+            "tile_size":    args.spatial_tile_size,
+            "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
+            "export_path":  Path(args.split_export) if args.split_export else None,
+        },
+        multiscale={
+            "enabled":       args.multiscale_train,
+            "sizes":         _parse_int_list(args.multiscale_sizes),
+            "crop_scale_min": args.crop_scale_min,
+            "crop_scale_max": args.crop_scale_max,
+        },
         subtype_balanced=args.subtype_balanced_sampling,
     )
 
