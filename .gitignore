@@ -18,7 +18,12 @@ saved_models/
 pca/features/**/hog_features.npy
 pca/features/**/cnn_features.npy
 pca/features/**/image_paths.npy
-# Jupyter / analysis
+# Jupyter
+*.ipynb
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# Analysis
 w5_SampleAnalysis/
 
 # OS
