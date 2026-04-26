@@ -31,6 +31,12 @@ def _is_valid_folder(folder_name: str, include_hybrid: bool) -> bool:
     return folder_name in config.VALID_FOLDERS
 
 
+def _local_subtype_idx(lineage: str, subtype: str) -> int:
+    if lineage == config.HYBRID_LINEAGE:
+        return config.HYBRID_SUBTYPE_LOCAL_INDEX[subtype]
+    return config.SUBTYPE_LOCAL_INDEX[lineage][subtype]
+
+
 def _collect_samples(root: Path, include_hybrid: bool = False):
     samples = []
     lineages = config.LINEAGES + ([config.HYBRID_LINEAGE] if include_hybrid else [])
@@ -49,10 +55,7 @@ def _collect_samples(root: Path, include_hybrid: bool = False):
             continue
 
         lineage_idx = lineage_to_index[lineage]
-        if lineage == config.HYBRID_LINEAGE:
-            subtype_idx = config.HYBRID_SUBTYPE_LOCAL_INDEX[subtype]
-        else:
-            subtype_idx = config.SUBTYPE_LOCAL_INDEX[lineage][subtype]
+        subtype_idx = _local_subtype_idx(lineage, subtype)
 
         for image_path in sorted(folder_path.iterdir()):
             if image_path.suffix.lower() not in VALID_SUFFIXES:
@@ -228,22 +231,68 @@ class HierarchicalCellDataset(Dataset):
         return image, lineage_label, subtype_label
 
 
-def _make_subtype_balanced_sampler(samples) -> WeightedRandomSampler:
-    """WeightedRandomSampler that equalises sampling probability across all subtypes.
-
-    Each sample receives weight = 1 / count(its subtype), so every subtype is
-    drawn at the same expected rate per epoch regardless of raw class frequency.
-    This guarantees that severely under-represented subtypes (e.g.
-    Prolif_Invasive_Tumor, Macrophages_2) appear in every batch rather than
-    being absent from most batches, making per-class loss weights effective.
-
-    The sampler draws len(samples) items WITH replacement, keeping epoch length
-    the same as the standard shuffle=True path.
+def _global_balanced_weights(samples) -> list:
+    """1 / global_subtype_count per sample. All subtypes drawn equally regardless of lineage.
+    WARNING: distorts lineage distribution when subtypes span lineages of very different sizes.
+    Kept for ablation reference only.
     """
+    counts = Counter((lin_idx, sub_idx) for _, lin_idx, sub_idx in samples)
+    return [1.0 / counts[(lin_idx, sub_idx)] for _, lin_idx, sub_idx in samples]
+
+
+def _within_lineage_balanced_weights(samples) -> list:
+    """Equalises subtypes within each lineage while preserving natural lineage proportions.
+    weight = total_in_lineage / (n_subtypes_in_lineage × count_of_subtype_in_lineage)
+    """
+    lineage_counts = Counter(lin_idx for _, lin_idx, _ in samples)
     subtype_counts = Counter((lin_idx, sub_idx) for _, lin_idx, sub_idx in samples)
-    weights = [1.0 / subtype_counts[(lin_idx, sub_idx)]
-               for _, lin_idx, sub_idx in samples]
+    subtypes_per_lineage: Counter = Counter()
+    for (lin_idx, _) in subtype_counts.keys():
+        subtypes_per_lineage[lin_idx] += 1
+    return [
+        lineage_counts[lin_idx] / (subtypes_per_lineage[lin_idx] * subtype_counts[(lin_idx, sub_idx)])
+        for _, lin_idx, sub_idx in samples
+    ]
+
+
+def _make_subtype_balanced_sampler(samples, mode: str = "global") -> WeightedRandomSampler:
+    """WeightedRandomSampler for subtype-balanced training.
+
+    mode="global": uses _global_balanced_weights (ablation only — distorts lineage distribution)
+    mode="within-lineage": uses _within_lineage_balanced_weights (recommended)
+
+    Both modes draw len(samples) items WITH replacement so epoch length matches shuffle=True.
+    """
+    weights = _global_balanced_weights(samples) if mode == "global" else _within_lineage_balanced_weights(samples)
     return WeightedRandomSampler(weights, num_samples=len(samples), replacement=True)
+
+
+def _make_train_loader(
+    train_samples, image_size, batch_size, num_workers, augment,
+    multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
+    subtype_balanced,
+) -> DataLoader:
+    dataset = HierarchicalCellDataset(
+        train_samples,
+        image_size=image_size,
+        augment=augment,
+        multiscale_train=multiscale_train,
+        multiscale_sizes=multiscale_sizes,
+        crop_scale_min=crop_scale_min,
+        crop_scale_max=crop_scale_max,
+    )
+    if subtype_balanced in ("global", "within-lineage"):
+        sampler = _make_subtype_balanced_sampler(train_samples, mode=subtype_balanced)
+        n_subtypes = len({(l, s) for _, l, s in train_samples})
+        print(
+            f"Subtype-balanced sampling [{subtype_balanced}]: "
+            f"{n_subtypes} subtypes over {len(train_samples)} samples.",
+            flush=True,
+        )
+        return DataLoader(dataset, batch_size=batch_size, sampler=sampler,
+                          num_workers=num_workers, pin_memory=False)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=True,
+                      num_workers=num_workers, pin_memory=False)
 
 
 def build_loaders(
@@ -257,15 +306,33 @@ def build_loaders(
     augment: bool = True,
     subset_fraction: float = 1.0,
     split_mode: str = "spatial",
-    spatial_tile_size: int = 1024,
-    metadata_dir: Path = None,
-    split_export_path: Path = None,
-    multiscale_train: bool = False,
-    multiscale_sizes: List[int] = None,
-    crop_scale_min: float = 0.8,
-    crop_scale_max: float = 1.0,
-    subtype_balanced: bool = False,
+    split_options: dict = None,
+    multiscale: dict = None,
+    subtype_balanced: str = "off",
 ):
+    """Build train and val dataloaders.
+
+    split_options keys (all optional):
+        tile_size   int   = 1024      spatial split tile size in pixels
+        metadata_dir Path = None      folder containing cbr.csv for spatial split
+        export_path  Path = None      path to write split manifest CSV
+
+    multiscale keys (all optional):
+        enabled      bool      = False
+        sizes        List[int] = [192, 224, 256]
+        crop_scale_min float   = 0.8
+        crop_scale_max float   = 1.0
+    """
+    _so = split_options or {}
+    spatial_tile_size = _so.get("tile_size", 1024)
+    metadata_dir      = _so.get("metadata_dir", None)
+    split_export_path = _so.get("export_path", None)
+
+    _ms = multiscale or {}
+    multiscale_train  = _ms.get("enabled", False)
+    multiscale_sizes  = _ms.get("sizes", None)
+    crop_scale_min    = _ms.get("crop_scale_min", 0.8)
+    crop_scale_max    = _ms.get("crop_scale_max", 1.0)
     samples = _collect_samples(config.DATA_ROOT, include_hybrid=include_hybrid)
     if len(samples) == 0:
         raise RuntimeError(f"No valid samples found in {config.DATA_ROOT}")
@@ -316,40 +383,11 @@ def build_loaders(
 
     val_dataset = HierarchicalCellDataset(val_samples, image_size=image_size, augment=False)
 
-    if build_train_loader:
-        train_dataset = HierarchicalCellDataset(
-            train_samples,
-            image_size=image_size,
-            augment=augment,
-            multiscale_train=multiscale_train,
-            multiscale_sizes=multiscale_sizes,
-            crop_scale_min=crop_scale_min,
-            crop_scale_max=crop_scale_max,
-        )
-        if subtype_balanced:
-            sampler = _make_subtype_balanced_sampler(train_samples)
-            print(
-                f"Subtype-balanced sampling ON: {len({(l, s) for _, l, s in train_samples})} "
-                f"subtypes equalised over {len(train_samples)} samples.",
-                flush=True,
-            )
-            train_loader = DataLoader(
-                train_dataset,
-                batch_size=batch_size,
-                sampler=sampler,
-                num_workers=num_workers,
-                pin_memory=False,
-            )
-        else:
-            train_loader = DataLoader(
-                train_dataset,
-                batch_size=batch_size,
-                shuffle=True,
-                num_workers=num_workers,
-                pin_memory=False,
-            )
-    else:
-        train_loader = None
+    train_loader = _make_train_loader(
+        train_samples, image_size, batch_size, num_workers, augment,
+        multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
+        subtype_balanced,
+    ) if build_train_loader else None
 
     val_loader = DataLoader(
         val_dataset,

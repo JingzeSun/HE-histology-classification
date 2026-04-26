@@ -931,3 +931,125 @@ Design decisions vs v2_b64_defer:
 | Subtype macro F1 | >= 0.305 | Match v2_b64_defer best |
 
 If this run meets the gate it becomes the **definitive best model**, combining the benefits of subtype balance, maintained lineage quality, and broken collapses.
+
+---
+
+## 24. Update After vit_v2_balanced (Subtype-Balanced Sampling)
+
+### Results
+
+| Metric | v2_linear | v2_collapse | v2_b64_defer | **v2_balanced** | Δ (balanced vs defer) |
+|---|---:|---:|---:|---:|---:|
+| Lineage macro F1 | 0.6992 | 0.6983 | **0.7024** | 0.6682 | **−3.42 pp** |
+| Lineage balanced acc | 0.6906 | 0.6900 | **0.6960** | 0.6732 | −2.28 pp |
+| top-2 accuracy | 0.9418 | 0.9469 | **0.9470** | 0.9229 | −2.41 pp |
+| Subtype macro F1 | 0.2972 | 0.2944 | **0.3057** | 0.3018 | −0.39 pp |
+| lineage_acc | 0.7283 | **0.7349** | 0.7303 | 0.6893 | −4.10 pp |
+| subtype_acc | 0.5833 | **0.6048** | 0.5867 | 0.5258 | −6.09 pp |
+| hierarchical_accuracy | 0.5412 | **0.5627** | 0.5447 | 0.4822 | **−6.25 pp — worst in series** |
+
+### Per-class F1
+
+| Class | v2_linear | v2_b64_defer | **v2_balanced** | Δ (balanced vs defer) |
+|---|---:|---:|---:|---:|
+| Invasive_Tumor | 0.7707 | 0.7457 | 0.6951 | −5.1 pp |
+| Prolif_Invasive_Tumor | 0.0 | 0.1280 | **0.1433** | +1.5 pp |
+| DCIS_1 | 0.5883 | 0.6150 | 0.5782 | −3.7 pp |
+| DCIS_2 | 0.7072 | 0.7222 | 0.6858 | −3.6 pp |
+| CD4+_T_Cells | 0.3297 | 0.3866 | 0.2539 | **−13.3 pp** |
+| CD8+_T_Cells | 0.2122 | 0.1446 | 0.1567 | +1.2 pp |
+| B_Cells | 0.0771 | 0.0764 | 0.1394 | +6.3 pp |
+| Macrophages_1 | 0.1176 | 0.0878 | 0.1558 | +6.8 pp |
+| Macrophages_2 | 0.0 | 0.0330 | **0.0388** | +0.6 pp |
+| Endothelial | 0.2025 | 0.1020 | 0.1547 | +5.3 pp |
+| Myoepi_ACTA2+ | 0.2871 | 0.3125 | 0.2685 | −4.4 pp |
+| Myoepi_KRT15+ | 0.1771 | 0.2602 | 0.3136 | +5.3 pp |
+| Perivascular-Like | 0.0444 | 0.0240 | 0.0351 | +1.1 pp |
+| Stromal | 0.6468 | 0.6417 | 0.6068 | −3.5 pp |
+
+### Gate result: FAILED — worst hierarchical accuracy in the entire series
+
+- Hierarchical accuracy >= 0.550: ✗ (0.482 — far below)
+- Prolif_Invasive_Tumor F1 > 0.10: ✓ (0.143)
+- Macrophages_2 F1 > 0.03: ✓ (0.039)
+- Lineage macro F1 >= 0.695: ✗ (0.668 — severe regression)
+- Subtype macro F1 >= 0.305: ✗ (0.302)
+
+### Root cause — global sampler destroys lineage distribution
+
+The current `_make_subtype_balanced_sampler` assigns weight = 1 / global_subtype_count. Because subtypes span lineages with very different natural sizes, this produces extreme cross-lineage distortion:
+
+- Macrophages_2 (n=286): sampling weight ≈ 1/286 = 0.00350
+- Invasive_Tumor (n=5769): sampling weight ≈ 1/5769 = 0.000173
+- Mac2 is sampled **20× more often than Invasive_Tumor**
+
+The lineage head no longer sees the natural class distribution. It trains as if Tumour cases are rare and Immune/Stromal cases are common. This collapses lineage accuracy (0.689 vs 0.730) and drags down every Tumour subtype.
+
+The per-class pattern confirms this:
+- Winners (B_Cells +6.3 pp, Macrophages_1 +6.8 pp, Endothelial +5.3 pp, Myoepi_KRT15+ +5.3 pp) are all non-dominant subtypes within Immune/Stromal that benefited from oversampling
+- Losers (Invasive_Tumor −5.1 pp, CD4+_T_Cells −13.3 pp, DCIS_1 −3.7 pp) are classes that were naturally well-represented but got undersampled
+
+### Two fixes and two alternative next runs
+
+The global sampler has a fundamental design flaw. Two paths forward are available:
+
+**Path 1 — Within-lineage balanced sampler (new `--subtype-balanced-sampling within-lineage` mode)**
+
+The `--subtype-balanced-sampling` flag will be extended from a boolean into a three-way choice:
+- `off` (default): current `shuffle=True`, no sampler
+- `global`: existing 1/global_count behaviour (kept for ablation reference only — shown to hurt lineage)
+- `within-lineage`: correct implementation
+
+Within-lineage weight formula per sample with lineage L, subtype S:
+```
+weight = total_samples_in_L / (n_subtypes_in_L × count_of_S_within_L)
+```
+This ensures all subtypes within a lineage are equally likely while lineage proportions stay at their natural ratio. Mac2 vs Invasive_Tumor sampling ratio drops from 20× (global) to ~8.8× (within-lineage, matching the native imbalance) — a magnitude already shown to be survivable in the batch64 experiments.
+
+Use this mode WITHOUT per-class weights since the sampler already equalises frequency within each head:
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 32 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_balanced_wl \
+  --output saved_models/e2e/vit_v2_balanced_wl/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --subtype-balanced-sampling within-lineage \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
+```
+
+**Path 2 — Larger batch without sampler (batch_size=128 + defer)**
+
+An alternative to any sampler: push batch_size to 128 so rare classes appear ~3× per batch on average (Prolif: ~2.2, Mac2: ~0.9). Combine with moderate per-class weights and deferred start. No dataloader distortion — lineage distribution stays natural.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 128 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_b128_defer \
+  --output saved_models/e2e/vit_v2_b128_defer/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 5.0 \
+  --weight-macrophages-2 4.0 \
+  --weight-perivascular-like 2.0 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
+```
+
+### Priority
+
+Run **Path 1** (within-lineage sampler) and **Path 2** (batch128 defer) in parallel if server capacity allows. Both address the sparsity problem by different means — comparing them will determine whether the correct sampler or raw batch size is the better long-term lever.
+
+### Acceptance gate for both paths
+
+| Condition | Target |
+|---|---|
+| Hierarchical accuracy | >= 0.545 (recover to v2_b64_defer level) |
+| Lineage macro F1 | >= 0.695 |
+| Prolif_Invasive_Tumor F1 | > 0.10 |
+| Macrophages_2 F1 | > 0.03 |
+| Subtype macro F1 | >= 0.305 |
