@@ -90,6 +90,7 @@ python run_train.py --type 1 --model vit --epochs 30 --lr 2e-4 --warmup-ratio 0.
 | `--warmup-ratio` | `0.1` | Used by end-to-end path |
 | `--head` | `linear` | Classification head type: `linear` or `mlp` |
 | `--subtype-weight` | `1.0` | Loss weight multiplier for subtype heads; `>1` forces more subtype focus |
+| `--subtype-balanced-sampling` | `False` | Use `WeightedRandomSampler` so every subtype is drawn at equal rate per epoch. Fixes batch-level sparsity for severely rare classes (e.g. Prolif_Invasive_Tumor, Macrophages_2) where per-class loss weights alone cannot inject gradient. Default OFF — standard `shuffle=True` is used. |
 | `--grad-clip-norm` | `0.0` | Gradient clipping max norm; `0` disables clipping |
 | `--label-smoothing` | `0.0` | Label smoothing for cross-entropy loss |
 | `--focal-gamma` | `0.0` | Focal loss gamma; `>0` enables focal loss instead of CE |
@@ -219,13 +220,27 @@ python run_train.py --type 1 --model vit --epochs 30 --batch-size 32 \
     --lr 2e-4 --subtype-weight 2.0 --weight-prolif-invasive-tumor 2.0
 ```
 
-Current imbalance handling strategy:
+Current imbalance handling strategy (in order of severity):
 
-- Dataloaders use `shuffle=True` without `WeightedRandomSampler`; bias is addressed through loss weighting rather than resampling, which avoids double-counting minority samples and keeps training variance lower
-- `--subtype-weight` multiplies the subtype head loss globally — the primary lever for improving subtype recall without touching the dataloader
-- Per-class weights (`--weight-<classname>`) allow fine-grained penalty adjustment for individual rare subtypes
+1. **`--subtype-weight`** — multiplies the entire subtype head loss; first lever to try, no dataloader change
+2. **`--weight-<classname>`** — per-class loss penalty for individual rare subtypes; use with `--deferred-reweight-start` to protect lineage stability in early epochs
+3. **`--batch-size 64`** — larger batches raise the expected appearances of rare classes per batch from <1 to ~1.5, making per-class weights effective (classes absent from a batch receive zero gradient regardless of weight)
+4. **`--subtype-balanced-sampling`** — `WeightedRandomSampler` keyed on subtype frequency; guarantees every subtype appears at equal expected rate each epoch; most powerful for extreme imbalance (>8×) but shifts the training distribution, so combine with moderate `--deferred-reweight-start` (e.g. `5`) to let the lineage head stabilise first
 - `auto_select_lineage_augmentation()` detects high imbalance ratios (> 5×) and switches to `minimal` augmentation to avoid over-distorting rare class images (stagewise path only)
 - Including `--hybrid` brings in additional borderline samples that can improve decision boundaries
+
+**Validated best command for imbalanced subtypes** (from experiment series):
+
+```bash
+python run_train.py --type 1 --model vit --epochs 30 --batch-size 64 \
+    --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+    --subtype-balanced-sampling \
+    --weight-prolif-invasive-tumor 5.0 \
+    --weight-macrophages-2 4.0 \
+    --weight-perivascular-like 2.0 \
+    --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
+    --checkpoint-dir saved_models/vit_balanced
+```
 
 ---
 
