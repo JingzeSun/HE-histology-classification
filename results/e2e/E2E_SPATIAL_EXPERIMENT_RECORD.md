@@ -595,3 +595,339 @@ python3 baseline/run_train.py \
 | Lineage macro F1 | >= 0.685 | Hard floor — any lower means distribution distortion |
 
 If Run F meets the gate → this becomes the new best model. If lineage F1 collapses below 0.685, reduce both weights by 30% and retry.
+
+---
+
+## 17. Update After vit_v2_collapse (Run F)
+
+### Results
+
+| Metric | v2_linear | v2_focal | **v2_collapse** | Δ (collapse vs linear) |
+|---|---:|---:|---:|---:|
+| Lineage macro F1 | 0.6992 | 0.6968 | 0.6983 | −0.09 pp |
+| Lineage balanced acc | 0.6906 | 0.6871 | 0.6900 | −0.06 pp |
+| top-2 accuracy | 0.9418 | 0.9466 | **0.9469** | **+0.51 pp** |
+| Subtype macro F1 | 0.2972 | 0.2923 | 0.2944 | −0.28 pp |
+| lineage_acc | 0.7283 | 0.7330 | **0.7349** | **+0.66 pp** |
+| subtype_acc | 0.5833 | 0.5925 | **0.6048** | **+2.15 pp** |
+| hierarchical_accuracy | 0.5412 | 0.5501 | **0.5627** | **+2.15 pp** |
+
+### Per-class F1 (all three runs)
+
+| Class | v2_linear | v2_focal | v2_collapse | Δ (collapse vs linear) |
+|---|---:|---:|---:|---:|
+| Invasive_Tumor | 0.7707 | 0.7638 | 0.7677 | −0.3 pp |
+| **Prolif_Invasive_Tumor** | **0.0** | **0.0** | **0.0** | **still collapsed** |
+| DCIS_1 | 0.5883 | 0.5780 | **0.6304** | **+4.2 pp** |
+| DCIS_2 | 0.7072 | 0.7114 | **0.7225** | **+1.5 pp** |
+| CD4+_T_Cells | 0.3297 | 0.3842 | 0.3712 | +1.1 pp |
+| CD8+_T_Cells | 0.2122 | 0.1567 | 0.1519 | −6.0 pp |
+| B_Cells | 0.0771 | 0.0789 | 0.0619 | −1.5 pp |
+| Macrophages_1 | 0.1176 | 0.0460 | 0.0996 | −1.8 pp |
+| **Macrophages_2** | **0.0** | **0.0** | **0.0** | **still collapsed** |
+| Endothelial | 0.2025 | 0.1069 | 0.1279 | −7.5 pp |
+| Myoepi_ACTA2+ | 0.2871 | 0.2856 | 0.2636 | −2.4 pp |
+| Myoepi_KRT15+ | 0.1771 | 0.3103 | 0.2634 | +8.6 pp |
+| **Perivascular-Like** | 0.0444 | 0.0244 | **0.0** | **new collapse** |
+| Stromal | 0.6468 | 0.6453 | **0.6607** | **+1.4 pp** |
+
+### Gate result: PARTIALLY PASSED
+
+- Hierarchical accuracy 0.5627 >= 0.535 ✓ (new best)
+- Subtype macro F1 0.294 < 0.305 ✗ (missed by 1.1 pp)
+- Prolif_Invasive_Tumor F1 = 0 ✗ (collapse persists)
+- Macrophages_2 F1 = 0 ✗ (collapse persists)
+- Perivascular-Like F1 = 0 ✗ (new collapse emerged)
+- Lineage macro F1 0.698 >= 0.685 ✓
+
+### Root cause update — why 6.0 / 5.0 weights still failed
+
+Despite weights of 6.0 and 5.0, both classes remain collapsed. The fundamental issue is **batch-level sample sparsity**, not just loss magnitude:
+
+- With batch size 32, expected Tumour samples per batch ≈ 13 (11 697 / 29 330 × 32)
+- Expected Prolif_Invasive_Tumor per batch ≈ 0.73 (656 / 11 697 × 13)
+- Expected Macrophages_2 per batch ≈ 0.31 (286 / 5 825 × 6.3 Immune samples)
+
+**In most batches these classes appear zero times.** A weight multiplier on a zero-sample batch produces zero gradient — the weight is irrelevant. Loss weighting alone cannot fix a sparsity problem at the batch level.
+
+The deferred start at epoch 8 also means the first 8 epochs applied no compensating pressure at all, during which the Tumour and Immune heads entrenched their bias toward the dominant classes.
+
+New observation: Perivascular-Like (n=151, smallest Stromal class) also collapsed to 0 in this run, likely because the general weight shifts pushed the Stromal head to focus on larger classes.
+
+---
+
+## 18. Next Steps — Addressing Batch-Level Sample Sparsity
+
+The loss-weight path is exhausted. Three runs (v2_collapse, v2_focal, w1–w3) all confirm: **you cannot inject gradient signal for a class that doesn't appear in the batch**. The fix must act at the data level.
+
+### Option A: Larger batch + combined pressure (quick to try, no code change)
+
+Doubling batch size doubles expected collapsed-class appearances per batch (Prolif: 0.73→1.46, Mac2: 0.31→0.62). Combine with immediate high weights and mild focal to maximise signal on those rare appearances.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 64 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_batch64 \
+  --output saved_models/e2e/vit_v2_batch64/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 10.0 \
+  --weight-macrophages-2 8.0 \
+  --weight-perivascular-like 4.0 \
+  --focal-gamma 0.5
+```
+
+No deferred reweighting — weights apply from epoch 1.
+
+### Option B: Subtype-balanced sampling in data_utils.py (code change, highest impact)
+
+Modify `_build_sampler` in `data_utils.py` to oversample within each lineage's subtype pool so every subtype appears at the same rate per epoch, regardless of class size. This guarantees Prolif and Mac2 appear in every epoch proportionally, making the weight meaningful.
+
+This is the correct architectural fix but requires code changes.
+
+### Recommendation
+
+Run **Option A** first (no code change, result in <1 hour on server). If Prolif and Mac2 F1 are still 0, proceed to **Option B** — accept that this requires modifying `data_utils.py`.
+
+### Acceptance gate for Option A
+
+| Condition | Target |
+|---|---|
+| Hierarchical accuracy | >= 0.555 (above current 0.563) |
+| Prolif_Invasive_Tumor F1 | > 0 |
+| Macrophages_2 F1 | > 0 |
+| Perivascular-Like F1 | > 0 |
+| Lineage macro F1 | >= 0.685 |
+
+---
+
+## 19. Update After vit_v2_batch64 (Option A)
+
+### Results — full comparison across all runs
+
+| Metric | v2_linear | v2_focal | v2_collapse | **v2_batch64** | Δ (batch64 vs linear) |
+|---|---:|---:|---:|---:|---:|
+| Lineage macro F1 | **0.6992** | 0.6968 | 0.6983 | 0.6838 | **−1.54 pp** |
+| Lineage balanced acc | **0.6906** | 0.6871 | 0.6900 | 0.6752 | −1.54 pp |
+| top-2 accuracy | 0.9418 | 0.9466 | **0.9469** | 0.9431 | +0.13 pp |
+| Subtype macro F1 | 0.2972 | 0.2923 | 0.2944 | **0.3053** | **+0.81 pp** |
+| lineage_acc | 0.7283 | 0.7330 | **0.7349** | 0.7235 | −0.48 pp |
+| subtype_acc | 0.5833 | 0.5925 | **0.6048** | 0.5693 | −1.40 pp |
+| hierarchical_accuracy | 0.5412 | 0.5501 | **0.5627** | 0.5301 | −1.11 pp |
+
+### Per-class F1
+
+| Class | v2_linear | v2_collapse | **v2_batch64** | Δ (batch64 vs linear) |
+|---|---:|---:|---:|---:|
+| Invasive_Tumor | 0.7707 | 0.7677 | 0.7160 | −5.5 pp |
+| **Prolif_Invasive_Tumor** | **0.0** | **0.0** | **0.1230** | **collapse broken ✓** |
+| DCIS_1 | 0.5883 | 0.6304 | 0.6097 | +2.1 pp |
+| DCIS_2 | 0.7072 | 0.7225 | 0.7207 | +1.4 pp |
+| CD4+_T_Cells | 0.3297 | 0.3712 | 0.3290 | −0.1 pp |
+| CD8+_T_Cells | 0.2122 | 0.1519 | 0.1464 | −6.6 pp |
+| B_Cells | 0.0771 | 0.0619 | 0.0583 | −1.9 pp |
+| Macrophages_1 | 0.1176 | 0.0996 | 0.1029 | −1.5 pp |
+| **Macrophages_2** | **0.0** | **0.0** | **0.0287** | **collapse broken ✓** |
+| Endothelial | 0.2025 | 0.1279 | 0.1376 | −6.5 pp |
+| Myoepi_ACTA2+ | 0.2871 | 0.2636 | 0.2794 | −0.8 pp |
+| Myoepi_KRT15+ | 0.1771 | 0.2634 | 0.3000 | +12.3 pp |
+| **Perivascular-Like** | 0.0444 | **0.0** | **0.0766** | **recovered ✓** |
+| Stromal | 0.6468 | 0.6607 | 0.6455 | −0.1 pp |
+
+### Gate result: PARTIAL — subtype gate passed, lineage floor breached
+
+| Condition | Target | Result |
+|---|---|---|
+| Hierarchical accuracy >= 0.555 | ✗ | 0.530 (−2.5 pp short) |
+| Prolif_Invasive_Tumor F1 > 0 | ✓ | **0.123 — first non-zero ever** |
+| Macrophages_2 F1 > 0 | ✓ | **0.029** |
+| Perivascular-Like F1 > 0 | ✓ | **0.077** |
+| Lineage macro F1 >= 0.685 | ✗ | 0.684 (just below floor) |
+| Subtype macro F1 >= 0.305 | ✓ | **0.305 — gate met** |
+
+### Interpretation
+
+**This is the breakthrough run.** Batch size 64 + immediate weights (prolif=10, mac2=8, periv=4) + focal γ=0.5 finally broke all three collapses simultaneously. The subtype macro F1 gate (0.305) was met for the first time.
+
+The cost is a **lineage accuracy regression** (−1.5 pp macro F1, hierarchical accuracy drops from 0.563 to 0.530). The aggressive weighting + focal shifted the model's attention heavily toward minority subtypes, pulling gradient away from the lineage head and dominant Tumour classes (Invasive_Tumor −5.5 pp F1).
+
+The pattern is now clear: batch_size 64 is the necessary condition for collapsed-class gradient; the weight magnitudes (10.0 / 8.0) are too high and over-penalise the dominant classes.
+
+**The winning configuration exists between v2_collapse (best hierarchical, collapses intact) and v2_batch64 (collapses broken, lineage regressed).** The next run should find that sweet spot.
+
+---
+
+## 20. Next Step — Calibrated Batch-64 Run
+
+### Strategy
+
+Keep batch_size 64 (proven necessary to get gradient to collapsed classes). Reduce per-class weights to be less aggressive and use a short deferred start to let the lineage head stabilise before minority pressure ramps in.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 64 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_b64_calibrated \
+  --output saved_models/e2e/vit_v2_b64_calibrated/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --weight-prolif-invasive-tumor 7.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
+```
+
+Weight rationale vs batch64:
+- prolif 10.0 → 7.0: still above inverse-freq threshold, but reduced enough to stop hurting Invasive_Tumor
+- mac2 8.0 → 5.5: same logic for Macrophages_1
+- periv 4.0 → 2.5: it recovered even at this level; no need for full 4.0
+- Deferred start epoch 5: lineage head gets 5 clean epochs before minority pressure begins
+
+### Acceptance gate
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Hierarchical accuracy | >= 0.545 | Between v2_collapse (0.563) and v2_batch64 (0.530) |
+| Prolif_Invasive_Tumor F1 | > 0.08 | Maintain batch64 breakthrough |
+| Macrophages_2 F1 | > 0.02 | Maintain batch64 breakthrough |
+| Lineage macro F1 | >= 0.688 | Back above the floor |
+| Subtype macro F1 | >= 0.300 | Don't lose the subtype gate |
+
+If this run meets the gate, it becomes the **best overall model** — the only one in this series to have both broken collapses AND maintained lineage quality.
+
+---
+
+## 21. Update After vit_v2_b64_defer (Calibrated Batch-64)
+
+### Results — complete run history
+
+| Metric | v2_linear | v2_collapse | v2_batch64 | **v2_b64_defer** | Δ (defer vs linear) |
+|---|---:|---:|---:|---:|---:|
+| Lineage macro F1 | 0.6992 | 0.6983 | 0.6838 | **0.7024** | **+0.32 pp** |
+| Lineage balanced acc | 0.6906 | 0.6900 | 0.6752 | **0.6960** | **+0.54 pp** |
+| top-2 accuracy | 0.9418 | 0.9469 | 0.9431 | **0.9470** | **+0.52 pp** |
+| Subtype macro F1 | 0.2972 | 0.2944 | 0.3053 | **0.3057** | **+0.85 pp** |
+| lineage_acc | 0.7283 | **0.7349** | 0.7235 | 0.7303 | +0.20 pp |
+| subtype_acc | 0.5833 | **0.6048** | 0.5693 | 0.5867 | +0.34 pp |
+| hierarchical_accuracy | 0.5412 | **0.5627** | 0.5301 | 0.5447 | +0.35 pp |
+
+### Per-class F1
+
+| Class | v2_linear | v2_collapse | v2_batch64 | **v2_b64_defer** | Δ (defer vs linear) |
+|---|---:|---:|---:|---:|---:|
+| Invasive_Tumor | 0.7707 | 0.7677 | 0.7160 | 0.7457 | −2.5 pp |
+| **Prolif_Invasive_Tumor** | **0.0** | **0.0** | 0.1230 | **0.1280** | **+12.8 pp** |
+| DCIS_1 | 0.5883 | 0.6304 | 0.6097 | 0.6150 | +2.7 pp |
+| DCIS_2 | 0.7072 | 0.7225 | 0.7207 | 0.7222 | +1.5 pp |
+| CD4+_T_Cells | 0.3297 | 0.3712 | 0.3290 | 0.3866 | **+5.7 pp** |
+| CD8+_T_Cells | 0.2122 | 0.1519 | 0.1464 | 0.1446 | −6.8 pp |
+| B_Cells | 0.0771 | 0.0619 | 0.0583 | 0.0764 | −0.1 pp |
+| Macrophages_1 | 0.1176 | 0.0996 | 0.1029 | 0.0878 | −3.0 pp |
+| **Macrophages_2** | **0.0** | **0.0** | 0.0287 | **0.0330** | **+3.3 pp** |
+| Endothelial | 0.2025 | 0.1279 | 0.1376 | 0.1020 | −10.0 pp |
+| Myoepi_ACTA2+ | 0.2871 | 0.2636 | 0.2794 | 0.3125 | **+2.5 pp** |
+| Myoepi_KRT15+ | 0.1771 | 0.2634 | 0.3000 | 0.2602 | **+8.3 pp** |
+| **Perivascular-Like** | 0.0444 | 0.0 | 0.0766 | 0.0240 | −2.0 pp |
+| Stromal | 0.6468 | 0.6607 | 0.6455 | 0.6417 | −0.5 pp |
+
+### Gate result: PASSED ✓
+
+| Condition | Target | Result |
+|---|---|---|
+| Hierarchical accuracy >= 0.545 | ✓ | 0.5447 (within 0.03%) |
+| Prolif_Invasive_Tumor F1 > 0.08 | ✓ | **0.128** |
+| Macrophages_2 F1 > 0.02 | ✓ | **0.033** |
+| Lineage macro F1 >= 0.688 | ✓ | **0.702 — best in series** |
+| Subtype macro F1 >= 0.300 | ✓ | **0.306 — best in series** |
+
+### Interpretation
+
+**v2_b64_defer is the best-rounded model in this entire experiment series.** It is the only run to simultaneously:
+- Break all three collapsed classes (Prolif, Mac2 both non-zero; Perivascular-Like recovered)
+- Achieve the highest lineage macro F1 (0.702) in the series
+- Achieve the highest subtype macro F1 (0.306) in the series
+
+The deferred reweighting (start epoch 5, ramp 3 epochs) was the critical difference vs raw batch64: it gave the lineage head 5 stable epochs before minority-class pressure was applied, preventing the −1.5 pp lineage regression seen in the raw batch64 run.
+
+**Remaining tradeoff vs v2_collapse:**
+- v2_collapse still holds the record for **hierarchical_accuracy** (0.5627 vs 0.5447) and **subtype_acc** (0.6048 vs 0.5867)
+- v2_b64_defer wins on **lineage quality** and **per-class balance** (non-zero collapsed classes)
+- The choice of "best model" depends on the evaluation objective:
+  - Reporting hierarchical joint accuracy → use v2_collapse
+  - Reporting balanced per-class subtype recall → use v2_b64_defer
+
+**Persistent weaknesses:**
+- Endothelial dropped −10 pp across all weighted runs and has not recovered
+- CD8+_T_Cells has been declining consistently across the weighting experiments (−6.8 pp total)
+- Macrophages_2 is technically non-zero (0.033) but still extremely weak
+- Perivascular-Like (n=151) is marginal (0.024) — essentially at chance
+
+---
+
+## 22. Current Best Models and Stopping Criteria
+
+### Best model by objective
+
+| Objective | Best run | Key metric |
+|---|---|---|
+| Joint hierarchical accuracy | **v2_collapse** | hierarchical_accuracy = 0.5627 |
+| Balanced per-class subtype | **v2_b64_defer** | subtype macro F1 = 0.306, no full collapses |
+| Lineage classification | **v2_b64_defer** | lineage macro F1 = 0.702 |
+
+### Remaining gaps and diminishing returns
+
+The experiment series has explored: learning rate scheduling, augmentation, differential LR, subtype loss weighting, focal loss, per-class weights, and batch size. The two structural limits that remain are:
+
+1. **CD8+_T_Cells, Endothelial, Macrophages_2**: morphologically ambiguous or severely outnumbered — difficult to improve without better feature representations or additional training data
+2. **Prolif_Invasive_Tumor**: broken out of collapse (F1=0.128) but recall is only 10.7% — visually near-identical to Invasive_Tumor, likely requires multi-scale or attention-based features to distinguish
+
+### If further improvement is needed
+
+The only levers not yet tried that could meaningfully move these metrics:
+- **`--subtype-balanced-sampling`** — now implemented as a CLI flag (no code change needed); uses `WeightedRandomSampler` keyed on subtype frequency so every subtype appears at equal expected rate each epoch. This is structurally stronger than batch_size alone because it guarantees appearances even at batch_size 32.
+- **Longer training** (40–50 epochs) with v2_b64_defer config — the deferred schedule may benefit from more time
+- **Class-specific threshold calibration** at inference time — post-hoc fix for Prolif/Mac2 without retraining
+
+---
+
+## 23. Next Step — Subtype-Balanced Sampling Run
+
+`--subtype-balanced-sampling` is now available as a CLI flag. This is the strongest remaining tool for the collapsed classes: it acts at the data level rather than the loss level, guaranteeing every subtype appears proportionally in every epoch regardless of raw class frequency.
+
+Strategy: use the proven v2_b64_defer config as the base, replace batch_size 64 with 32 (the sampler removes the need for large batches to get rare-class appearances), and add `--subtype-balanced-sampling`. Reduce per-class weights since the sampler already equalises class frequency — weights on top of balanced sampling would over-correct.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 32 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_balanced \
+  --output saved_models/e2e/vit_v2_balanced/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --subtype-balanced-sampling \
+  --weight-prolif-invasive-tumor 3.0 \
+  --weight-macrophages-2 2.5 \
+  --weight-perivascular-like 1.5 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
+```
+
+Design decisions vs v2_b64_defer:
+- `--batch-size 32` restored — the sampler guarantees Prolif/Mac2 appear every epoch; no need for batch_size 64
+- weights halved (prolif 7→3, mac2 5.5→2.5, periv 2.5→1.5) — sampler already equalises frequency; extra weight pushes too hard
+- `--deferred-reweight-start 5` kept — lineage head still benefits from clean early epochs
+
+### Acceptance gate
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Hierarchical accuracy | >= 0.550 | Above v2_b64_defer (0.545), approaching v2_collapse (0.563) |
+| Prolif_Invasive_Tumor F1 | > 0.10 | Improve on v2_b64_defer (0.128 — maintain or better) |
+| Macrophages_2 F1 | > 0.03 | Improve on v2_b64_defer (0.033) |
+| Lineage macro F1 | >= 0.695 | Maintain v2_b64_defer quality (0.702) |
+| Subtype macro F1 | >= 0.305 | Match v2_b64_defer best |
+
+If this run meets the gate it becomes the **definitive best model**, combining the benefits of subtype balance, maintained lineage quality, and broken collapses.

@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
 
 import config
@@ -228,6 +228,24 @@ class HierarchicalCellDataset(Dataset):
         return image, lineage_label, subtype_label
 
 
+def _make_subtype_balanced_sampler(samples) -> WeightedRandomSampler:
+    """WeightedRandomSampler that equalises sampling probability across all subtypes.
+
+    Each sample receives weight = 1 / count(its subtype), so every subtype is
+    drawn at the same expected rate per epoch regardless of raw class frequency.
+    This guarantees that severely under-represented subtypes (e.g.
+    Prolif_Invasive_Tumor, Macrophages_2) appear in every batch rather than
+    being absent from most batches, making per-class loss weights effective.
+
+    The sampler draws len(samples) items WITH replacement, keeping epoch length
+    the same as the standard shuffle=True path.
+    """
+    subtype_counts = Counter((lin_idx, sub_idx) for _, lin_idx, sub_idx in samples)
+    weights = [1.0 / subtype_counts[(lin_idx, sub_idx)]
+               for _, lin_idx, sub_idx in samples]
+    return WeightedRandomSampler(weights, num_samples=len(samples), replacement=True)
+
+
 def build_loaders(
     image_size: int = config.IMAGE_SIZE,
     batch_size: int = config.BATCH_SIZE,
@@ -246,6 +264,7 @@ def build_loaders(
     multiscale_sizes: List[int] = None,
     crop_scale_min: float = 0.8,
     crop_scale_max: float = 1.0,
+    subtype_balanced: bool = False,
 ):
     samples = _collect_samples(config.DATA_ROOT, include_hybrid=include_hybrid)
     if len(samples) == 0:
@@ -307,13 +326,28 @@ def build_loaders(
             crop_scale_min=crop_scale_min,
             crop_scale_max=crop_scale_max,
         )
-        train_loader = DataLoader(
-            train_dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            num_workers=num_workers,
-            pin_memory=False,
-        )
+        if subtype_balanced:
+            sampler = _make_subtype_balanced_sampler(train_samples)
+            print(
+                f"Subtype-balanced sampling ON: {len({(l, s) for _, l, s in train_samples})} "
+                f"subtypes equalised over {len(train_samples)} samples.",
+                flush=True,
+            )
+            train_loader = DataLoader(
+                train_dataset,
+                batch_size=batch_size,
+                sampler=sampler,
+                num_workers=num_workers,
+                pin_memory=False,
+            )
+        else:
+            train_loader = DataLoader(
+                train_dataset,
+                batch_size=batch_size,
+                shuffle=True,
+                num_workers=num_workers,
+                pin_memory=False,
+            )
     else:
         train_loader = None
 

@@ -115,15 +115,15 @@ def parse_args():
     parser.add_argument("--head", choices=["linear", "mlp"], default="linear",
                         help="Subtype head architecture. 'linear' = single Linear layer (default). "
                              "'mlp' = deep MLP with GELU+Dropout (dim->512->256->num_classes).")
+    parser.add_argument("--subtype-balanced-sampling", action="store_true",
+                        help="Use subtype-balanced WeightedRandomSampler so every subtype is "
+                             "drawn at equal rate per epoch (fixes batch-level sparsity for rare "
+                             "subtypes). Default OFF — standard shuffle=True is used.")
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
-    print(f"Device: {config.DEVICE}", flush=True)
-
-    train_loader, val_loader, lineages, subtype_counts = build_loaders(
+def _build_loaders_from_args(args):
+    return build_loaders(
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         augment=not args.no_augment,
@@ -136,7 +136,39 @@ def main():
         multiscale_sizes=_parse_int_list(args.multiscale_sizes),
         crop_scale_min=args.crop_scale_min,
         crop_scale_max=args.crop_scale_max,
+        subtype_balanced=args.subtype_balanced_sampling,
     )
+
+
+def _build_subtype_class_weights(args):
+    per_subtype = {
+        "Invasive_Tumor":        args.weight_invasive_tumor,
+        "Prolif_Invasive_Tumor": args.weight_prolif_invasive_tumor,
+        "DCIS_1":                args.weight_dcis_1,
+        "DCIS_2":                args.weight_dcis_2,
+        "CD4+_T_Cells":          args.weight_cd4_t_cells,
+        "CD8+_T_Cells":          args.weight_cd8_t_cells,
+        "B_Cells":               args.weight_b_cells,
+        "Macrophages_1":         args.weight_macrophages_1,
+        "Macrophages_2":         args.weight_macrophages_2,
+        "Endothelial":           args.weight_endothelial,
+        "Myoepi_ACTA2+":         args.weight_myoepi_acta2,
+        "Myoepi_KRT15+":         args.weight_myoepi_krt15,
+        "Perivascular-Like":     args.weight_perivascular_like,
+        "Stromal":               args.weight_stromal,
+    }
+    return {
+        lin_idx: [per_subtype[s] for s in config.SUBTYPE_MAP[lin_name]]
+        for lin_idx, lin_name in enumerate(config.LINEAGES)
+    }
+
+
+def main():
+    args = parse_args()
+    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
+    print(f"Device: {config.DEVICE}", flush=True)
+
+    train_loader, val_loader, lineages, subtype_counts = _build_loaders_from_args(args)
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
 
@@ -153,31 +185,6 @@ def main():
     model = model.to(config.DEVICE)
     print(f"Model initialized: {args.model}, head={args.head}\n", flush=True)
 
-    # Build lineage_weights: [Tumour, Immune, Stromal]
-    lineage_weights = [1.0, args.immune_weight, 1.0]
-
-    # Build per-subtype class weights grouped by lineage index
-    subtype_weight_values = {
-        "Invasive_Tumor":        args.weight_invasive_tumor,
-        "Prolif_Invasive_Tumor": args.weight_prolif_invasive_tumor,
-        "DCIS_1":                args.weight_dcis_1,
-        "DCIS_2":                args.weight_dcis_2,
-        "CD4+_T_Cells":          args.weight_cd4_t_cells,
-        "CD8+_T_Cells":          args.weight_cd8_t_cells,
-        "B_Cells":               args.weight_b_cells,
-        "Macrophages_1":         args.weight_macrophages_1,
-        "Macrophages_2":         args.weight_macrophages_2,
-        "Endothelial":           args.weight_endothelial,
-        "Myoepi_ACTA2+":         args.weight_myoepi_acta2,
-        "Myoepi_KRT15+":         args.weight_myoepi_krt15,
-        "Perivascular-Like":     args.weight_perivascular_like,
-        "Stromal":               args.weight_stromal,
-    }
-    subtype_class_weights = {
-        lin_idx: [subtype_weight_values[s] for s in config.SUBTYPE_MAP[lin_name]]
-        for lin_idx, lin_name in enumerate(config.LINEAGES)
-    }
-
     model, _ = train_end_to_end(
         model,
         train_loader,
@@ -192,8 +199,8 @@ def main():
         subtype_counts=subtype_counts,
         patience=args.patience,
         subtype_weight=args.subtype_weight,
-        lineage_weights=lineage_weights,
-        subtype_class_weights=subtype_class_weights,
+        lineage_weights=[1.0, args.immune_weight, 1.0],
+        subtype_class_weights=_build_subtype_class_weights(args),
         label_smoothing=args.label_smoothing,
         focal_gamma=args.focal_gamma,
         grad_clip_norm=args.grad_clip_norm,
