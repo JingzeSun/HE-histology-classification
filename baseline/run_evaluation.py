@@ -305,7 +305,7 @@ def main():
                     f"{val:.3f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
     ax_sum.set_ylim(0, 1.2)
     ax_sum.set_ylabel("Score")
-    ax_sum.set_title(f"Evaluation Metrics Summary - {args.model.upper()}")
+    ax_sum.set_title(f"Evaluation Metrics Summary - {resolved_model.upper()}")
     ax_sum.axhline(y=1.0, color="gray", linestyle="--", alpha=0.3)
     ax_sum.grid(axis="y", alpha=0.3)
     plt.tight_layout()
@@ -345,7 +345,7 @@ def main():
         print("  WARNING: no images collected for CAM, skipping.", flush=True)
     else:
         try:
-            target_layer = select_target_layer(model, args.model)
+            target_layer = select_target_layer(model, resolved_model)
             scorecam = ScoreCAM(model, target_layer)
             saved_cam = 0
             for idx in range(min(args.cam_count, len(images_for_cam))):
@@ -360,7 +360,7 @@ def main():
                     combined = Image.new("RGB", (orig.width * 2 + 10, orig.height), (255, 255, 255))
                     combined.paste(orig, (0, 0))
                     combined.paste(overlay, (orig.width + 10, 0))
-                    fname = cam_dir / f"scorecam_{args.model}_{idx+1}_{lineages[target_class]}.png"
+                    fname = cam_dir / f"scorecam_{resolved_model}_{idx+1}_{lineages[target_class]}.png"
                     combined.save(fname)
                     saved_cam += 1
                     print(f"  CAM {idx+1}/{min(args.cam_count, len(images_for_cam))} saved", flush=True)
