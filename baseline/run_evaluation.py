@@ -136,8 +136,10 @@ def main():
         include_hybrid=args.hybrid,
         build_train_loader=False,
         split_mode=args.split_mode,
-        spatial_tile_size=args.spatial_tile_size,
-        metadata_dir=Path(args.metadata_dir) if args.metadata_dir else None,
+        split_options={
+            "tile_size":    args.spatial_tile_size,
+            "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
+        },
     )
     val_dataset = val_loader.dataset
 
