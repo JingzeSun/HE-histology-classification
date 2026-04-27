@@ -1285,3 +1285,149 @@ These classes are likely at or near the ceiling achievable with this architectur
 - **CD8+_T_Cells**: −6.8 pp across all weighted runs; possibly overestimated in the unweighted baseline
 
 Further gains would require: additional data for minority classes, self-supervised pretraining on domain-specific H&E data, or ensemble methods.
+
+---
+
+## 31. Next Run — vit_v2_b64_refined (Low-risk Stacked Improvements)
+
+### Rationale
+
+Three low-risk changes stacked on top of the proven v2_b64_defer config:
+
+1. **`--label-smoothing 0.05`**: Softens Invasive_Tumor target from 1.0 → 0.95, releasing gradient headroom for minority classes without changing the dataloader or weights. Indirectly reduces dominant-class overconfidence.
+
+2. **`--epochs 40`**: After deferred weights kick in at epoch 5 with a ramp of 5 epochs (epoch 5–10), only ~30 effective epochs remain. Extending to 40 gives minority classes more learning time in the weighted phase.
+
+3. **`--best-lineage-weight 0.3 --best-subtype-weight 0.7`**: Checkpoint selection currently uses 50/50. Shifting to 30/70 saves checkpoints that favour per-class subtype balance, without changing training itself.
+
+4. **`--deferred-reweight-ramp-epochs 5`** (from 3): Slower weight ramp (epochs 5–10) gives the lineage head more time to adapt before full weight pressure is applied, reducing the risk of dominant-class degradation.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 40 --batch-size 64 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --label-smoothing 0.05 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_v2_b64_refined \
+  --output saved_models/e2e/vit_v2_b64_refined/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.3 --best-subtype-weight 0.7 \
+  --weight-prolif-invasive-tumor 7.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 5
+```
+
+### What each change is expected to do
+
+| Change | Expected effect |
+|---|---|
+| `--label-smoothing 0.05` | Reduce Invasive_Tumor overconfidence; indirectly improve Prolif gradient signal |
+| `--epochs 40` | More weighted-phase learning time; Prolif/Mac2 F1 may improve further |
+| `--best-subtype-weight 0.7` | Checkpoint selection favours subtype balance; may capture a better Prolif/Mac2 epoch |
+| `--deferred-reweight-ramp-epochs 5` | Gentler weight ramp; reduce dominant-class degradation seen in previous runs |
+
+### Acceptance gate
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Hierarchical accuracy | >= 0.545 | Match or exceed v2_b64_defer |
+| Prolif_Invasive_Tumor F1 | > 0.13 | Improve on v2_b64_defer (0.128) |
+| Macrophages_2 F1 | > 0.03 | Maintain |
+| Lineage macro F1 | >= 0.695 | Maintain lineage quality |
+| Subtype macro F1 | >= 0.308 | Improve on v2_b64_defer (0.306) |
+
+---
+
+## 32. vit_v2_b64_refined — Results and Analysis
+
+### Config recap (same as Section 31 proposal)
+
+```
+--epochs 40 --batch-size 64 --lr 2e-4 --label-smoothing 0.05
+--subtype-weight 2.0 --best-lineage-weight 0.3 --best-subtype-weight 0.7
+--weight-prolif-invasive-tumor 7.0 --weight-macrophages-2 5.5 --weight-perivascular-like 2.5
+--deferred-reweight-start 5 --deferred-reweight-ramp-epochs 5
+```
+
+Results folder: `results/e2e/vit_b64_refined/`
+
+### Results vs. acceptance gate
+
+| Gate condition | Target | b64_defer | b64_refined | Status |
+|---|---|---|---|---|
+| Hierarchical accuracy | >= 0.545 | 0.5541 | **0.5591** | ✓ PASS (+0.005) |
+| Lineage macro F1 | >= 0.695 | 0.7013 | **0.7028** | ✓ PASS |
+| Subtype macro F1 | >= 0.308 | 0.2857 | 0.2893 | ✗ FAIL (0.0037 short) |
+| Prolif_Invasive_Tumor F1 | > 0.13 | 0.128 | **0.000** | ✗ FAIL (re-collapsed) |
+| Macrophages_2 F1 | > 0.03 | 0.033 | 0.007 | ✗ FAIL (near-collapse) |
+
+**Overall gate: FAIL** — aggregate metrics improved marginally but both critical minority classes re-collapsed.
+
+### Full metrics comparison
+
+| Metric | vit_v2_b64_defer | vit_v2_b64_refined | Δ |
+|---|---:|---:|---:|
+| Lineage macro F1 | 0.7013 | 0.7028 | +0.0015 |
+| Lineage balanced acc | 0.6965 | 0.6990 | +0.0025 |
+| Lineage top-2 acc | 0.9449 | 0.9468 | +0.0019 |
+| Subtype macro F1 | 0.2857 | 0.2893 | +0.0036 |
+| lineage_acc | 0.7306 | 0.7319 | +0.0013 |
+| subtype_acc | 0.5943 | 0.6036 | +0.0093 |
+| **hierarchical_accuracy** | **0.5541** | **0.5591** | **+0.0050** |
+
+### Per-class F1 comparison (key classes)
+
+| Subtype | b64_defer | b64_refined | Δ |
+|---|---:|---:|---:|
+| Invasive_Tumor | 0.7666 | 0.7783 | +0.0117 |
+| **Prolif_Invasive_Tumor** | **0.1290** | **0.0000** | **−0.129 (collapse!)** |
+| DCIS_1 | 0.6135 | 0.6227 | +0.0092 |
+| DCIS_2 | 0.7224 | 0.7176 | −0.0048 |
+| CD4+_T_Cells | 0.3965 | 0.3970 | +0.0005 |
+| CD8+_T_Cells | 0.1706 | 0.1042 | −0.0664 |
+| B_Cells | 0.1290 | 0.0992 | −0.0298 |
+| Macrophages_1 | 0.0751 | 0.0355 | −0.0396 |
+| **Macrophages_2** | **0.0035** | **0.0066** | near-0 both |
+| Endothelial | 0.0034 | 0.0835 | +0.0801 |
+| Myoepi_ACTA2+ | 0.2669 | 0.2156 | −0.0513 |
+| Myoepi_KRT15+ | 0.2063 | 0.2861 | +0.0798 |
+| **Perivascular-Like** | 0.0241 | **0.0543** | **+0.030** |
+| Stromal | 0.6499 | 0.6500 | +0.0001 |
+
+### Interpretation
+
+The refined run produced a trade-off that is net negative for clinical use:
+
+**Gains:**
+- Aggregate metrics all improved: hierarchical_accuracy +0.005, subtype_acc +0.009
+- Perivascular-Like significantly improved (+0.030), from near-zero to detectable
+- Invasive_Tumor improved (+0.012), DCIS_1 improved (+0.009)
+
+**Losses:**
+- Prolif_Invasive_Tumor completely re-collapsed (0.128 → 0.000)
+- Macrophages_2 near-collapse (0.033 → 0.007)
+- CD8+_T_Cells regressed −0.066, B_Cells −0.030, Macrophages_1 −0.040, Myoepi_ACTA2+ −0.051
+
+**Root cause hypothesis — label smoothing backfired on sparse classes:**
+
+`--label-smoothing 0.05` softens every target from 1.0 → 0.95. For Invasive_Tumor this is benign; it occupies ~28% of the training set and absorbs the smoothed signal easily. But for Prolif_Invasive_Tumor (n=656, ~2.5% of data), each batch still sees ≈1.6 samples at b64, and the label-smoothed cross-entropy signal is 5% weaker than before. Combined with `--deferred-reweight-ramp-epochs 5` (slower weight ramp than the 3-epoch ramp in b64_defer), Prolif gets both a weaker per-sample gradient *and* a delayed weight ramp — enough to tip it back into collapse.
+
+The improved aggregate metrics (subtype_acc, hierarchical_accuracy) are driven by Perivascular-Like, Endothelial and dominant-class gains, masking the minority-class regression.
+
+**Why checkpoint selection didn't help:** `--best-subtype-weight 0.7` selects the checkpoint maximising `0.3*lineage_f1 + 0.7*subtype_macro_f1`. Because Prolif (support=656) is just 1 of 14 classes, a Prolif collapse costs only ~0.009 from the macro F1. The checkpoint selector cannot distinguish between "all 14 classes decent" and "13 classes good, 1 class collapsed."
+
+### Conclusion
+
+**Label smoothing is incompatible with sparse minority class recovery in this regime.** At b64, class frequencies are already at the margin of viability for Prolif; reducing the per-sample gradient magnitude via label smoothing, even slightly, is enough to tip it into collapse. The slower ramp (ramp-epochs=5 vs 3) compounds this by delaying full weight correction.
+
+The positive finding: Perivascular-Like (+0.030) and Endothelial (+0.080) improved, suggesting the extended epochs (40 vs 30) and slower ramp benefit medium-rare classes that are not at the sparsity limit.
+
+### Updated series recommendation
+
+**v2_b64_defer remains the recommended deployment model.** The refined run does not improve on it for the deployment criterion (minority class viability).
+
+If further improvement is wanted, the productive path is to isolate changes individually:
+1. Remove label smoothing, keep epochs=40 and ramp-epochs=5 → test if extended training alone helps Prolif
+2. Keep label smoothing, restore ramp-epochs=3 → test if faster ramp compensates
+3. Consider per-class checkpoint tracking (save best Prolif-F1 checkpoint) rather than macro-F1-weighted criterion
