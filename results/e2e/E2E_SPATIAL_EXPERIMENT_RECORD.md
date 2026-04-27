@@ -1188,7 +1188,71 @@ python3 baseline/run_train.py \
 
 ---
 
-## 29. Series Conclusion — Final Model Selection
+## 29. Update After vit_v2_v128_same_weights (batch_size=128, same weights as b64_defer)
+
+> Folder on disk: `vit_v2_v128_same_weights` (server naming used "v" instead of "b")
+
+### Results
+
+| Metric | v2_linear | v2_b64_defer | v2_b128_defer | **v2_v128_same_weights** | Δ (v128 vs b64_defer) |
+|---|---:|---:|---:|---:|---:|
+| Lineage macro F1 | 0.6992 | **0.7024** | 0.7013 | 0.6994 | −0.30 pp |
+| Lineage balanced acc | 0.6906 | **0.6960** | 0.6965 | 0.6952 | −0.08 pp |
+| top-2 accuracy | 0.9418 | **0.9470** | 0.9449 | 0.9433 | −0.37 pp |
+| Subtype macro F1 | 0.2972 | 0.3057 | 0.2857 | **0.3068** | **+0.11 pp — best in series** |
+| lineage_acc | 0.7283 | 0.7303 | 0.7306 | 0.7273 | −0.30 pp |
+| subtype_acc | 0.5833 | 0.5867 | **0.5943** | 0.5622 | −2.45 pp |
+| hierarchical_accuracy | 0.5412 | 0.5447 | **0.5541** | 0.5166 | **−2.81 pp — worst non-sampler run** |
+
+### Per-class F1
+
+| Class | v2_b64_defer | v2_b128_defer | **v2_v128_same_weights** | Δ (v128 vs b64_defer) |
+|---|---:|---:|---:|---:|
+| Invasive_Tumor | 0.7457 | 0.7666 | 0.7087 | −3.7 pp |
+| **Prolif_Invasive_Tumor** | 0.1280 | 0.0 | **0.1691** | **+4.1 pp — best in series** |
+| DCIS_1 | 0.6150 | 0.6135 | 0.5800 | −3.5 pp |
+| DCIS_2 | 0.7222 | 0.7224 | 0.6957 | −2.6 pp |
+| CD4+_T_Cells | 0.3866 | 0.3965 | 0.3902 | +0.4 pp |
+| CD8+_T_Cells | 0.1446 | 0.1706 | 0.1617 | +1.7 pp |
+| B_Cells | 0.0764 | 0.1290 | 0.1090 | +3.3 pp |
+| Macrophages_1 | 0.0878 | 0.0751 | 0.0722 | −1.6 pp |
+| **Macrophages_2** | 0.0330 | 0.0 | **0.0456** | **+1.3 pp** |
+| Endothelial | 0.1020 | 0.0035 | 0.0939 | −0.8 pp |
+| Myoepi_ACTA2+ | **0.3125** | 0.2669 | 0.2841 | −2.8 pp |
+| Myoepi_KRT15+ | 0.2602 | 0.2063 | 0.2739 | +1.4 pp |
+| **Perivascular-Like** | 0.0240 | 0.0 | **0.0700** | **+4.6 pp** |
+| Stromal | 0.6417 | 0.6499 | 0.6418 | +0.0 pp |
+
+### Gate result: PARTIALLY PASSED — subtype metrics best in series, hierarchical worst
+
+| Condition | Target | Result |
+|---|---|---|
+| Hierarchical accuracy >= 0.550 | ✗ | 0.517 — worst non-sampler run |
+| Prolif_Invasive_Tumor F1 > 0.10 | ✓ | **0.169 — best ever** |
+| Macrophages_2 F1 > 0.03 | ✓ | **0.046 — best ever** |
+| Lineage macro F1 >= 0.695 | ✓ | 0.699 |
+| Subtype macro F1 >= 0.305 | ✓ | **0.307 — best in series** |
+
+### Interpretation
+
+The gradient ratio hypothesis was partially confirmed: keeping the same weights (prolif=7.0, mac2=5.5, periv=2.5) at batch_size=128 did improve all three previously collapsed classes simultaneously — Prolif F1 jumped to 0.169 (series best), Mac2 to 0.046 (series best), Perivascular-Like to 0.070. Subtype macro F1 (0.307) is the highest in the series.
+
+However, **hierarchical_accuracy collapsed to 0.517** — even below the v2_linear baseline (0.541). The dominant Tumour classes degraded sharply (Invasive_Tumor −3.7 pp, DCIS_1 −3.5 pp, DCIS_2 −2.6 pp). This indicates that at batch_size=128 with the same weight magnitude as b64, the per-class pressure is proportionally correct (ratio preserved) but the **absolute gradient magnitude** is too large — each step applies 2× the correction of b64 since there are 2× as many samples, pushing the Tumour head too aggressively toward Prolif at the expense of Invasive_Tumor.
+
+The fix: keep the same **ratio** but halve the **absolute magnitude** to compensate for the doubled step size at b128. This is exactly what the original b128_defer tried (weights ≈ b64/1.4), but they went too far (≈ b64/1.6). The sweet spot is weights ≈ b64 × √(64/128) = b64 / √2 ≈ b64 × 0.71:
+
+| Class | b64_defer | Optimal b128 (×0.71) | b128_defer (used) |
+|---|:---:|:---:|:---:|
+| prolif weight | 7.0 | ~5.0 | 5.0 |
+| mac2 weight | 5.5 | ~3.9 | 4.0 |
+
+Interestingly, b128_defer weights (prolif=5.0, mac2=4.0) were close to the √(64/128)-scaled values but still failed to break collapse. This suggests the dominant-class dilution effect and the absolute gradient magnitude interact non-linearly — the sweet spot for b128 may not exist with this architecture.
+
+**Conclusion: the collapse-vs-hierarchical tradeoff cannot be escaped by tuning batch_size alone. v2_b64_defer remains the best balanced model.**
+
+---
+
+## 30. Series Conclusion — Final Model Selection
 
 All training levers have now been explored: augmentation, differential LR, subtype loss weighting, focal loss, per-class weights, deferred scheduling, batch size (32/64/128), and two modes of balanced sampling.
 
