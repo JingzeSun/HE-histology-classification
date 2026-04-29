@@ -1497,3 +1497,79 @@ Expected sq-inverse weights (approximate, based on known class counts in trainin
 | Stromal | Stromal | ~2250 | ~0.0211 |
 
 Note: weights are unnormalised — the relative ratios matter, not absolute values. Within each lineage head the ratios reflect the true class imbalance.
+
+### Team finding: ResNet baseline achieves best results
+
+A team member's ResNet run (default backbone, `--model resnet`) was reported as achieving the best overall results among models tested by the team. The default model in `run_train.py` is already `resnet` (`default="resnet"`).
+
+**Action**: Obtain the ResNet evaluation summary and add a dedicated results section here. Key metrics to record: lineage macro F1, subtype macro F1, hierarchical accuracy, and per-class F1 for collapsed classes (Prolif, Mac2, Perivascular-Like). Compare against the current ViT best (v2_b64_defer: lineage F1=0.702, subtype F1=0.306, hierarchical=0.545).
+
+---
+
+## 34. Update After vit_v2_b64_sq_inverse (Automatic sq-inverse Weights)
+
+### Config
+
+Identical to **vit_v2_b64_defer** except weights source: manual `prolif=7.0 / mac2=5.5 / periv=2.5` replaced by `--sq-inverse` (auto `1/√count` per class).
+
+### Results
+
+| Metric | **b64_defer** | **b64_sq_inverse** | Δ |
+|---|---:|---:|---:|
+| Lineage macro F1 | **0.7024** | 0.6922 | −1.02 pp |
+| Lineage balanced acc | **0.6960** | 0.6828 | −1.32 pp |
+| Lineage top-2 acc | 0.9470 | **0.9503** | +0.33 pp |
+| Subtype macro F1 | **0.3057** | 0.2838 | −2.19 pp |
+| lineage_acc | 0.7303 | **0.7317** | +0.14 pp |
+| subtype_acc | 0.5867 | **0.6025** | +1.58 pp |
+| **hierarchical_accuracy** | 0.5447 | **0.5617** | **+1.70 pp** |
+
+### Per-class F1
+
+| Class | b64_defer | b64_sq_inverse | Δ |
+|---|---:|---:|---:|
+| Invasive_Tumor | 0.7457 | **0.7686** | +2.29 pp |
+| **Prolif_Invasive_Tumor** | **0.1280** | **0.0000** | **−12.80 pp (re-collapsed)** |
+| DCIS_1 | 0.6150 | **0.6236** | +0.86 pp |
+| DCIS_2 | **0.7222** | 0.7211 | −0.11 pp |
+| CD4+_T_Cells | 0.3866 | **0.3904** | +0.38 pp |
+| CD8+_T_Cells | **0.1446** | 0.1324 | −1.22 pp |
+| B_Cells | 0.0764 | **0.0902** | +1.38 pp |
+| Macrophages_1 | 0.0878 | **0.0882** | +0.04 pp |
+| **Macrophages_2** | **0.0330** | **0.0000** | **−3.30 pp (re-collapsed)** |
+| Endothelial | **0.1020** | 0.0749 | −2.71 pp |
+| Myoepi_ACTA2+ | **0.3125** | 0.2750 | −3.75 pp |
+| Myoepi_KRT15+ | **0.2602** | 0.1591 | −10.11 pp |
+| **Perivascular-Like** | **0.0240** | **0.0000** | **−2.40 pp (re-collapsed)** |
+| Stromal | 0.6417 | **0.6506** | +0.89 pp |
+
+### Gate result: FAILED — three classes re-collapsed
+
+| Condition | Target | Result |
+|---|---|---|
+| Hierarchical accuracy >= 0.545 | ✓ | **0.562 — best non-sampler run** |
+| Prolif_Invasive_Tumor F1 > 0.10 | ✗ | 0.000 — collapsed |
+| Macrophages_2 F1 > 0.03 | ✗ | 0.000 — collapsed |
+| Perivascular-Like F1 > 0 | ✗ | 0.000 — collapsed |
+| Lineage macro F1 >= 0.695 | ✗ | 0.692 |
+| Subtype macro F1 >= 0.305 | ✗ | 0.284 |
+
+### Interpretation
+
+**Root cause — sq-inverse gives too little pressure on the sparse classes.**
+
+The sq-inverse weight ratio between Prolif and Invasive_Tumor is:
+
+```
+1/√525 ÷ 1/√4615 ≈ 0.0436 / 0.0147 ≈ 2.97×
+```
+
+This is well below the ~7× threshold (prolif=7.0 in b64_defer) required to break Prolif collapse at batch_size=64. The same applies to Mac2 and Perivascular-Like: sq-inverse naturally underestimates how much pressure extremely sparse classes need, because it scales as √n rather than linearly with imbalance.
+
+**What did improve:** Aggregate metrics are stronger. hierarchical_accuracy is the best of any non-sampler run (0.562, surpassing even v2_collapse at 0.563). subtype_acc improved (+1.58 pp). Dominant classes (Invasive_Tumor +2.3 pp, DCIS_1 +0.9 pp, Stromal +0.9 pp) all improved because sq-inverse applies lighter pressure on already-trained classes.
+
+**Pattern:** sq-inverse behaves like a "soft reweighting" — it improves balance across the middle-tier classes without providing enough gradient signal for the most extreme outliers. It is useful as a default starting point but cannot replace targeted manual weights for classes near the collapse boundary.
+
+### Updated recommendation
+
+**v2_b64_defer remains the recommended deployment model.** sq-inverse is useful as a no-tuning baseline (better hierarchical accuracy, better dominant-class F1) but re-collapses the three critical minority classes. For any run where minority-class recall matters, manual weights (prolif≥7.0, mac2≥5.5) are required.
