@@ -397,4 +397,5 @@ def build_loaders(
         pin_memory=False,
     )
 
-    return train_loader, val_loader, lineages, subtype_counts
+    per_class_counts = Counter((lin_idx, sub_idx) for _, lin_idx, sub_idx in train_samples)
+    return train_loader, val_loader, lineages, subtype_counts, per_class_counts

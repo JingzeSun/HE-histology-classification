@@ -1,4 +1,5 @@
 import argparse
+import math
 from pathlib import Path
 
 import torch
@@ -123,6 +124,9 @@ def parse_args():
                              "preserving natural lineage proportions — recommended for rare subtypes. "
                              "'global': equalises all subtypes globally (distorts lineage distribution, "
                              "ablation only).")
+    parser.add_argument("--sq-inverse", action="store_true",
+                        help="Auto-compute per-class weights as 1/sqrt(train_count) within each lineage head. "
+                             "Overrides all manual --weight-* values.")
     return parser.parse_args()
 
 
@@ -148,7 +152,19 @@ def _build_loaders_from_args(args):
     )
 
 
-def _build_subtype_class_weights(args):
+def _build_subtype_class_weights(args, per_class_counts=None):
+    if args.sq_inverse and per_class_counts is not None:
+        result = {}
+        for lin_idx, lin_name in enumerate(config.LINEAGES):
+            subtypes = config.SUBTYPE_MAP[lin_name]
+            weights = [1.0 / math.sqrt(max(1, per_class_counts.get((lin_idx, sub_idx), 1)))
+                       for sub_idx in range(len(subtypes))]
+            print(f"  sq-inverse weights [{lin_name}]: "
+                  + ", ".join(f"{s}={w:.4f}(n={per_class_counts.get((lin_idx, i), 0)})"
+                              for i, (s, w) in enumerate(zip(subtypes, weights))),
+                  flush=True)
+            result[lin_idx] = weights
+        return result
     per_subtype = {
         "Invasive_Tumor":        args.weight_invasive_tumor,
         "Prolif_Invasive_Tumor": args.weight_prolif_invasive_tumor,
@@ -176,7 +192,7 @@ def main():
     print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
-    train_loader, val_loader, lineages, subtype_counts = _build_loaders_from_args(args)
+    train_loader, val_loader, lineages, subtype_counts, per_class_counts = _build_loaders_from_args(args)
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
 
@@ -208,7 +224,7 @@ def main():
         patience=args.patience,
         subtype_weight=args.subtype_weight,
         lineage_weights=[1.0, args.immune_weight, 1.0],
-        subtype_class_weights=_build_subtype_class_weights(args),
+        subtype_class_weights=_build_subtype_class_weights(args, per_class_counts),
         label_smoothing=args.label_smoothing,
         focal_gamma=args.focal_gamma,
         grad_clip_norm=args.grad_clip_norm,

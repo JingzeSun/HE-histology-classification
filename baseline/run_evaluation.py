@@ -131,7 +131,7 @@ def main():
 
     # End-to-end evaluation
     print("Building validation loader...", flush=True)
-    _, val_loader, lineages, subtype_counts = build_loaders(
+    _, val_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         build_train_loader=False,
