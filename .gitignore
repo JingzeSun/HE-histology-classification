@@ -23,9 +23,6 @@ pca/features/**/image_paths.npy
 .ipynb_checkpoints/
 */.ipynb_checkpoints/
 
-# Analysis
-w5_SampleAnalysis/
-
 # OS
 .DS_Store
 Thumbs.db
