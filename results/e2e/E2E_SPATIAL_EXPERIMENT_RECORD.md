@@ -1431,3 +1431,70 @@ If further improvement is wanted, the productive path is to isolate changes indi
 1. Remove label smoothing, keep epochs=40 and ramp-epochs=5 → test if extended training alone helps Prolif
 2. Keep label smoothing, restore ramp-epochs=3 → test if faster ramp compensates
 3. Consider per-class checkpoint tracking (save best Prolif-F1 checkpoint) rather than macro-F1-weighted criterion
+
+---
+
+## 33. Baseline Weight Audit and `--sq-inverse` Implementation
+
+### Finding: baseline does NOT use inverse-count weighting
+
+All `--weight-*` CLI parameters default to **1.0** (uniform). When none are specified, `_build_subtype_class_weights` returns all-ones vectors and `F.cross_entropy` receives `weight=None`, which is equivalent to uniform weighting. There is no automatic inverse-count or frequency-based initialisation anywhere in the training pipeline.
+
+This is relevant context for the series: the v2_linear baseline (Section 6) and every subsequent run that omits `--weight-*` flags are trained with completely uniform class weights. The gains seen from adding per-class weights (prolif=7.0, mac2=5.5 etc.) are entirely from manually specified values, not from any automatic reweighting baseline.
+
+### New parameter: `--sq-inverse`
+
+Added `--sq-inverse` flag to `run_train.py`. When set, per-class weights are computed automatically as:
+
+```
+weight(class) = 1 / sqrt(train_count(class))
+```
+
+computed within each lineage head using actual training-split sample counts. This overrides all manual `--weight-*` values.
+
+Implementation details:
+- `build_loaders` now returns a 5th value `per_class_counts: Counter[(lin_idx, sub_idx) → int]` computed from the training split
+- `_build_subtype_class_weights(args, per_class_counts)` uses it when `args.sq_inverse` is True
+- Weights are printed at startup for inspection
+- `run_evaluation.py` updated to unpack the new 5th return value (discarded with `_`)
+
+Example usage:
+```bash
+python3 baseline/run_train.py \
+  --model resnet --head linear \
+  --epochs 30 --batch-size 64 \
+  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/resnet_sq_inverse \
+  --output saved_models/e2e/resnet_sq_inverse/final_model.pt \
+  --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
+  --sq-inverse \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
+```
+
+Expected sq-inverse weights (approximate, based on known class counts in training split):
+
+| Lineage | Class | Approx n (train) | sq-inverse weight |
+|---|---|:---:|:---:|
+| Tumour | Invasive_Tumor | ~4600 | ~0.0147 |
+| Tumour | Prolif_Invasive_Tumor | ~525 | ~0.0436 |
+| Tumour | DCIS_1 | ~1050 | ~0.0309 |
+| Tumour | DCIS_2 | ~450 | ~0.0472 |
+| Immune | CD4+_T_Cells | ~1800 | ~0.0236 |
+| Immune | CD8+_T_Cells | ~900 | ~0.0333 |
+| Immune | B_Cells | ~400 | ~0.0500 |
+| Immune | Macrophages_1 | ~750 | ~0.0365 |
+| Immune | Macrophages_2 | ~229 | ~0.0661 |
+| Stromal | Endothelial | ~1370 | ~0.0270 |
+| Stromal | Myoepi_ACTA2+ | ~550 | ~0.0426 |
+| Stromal | Myoepi_KRT15+ | ~420 | ~0.0488 |
+| Stromal | Perivascular-Like | ~121 | ~0.0909 |
+| Stromal | Stromal | ~2250 | ~0.0211 |
+
+Note: weights are unnormalised — the relative ratios matter, not absolute values. Within each lineage head the ratios reflect the true class imbalance.
+
+### Team finding: ResNet baseline achieves best results
+
+A team member's ResNet run (default backbone, `--model resnet`) was reported as achieving the best overall results among models tested by the team. The default model in `run_train.py` is already `resnet` (`default="resnet"`).
+
+**Action**: Obtain the ResNet evaluation summary and add a dedicated results section here. Key metrics to record: lineage macro F1, subtype macro F1, hierarchical accuracy, and per-class F1 for collapsed classes (Prolif, Mac2, Perivascular-Like). Compare against the current ViT best (v2_b64_defer: lineage F1=0.702, subtype F1=0.306, hierarchical=0.545).
