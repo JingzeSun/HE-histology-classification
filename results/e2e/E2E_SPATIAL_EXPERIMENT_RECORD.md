@@ -1458,19 +1458,24 @@ Implementation details:
 - Weights are printed at startup for inspection
 - `run_evaluation.py` updated to unpack the new 5th return value (discarded with `_`)
 
-Example usage:
+### Proposed run: vit_v2_b64_sq_inverse
+
+Config is **identical to vit_v2_b64_defer** (the current best model) — single variable change: manual per-class weights (prolif=7.0, mac2=5.5, periv=2.5) replaced by automatic `--sq-inverse`.
+
 ```bash
 python3 baseline/run_train.py \
-  --model resnet --head linear \
+  --model vit --head linear \
   --epochs 30 --batch-size 64 \
   --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
   --split-mode spatial --metadata-dir Data/metadata_code \
-  --checkpoint-dir saved_models/e2e/resnet_sq_inverse \
-  --output saved_models/e2e/resnet_sq_inverse/final_model.pt \
+  --checkpoint-dir saved_models/e2e/vit_v2_b64_sq_inverse \
+  --output saved_models/e2e/vit_v2_b64_sq_inverse/final_model.pt \
   --best-criterion weighted_f1 --best-lineage-weight 0.5 --best-subtype-weight 0.5 \
   --sq-inverse \
   --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3
 ```
+
+**Only variable vs b64_defer**: weight source (`--sq-inverse` auto vs manual prolif=7.0/mac2=5.5/periv=2.5). Everything else identical.
 
 Expected sq-inverse weights (approximate, based on known class counts in training split):
 
@@ -1492,9 +1497,3 @@ Expected sq-inverse weights (approximate, based on known class counts in trainin
 | Stromal | Stromal | ~2250 | ~0.0211 |
 
 Note: weights are unnormalised — the relative ratios matter, not absolute values. Within each lineage head the ratios reflect the true class imbalance.
-
-### Team finding: ResNet baseline achieves best results
-
-A team member's ResNet run (default backbone, `--model resnet`) was reported as achieving the best overall results among models tested by the team. The default model in `run_train.py` is already `resnet` (`default="resnet"`).
-
-**Action**: Obtain the ResNet evaluation summary and add a dedicated results section here. Key metrics to record: lineage macro F1, subtype macro F1, hierarchical accuracy, and per-class F1 for collapsed classes (Prolif, Mac2, Perivascular-Like). Compare against the current ViT best (v2_b64_defer: lineage F1=0.702, subtype F1=0.306, hierarchical=0.545).
