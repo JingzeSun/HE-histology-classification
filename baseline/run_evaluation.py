@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from PIL import Image
-from sklearn.metrics import confusion_matrix as sk_confusion_matrix
+from sklearn.metrics import confusion_matrix as sk_confusion_matrix, f1_score, recall_score
 from torch.utils.data import DataLoader
 
 import config
@@ -97,6 +97,71 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
         raise RuntimeError(msg) from exc
 
 
+def _plot_lineage_subtype_breakdown(
+    lineage_targets, lineage_preds,
+    subtype_f1_per_class, subtype_recall_per_class,
+    lineages, output_dir,
+):
+    n_lineages = len(lineages)
+    lin_f1 = f1_score(lineage_targets, lineage_preds, labels=list(range(n_lineages)), average=None, zero_division=0)
+    lin_acc = recall_score(lineage_targets, lineage_preds, labels=list(range(n_lineages)), average=None, zero_division=0)
+
+    offsets = []
+    running = 0
+    for lin in lineages:
+        offsets.append(running)
+        running += len(config.SUBTYPE_MAP[lin])
+
+    bar_w = 0.35
+    col_f1 = "#2196F3"
+    col_acc = "#66BB6A"
+
+    saved = []
+    for lin_idx, lin_name in enumerate(lineages):
+        subtypes = config.SUBTYPE_MAP[lin_name]
+        off = offsets[lin_idx]
+
+        labels = ["Lineage"] + [s.replace("_", "\n") for s in subtypes]
+        x = np.arange(len(labels), dtype=float)
+
+        f1_vals = [lin_f1[lin_idx]] + [subtype_f1_per_class[off + i] for i in range(len(subtypes))]
+        acc_vals = [lin_acc[lin_idx]] + [subtype_recall_per_class[off + i] for i in range(len(subtypes))]
+
+        fig, ax = plt.subplots(figsize=(max(8, len(labels) * 1.3), 5))
+
+        b1 = ax.bar(x - bar_w / 2, f1_vals, bar_w, label="F1", color=col_f1, alpha=0.85)
+        b2 = ax.bar(x + bar_w / 2, acc_vals, bar_w, label="Accuracy (Recall)", color=col_acc, alpha=0.85)
+
+        for bar in (b1[0], b2[0]):
+            bar.set_edgecolor("#333333")
+            bar.set_linewidth(2.0)
+
+        for bar, val in list(zip(b1, f1_vals)) + list(zip(b2, acc_vals)):
+            if val >= 0.005:
+                ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.02,
+                        f"{val:.2f}", ha="center", va="bottom", fontsize=8)
+
+        ax.axvline(x=0.75, color="gray", linestyle="--", alpha=0.5, linewidth=1.2)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=25, ha="right", fontsize=9)
+        ax.set_ylim(0, 1.25)
+        ax.set_ylabel("Score")
+        ax.set_title(
+            f"{lin_name}   |   Lineage F1: {lin_f1[lin_idx]:.3f}   Lineage Accuracy: {lin_acc[lin_idx]:.3f}",
+            fontsize=11, fontweight="bold",
+        )
+        ax.grid(axis="y", alpha=0.3)
+        ax.legend(loc="upper right", fontsize=9)
+
+        plt.tight_layout()
+        fname = output_dir / f"lineage_subtype_breakdown_{lin_name.lower()}.png"
+        fig.savefig(fname, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        saved.append(fname.name)
+
+    return saved
+
+
 # ------------------------------------------------------------
 # Main
 # ------------------------------------------------------------
@@ -143,7 +208,7 @@ def main():
 
     # End-to-end evaluation
     print("Building validation loader...", flush=True)
-    _, val_loader, lineages, subtype_counts = build_loaders(
+    _, val_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         build_train_loader=False,
@@ -324,6 +389,18 @@ def main():
     fig_sum.savefig(output_dir / "metrics_summary.png", dpi=150, bbox_inches="tight")
     plt.close(fig_sum)
     print("Saved metrics_summary.png", flush=True)
+
+    # --- Per-lineage breakdown: one figure per lineage ---
+    saved_breakdowns = _plot_lineage_subtype_breakdown(
+        lineage_targets,
+        lineage_metrics["predictions"],
+        subtype_metrics["f1_per_class"],
+        subtype_metrics["recall_per_class"],
+        config.LINEAGES,
+        output_dir,
+    )
+    for fname in saved_breakdowns:
+        print(f"Saved {fname}", flush=True)
 
     # --- Subtype per-class bar chart ---
     n_cls = len(subtype_metrics["f1_per_class"])
