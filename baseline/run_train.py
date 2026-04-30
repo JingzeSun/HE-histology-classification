@@ -8,6 +8,10 @@ from models import create_model
 from train.train_end_to_end import train_model as train_end_to_end
 
 
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
+
 def _parse_int_list(text: str):
     values = []
     for part in text.split(","):
@@ -16,35 +20,6 @@ def _parse_int_list(text: str):
             continue
         values.append(int(part))
     return values
-
-
-def _load_backbone_init_weights(model, ckpt_path: Path):
-    """Best-effort load for external ViT pretraining checkpoints (including many DINO exports)."""
-    payload = torch.load(ckpt_path, map_location="cpu")
-    if isinstance(payload, dict):
-        for key in ("teacher", "student", "model", "state_dict"):
-            if key in payload and isinstance(payload[key], dict):
-                payload = payload[key]
-                break
-
-    if not isinstance(payload, dict):
-        raise ValueError(f"Unsupported checkpoint format in {ckpt_path}")
-
-    model_state = model.backbone.state_dict()
-    loaded = {}
-    for k, v in payload.items():
-        key = k
-        for prefix in ("module.", "backbone.", "encoder.", "model."):
-            if key.startswith(prefix):
-                key = key[len(prefix):]
-        if key in model_state and model_state[key].shape == v.shape:
-            loaded[key] = v
-
-    missing, unexpected = model.backbone.load_state_dict(loaded, strict=False)
-    print(
-        f"Backbone init: loaded {len(loaded)} tensors from {ckpt_path} | missing={len(missing)} unexpected={len(unexpected)}",
-        flush=True,
-    )
 
 
 def parse_args():
@@ -126,6 +101,43 @@ def parse_args():
     return parser.parse_args()
 
 
+# ------------------------------------------------------------
+# Backbone Initialization
+# ------------------------------------------------------------
+
+def _load_backbone_init_weights(model, ckpt_path: Path):
+    """Best-effort load for external ViT pretraining checkpoints (including many DINO exports)."""
+    payload = torch.load(ckpt_path, map_location="cpu")
+    if isinstance(payload, dict):
+        for key in ("teacher", "student", "model", "state_dict"):
+            if key in payload and isinstance(payload[key], dict):
+                payload = payload[key]
+                break
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Unsupported checkpoint format in {ckpt_path}")
+
+    model_state = model.backbone.state_dict()
+    loaded = {}
+    for k, v in payload.items():
+        key = k
+        for prefix in ("module.", "backbone.", "encoder.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+        if key in model_state and model_state[key].shape == v.shape:
+            loaded[key] = v
+
+    missing, unexpected = model.backbone.load_state_dict(loaded, strict=False)
+    print(
+        f"Backbone init: loaded {len(loaded)} tensors from {ckpt_path} | missing={len(missing)} unexpected={len(unexpected)}",
+        flush=True,
+    )
+
+
+# ------------------------------------------------------------
+# DataLoader Builder
+# ------------------------------------------------------------
+
 def _build_loaders_from_args(args):
     return build_loaders(
         batch_size=args.batch_size,
@@ -147,6 +159,10 @@ def _build_loaders_from_args(args):
         subtype_balanced=args.subtype_balanced_sampling,
     )
 
+
+# ------------------------------------------------------------
+# Subtype Class Weights
+# ------------------------------------------------------------
 
 def _build_subtype_class_weights(args):
     per_subtype = {
@@ -170,6 +186,10 @@ def _build_subtype_class_weights(args):
         for lin_idx, lin_name in enumerate(config.LINEAGES)
     }
 
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     args = parse_args()
