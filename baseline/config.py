@@ -2,6 +2,11 @@ import platform
 import torch
 from pathlib import Path
 
+
+# ------------------------------------------------------------
+# Root
+# ------------------------------------------------------------
+
 ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = ROOT.parent
 DATA_ROOT = PROJECT_ROOT / "Data" if (PROJECT_ROOT / "Data").exists() else ROOT / "Data"
@@ -10,11 +15,21 @@ RESULT_ROOT = PROJECT_ROOT / "results" if (PROJECT_ROOT / "results").exists() el
 CAM_ROOT = RESULT_ROOT / "cams"
 PLOT_ROOT = RESULT_ROOT / "plots"
 
+
+# ------------------------------------------------------------
+# Hyperparameters
+# ------------------------------------------------------------
+
 IMAGE_SIZE = 224
 BATCH_SIZE = 16
 # Use 0 workers on Windows (avoids multiprocessing pickle errors), 4 on Linux/macOS
 NUM_WORKERS = 0 if platform.system() == "Windows" else 4
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+# ------------------------------------------------------------
+# Category table
+# ------------------------------------------------------------
 
 LINEAGES = ["Tumour", "Immune", "Stromal"]
 HYBRID_LINEAGE = "Hybrid"
@@ -37,6 +52,11 @@ EXCLUDED_FOLDERS = [
     "Unlabeled",
 ]
 
+
+# ------------------------------------------------------------
+# Build lookup tables for lineages, subtypes
+# ------------------------------------------------------------
+
 LINEAGE_TO_INDEX = {name: idx for idx, name in enumerate(LINEAGES)}
 SUBTYPE_TO_LINEAGE = {
     subtype: lineage for lineage, subtypes in SUBTYPE_MAP.items() for subtype in subtypes
@@ -47,6 +67,11 @@ SUBTYPE_LOCAL_INDEX = {
     for lineage, subtypes in SUBTYPE_MAP.items()
 }
 HYBRID_SUBTYPE_LOCAL_INDEX = {subtype: idx for idx, subtype in enumerate(HYBRID_SUBTYPES)}
+
+
+# ------------------------------------------------------------
+# Create folders
+# ------------------------------------------------------------
 
 VALID_FOLDERS = set(SUBTYPE_TO_LINEAGE) | set(FOLDER_TO_CANONICAL)
 

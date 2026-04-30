@@ -28,6 +28,10 @@ from evaluation.visualization import (
 from models import create_model
 
 
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
     parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint.")
@@ -43,6 +47,10 @@ def parse_args():
     parser.add_argument("--hybrid", action="store_true", help="Evaluate including hybrid classes.")
     return parser.parse_args()
 
+
+# ------------------------------------------------------------
+# Checkpoint Loading & Inference
+# ------------------------------------------------------------
 
 def _extract_state_dict(payload):
     if isinstance(payload, dict):
@@ -88,6 +96,10 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
         )
         raise RuntimeError(msg) from exc
 
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     args = parse_args()
