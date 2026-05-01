@@ -39,15 +39,19 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
     parser.add_argument("--output", type=str, default=None, help="Final model output path.")
     parser.add_argument("--patience", type=int, default=15, help="Early stopping patience (epochs with no val loss improvement).")
-    parser.add_argument("--best-criterion", choices=["weighted_acc", "weighted_f1", "loss"], default="weighted_f1",
-                        help="Criterion for selecting best_checkpoint. Use weighted lineage/subtype val metrics or val loss.")
+    parser.add_argument("--best-criterion", choices=["weighted_acc", "weighted_f1", "loss", "minority_f1"], default="weighted_f1",
+                        help="Criterion for selecting best_checkpoint. Use weighted lineage/subtype val metrics or val loss. "
+                             "'minority_f1' adds min(prolif_f1, mac2_f1) term to penalise collapse of rare subtypes.")
     parser.add_argument("--best-lineage-weight", type=float, default=0.5,
                         help="Lineage weight in weighted best criterion.")
     parser.add_argument("--best-subtype-weight", type=float, default=0.5,
                         help="Subtype weight in weighted best criterion.")
+    parser.add_argument("--best-minority-weight", type=float, default=0.3,
+                        help="Weight for min(prolif_f1, mac2_f1) term in minority_f1 criterion.")
     parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
+    parser.add_argument("--no-extra-aug", action="store_true", help="Disable GaussianBlur and ElasticTransform (keeps all other augmentations). For ablation vs the full aug pipeline.")
     parser.add_argument("--subset", type=float, default=1.0, help="Fraction of training set to use (e.g. 0.2 for quick ablation). Stratified by lineage.")
     parser.add_argument("--deferred-reweight-start", type=int, default=1,
                         help="Epoch to start applying class weights (deferred reweighting).")
@@ -92,13 +96,28 @@ def parse_args():
                         help="Subtype head architecture. 'linear' = single Linear layer (default). "
                              "'mlp' = deep MLP with GELU+Dropout (dim->512->256->num_classes).")
     parser.add_argument("--subtype-balanced-sampling",
-                        choices=["off", "global", "within-lineage"], default="off",
-                        help="Subtype-balanced WeightedRandomSampler mode. "
-                             "'off' (default): standard shuffle=True. "
-                             "'within-lineage': equalises subtypes inside each lineage while "
-                             "preserving natural lineage proportions — recommended for rare subtypes. "
-                             "'global': equalises all subtypes globally (distorts lineage distribution, "
-                             "ablation only).")
+                        choices=["off", "global", "within-lineage", "targeted"], default="off",
+                        help="WeightedRandomSampler mode. "
+                             "'off': shuffle=True (default). "
+                             "'targeted': boost specific low-F1 classes via --sampler-boost-* flags "
+                             "while preserving lineage proportions exactly — recommended. "
+                             "'within-lineage': equalises all subtypes inside each lineage (proven to "
+                             "hurt dominant classes). "
+                             "'global': ablation only.")
+    # Targeted sampler boosts: only (lin_idx, sub_idx) pairs with boost > 1.0 are upsampled.
+    # Lineage proportions are always preserved — boosting Mac2 does NOT add more Immune batches overall.
+    parser.add_argument("--sampler-boost-prolif",       type=float, default=1.0,
+                        help="Targeted sampler boost for Prolif_Invasive_Tumor (Tumour, sub=1).")
+    parser.add_argument("--sampler-boost-mac2",         type=float, default=1.0,
+                        help="Targeted sampler boost for Macrophages_2 (Immune, sub=4).")
+    parser.add_argument("--sampler-boost-periv",        type=float, default=1.0,
+                        help="Targeted sampler boost for Perivascular-Like (Stromal, sub=3).")
+    parser.add_argument("--sampler-boost-b-cells",      type=float, default=1.0,
+                        help="Targeted sampler boost for B_Cells (Immune, sub=2).")
+    parser.add_argument("--sampler-boost-endothelial",  type=float, default=1.0,
+                        help="Targeted sampler boost for Endothelial (Stromal, sub=0).")
+    parser.add_argument("--sampler-boost-macrophages1", type=float, default=1.0,
+                        help="Targeted sampler boost for Macrophages_1 (Immune, sub=3).")
     parser.add_argument("--sq-inverse", action="store_true",
                         help="Auto-compute per-class weights as 1/sqrt(train_count) within each lineage head. "
                              "Overrides all manual --weight-* values.")
@@ -144,11 +163,27 @@ def _load_backbone_init_weights(model, ckpt_path: Path):
 # DataLoader Builder
 # ------------------------------------------------------------
 
+def _build_targeted_boosts(args) -> dict:
+    """Map CLI --sampler-boost-* flags to {(lin_idx, sub_idx): float} for the targeted sampler."""
+    lin = config.LINEAGE_TO_INDEX
+    sub = config.SUBTYPE_LOCAL_INDEX
+    raw = {
+        (lin["Tumour"], sub["Tumour"]["Prolif_Invasive_Tumor"]): args.sampler_boost_prolif,
+        (lin["Immune"], sub["Immune"]["Macrophages_2"]):          args.sampler_boost_mac2,
+        (lin["Stromal"], sub["Stromal"]["Perivascular-Like"]):    args.sampler_boost_periv,
+        (lin["Immune"], sub["Immune"]["B_Cells"]):                args.sampler_boost_b_cells,
+        (lin["Stromal"], sub["Stromal"]["Endothelial"]):          args.sampler_boost_endothelial,
+        (lin["Immune"], sub["Immune"]["Macrophages_1"]):          args.sampler_boost_macrophages1,
+    }
+    return {k: v for k, v in raw.items() if v != 1.0}
+
+
 def _build_loaders_from_args(args):
     return build_loaders(
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         augment=not args.no_augment,
+        extra_aug=not args.no_extra_aug,
         subset_fraction=args.subset,
         split_mode=args.split_mode,
         split_options={
@@ -162,7 +197,10 @@ def _build_loaders_from_args(args):
             "crop_scale_min": args.crop_scale_min,
             "crop_scale_max": args.crop_scale_max,
         },
-        subtype_balanced=args.subtype_balanced_sampling,
+        sampler_options={
+            "mode":          args.subtype_balanced_sampling,
+            "target_boosts": _build_targeted_boosts(args),
+        },
     )
 
 
@@ -261,6 +299,7 @@ def main():
         best_criterion=args.best_criterion,
         best_lineage_weight=args.best_lineage_weight,
         best_subtype_weight=args.best_subtype_weight,
+        best_minority_weight=args.best_minority_weight,
     )
 
     print("Training completed. Saving final weights...", flush=True)
