@@ -182,12 +182,29 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
     print(f"Finished eval_epoch in {total_time:.1f}s", flush=True)
     lineage_macro_f1 = f1_score(all_lineage_targets, all_lineage_preds, average="macro", zero_division=0)
     subtype_macro_f1 = f1_score(all_subtype_targets, all_subtype_preds, average="macro", zero_division=0)
+
+    # Per-class F1 for the two most collapse-prone minority subtypes.
+    # Prolif_Invasive_Tumor: Tumour lineage (idx 0), local subtype idx 1
+    # Macrophages_2:         Immune lineage (idx 1), local subtype idx 4
+    import numpy as _np
+    _lin = _np.array(all_lineage_targets)
+    _stgt = _np.array(all_subtype_targets)
+    _sprd = _np.array(all_subtype_preds)
+    _prolif_local = config.SUBTYPE_LOCAL_INDEX["Tumour"]["Prolif_Invasive_Tumor"]
+    _mac2_local   = config.SUBTYPE_LOCAL_INDEX["Immune"]["Macrophages_2"]
+    _tmask = _lin == config.LINEAGE_TO_INDEX["Tumour"]
+    _imask = _lin == config.LINEAGE_TO_INDEX["Immune"]
+    prolif_f1 = float(f1_score(_stgt[_tmask] == _prolif_local, _sprd[_tmask] == _prolif_local, zero_division=0)) if _tmask.sum() > 0 else 0.0
+    mac2_f1   = float(f1_score(_stgt[_imask] == _mac2_local,   _sprd[_imask] == _mac2_local,   zero_division=0)) if _imask.sum() > 0 else 0.0
+
     return {
         "loss": running_loss / total,
         "lineage_acc": lineage_correct / total,
         "subtype_acc": subtype_correct / total,
         "lineage_macro_f1": lineage_macro_f1,
         "subtype_macro_f1": subtype_macro_f1,
+        "prolif_f1": prolif_f1,
+        "mac2_f1": mac2_f1,
     }
 
 
@@ -215,6 +232,7 @@ def train_model(
     best_criterion="weighted_f1",
     best_lineage_weight=0.5,
     best_subtype_weight=0.5,
+    best_minority_weight=0.3,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -321,6 +339,8 @@ def train_model(
             f"subtype_acc={val_metrics['subtype_acc']:.4f} | "
             f"lineage_f1={val_metrics['lineage_macro_f1']:.4f} | "
             f"subtype_f1={val_metrics['subtype_macro_f1']:.4f} | "
+            f"prolif_f1={val_metrics['prolif_f1']:.4f} | "
+            f"mac2_f1={val_metrics['mac2_f1']:.4f} | "
             f"focal_gamma={focal_gamma:.2f} | "
             f"label_smoothing={label_smoothing:.3f} | "
             f"time={elapsed:.1f}s"
@@ -337,7 +357,16 @@ def train_model(
             best_lineage_weight * val_metrics["lineage_macro_f1"]
             + best_subtype_weight * val_metrics["subtype_macro_f1"]
         )
-        if best_criterion == "weighted_f1":
+        # minority_f1: adds a floor term on the two most collapse-prone classes.
+        # Uses min(prolif_f1, mac2_f1) so that collapse of EITHER class tanks the score.
+        minority_f1_score = (
+            best_lineage_weight * val_metrics["lineage_macro_f1"]
+            + best_subtype_weight * val_metrics["subtype_macro_f1"]
+            + best_minority_weight * min(val_metrics["prolif_f1"], val_metrics["mac2_f1"])
+        )
+        if best_criterion == "minority_f1":
+            current_score = minority_f1_score
+        elif best_criterion == "weighted_f1":
             current_score = weighted_f1_score
         else:
             current_score = weighted_acc_score

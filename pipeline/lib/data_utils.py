@@ -198,6 +198,7 @@ class HierarchicalCellDataset(Dataset):
         multiscale_sizes: List[int] = None,
         crop_scale_min: float = 0.8,
         crop_scale_max: float = 1.0,
+        extra_aug: bool = True,
     ):
         self.samples = samples
         self.image_size = image_size
@@ -226,6 +227,15 @@ class HierarchicalCellDataset(Dataset):
                 transforms.RandomRotation(degrees=90),
                 transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.02),
                 transforms.RandomGrayscale(p=0.05),
+            ])
+            if extra_aug:
+                aug_ops.extend([
+                    # GaussianBlur: simulates microscope focus variation (kernel must be odd)
+                    transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.3),
+                    # ElasticTransform: simulates cell shape deformation across tissue sections
+                    transforms.RandomApply([transforms.ElasticTransform(alpha=50.0, sigma=5.0)], p=0.3),
+                ])
+            aug_ops.extend([
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ])
@@ -275,15 +285,53 @@ def _within_lineage_balanced_weights(samples) -> list:
     ]
 
 
-def _make_subtype_balanced_sampler(samples, mode: str = "global") -> WeightedRandomSampler:
+def _targeted_lineage_preserving_weights(samples, target_boosts: dict) -> list:
+    """Boost specific (lin_idx, sub_idx) pairs while keeping lineage proportions exact.
+
+    For each sample (lin, sub):
+        raw_weight  = target_boosts.get((lin, sub), 1.0)
+        final_weight = raw_weight * lineage_count[lin] / lineage_boosted_total[lin]
+
+    This guarantees sum of weights over lineage L == lineage_count[L] for every L,
+    so the lineage head sees the same class-frequency ratio as shuffle=True, while
+    rare subtypes within each lineage are upsampled relative to dominant ones.
+
+    target_boosts keys: (lin_idx, sub_idx) → float  (omitted keys default to 1.0)
+    """
+    lineage_counts = Counter(lin for _, lin, _ in samples)
+    subtype_counts = Counter((lin, sub) for _, lin, sub in samples)
+
+    # Sum of (boost × count) per lineage — used to normalise back to natural lineage size
+    lineage_boosted_total: dict = {}
+    for lin in lineage_counts:
+        lineage_boosted_total[lin] = sum(
+            target_boosts.get((lin, sub), 1.0) * cnt
+            for (l, sub), cnt in subtype_counts.items()
+            if l == lin
+        )
+
+    return [
+        target_boosts.get((lin, sub), 1.0) * lineage_counts[lin] / lineage_boosted_total[lin]
+        for _, lin, sub in samples
+    ]
+
+
+def _make_subtype_balanced_sampler(samples, mode: str = "global",
+                                   target_boosts: dict = None) -> WeightedRandomSampler:
     """WeightedRandomSampler for subtype-balanced training.
 
-    mode="global": uses _global_balanced_weights (ablation only — distorts lineage distribution)
-    mode="within-lineage": uses _within_lineage_balanced_weights (recommended)
+    mode="global":      1/global_count  (ablation only — distorts lineage distribution)
+    mode="within-lineage": equalises all subtypes inside each lineage
+    mode="targeted":    boosts only specified (lin_idx, sub_idx) pairs; lineage proportions preserved
 
-    Both modes draw len(samples) items WITH replacement so epoch length matches shuffle=True.
+    All modes draw len(samples) items WITH replacement so epoch length matches shuffle=True.
     """
-    weights = _global_balanced_weights(samples) if mode == "global" else _within_lineage_balanced_weights(samples)
+    if mode == "global":
+        weights = _global_balanced_weights(samples)
+    elif mode == "targeted":
+        weights = _targeted_lineage_preserving_weights(samples, target_boosts or {})
+    else:
+        weights = _within_lineage_balanced_weights(samples)
     return WeightedRandomSampler(weights, num_samples=len(samples), replacement=True)
 
 
@@ -294,7 +342,7 @@ def _make_subtype_balanced_sampler(samples, mode: str = "global") -> WeightedRan
 def _make_train_loader(
     train_samples, image_size, batch_size, num_workers, augment,
     multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
-    subtype_balanced,
+    subtype_balanced, extra_aug=True, target_boosts=None,
 ) -> DataLoader:
     dataset = HierarchicalCellDataset(
         train_samples,
@@ -304,15 +352,27 @@ def _make_train_loader(
         multiscale_sizes=multiscale_sizes,
         crop_scale_min=crop_scale_min,
         crop_scale_max=crop_scale_max,
+        extra_aug=extra_aug,
     )
-    if subtype_balanced in ("global", "within-lineage"):
-        sampler = _make_subtype_balanced_sampler(train_samples, mode=subtype_balanced)
-        n_subtypes = len({(l, s) for _, l, s in train_samples})
-        print(
-            f"Subtype-balanced sampling [{subtype_balanced}]: "
-            f"{n_subtypes} subtypes over {len(train_samples)} samples.",
-            flush=True,
-        )
+    if subtype_balanced in ("global", "within-lineage", "targeted"):
+        sampler = _make_subtype_balanced_sampler(train_samples, mode=subtype_balanced,
+                                                 target_boosts=target_boosts)
+        if subtype_balanced == "targeted" and target_boosts:
+            boost_summary = ", ".join(
+                f"({l},{s})×{b:.1f}" for (l, s), b in sorted(target_boosts.items())
+            )
+            print(
+                f"Targeted sampler [lineage-preserving]: {boost_summary} | "
+                f"{len(train_samples)} samples.",
+                flush=True,
+            )
+        else:
+            n_subtypes = len({(l, s) for _, l, s in train_samples})
+            print(
+                f"Subtype-balanced sampling [{subtype_balanced}]: "
+                f"{n_subtypes} subtypes over {len(train_samples)} samples.",
+                flush=True,
+            )
         return DataLoader(dataset, batch_size=batch_size, sampler=sampler,
                           num_workers=num_workers, pin_memory=False)
     return DataLoader(dataset, batch_size=batch_size, shuffle=True,
@@ -328,11 +388,12 @@ def build_loaders(
     include_hybrid: bool = False,
     build_train_loader: bool = True,
     augment: bool = True,
+    extra_aug: bool = True,
     subset_fraction: float = 1.0,
     split_mode: str = "spatial",
     split_options: dict = None,
     multiscale: dict = None,
-    subtype_balanced: str = "off",
+    sampler_options: dict = None,
 ):
     """Build train and val dataloaders.
 
@@ -346,6 +407,10 @@ def build_loaders(
         sizes        List[int] = [192, 224, 256]
         crop_scale_min float   = 0.8
         crop_scale_max float   = 1.0
+
+    sampler_options keys (all optional):
+        mode         str  = "off"     "off" | "global" | "within-lineage" | "targeted"
+        target_boosts dict = {}       {(lin_idx, sub_idx): float} — only used with mode="targeted"
     """
     _so = split_options or {}
     spatial_tile_size = _so.get("tile_size", 1024)
@@ -357,6 +422,10 @@ def build_loaders(
     multiscale_sizes  = _ms.get("sizes", None)
     crop_scale_min    = _ms.get("crop_scale_min", 0.8)
     crop_scale_max    = _ms.get("crop_scale_max", 1.0)
+
+    _sp = sampler_options or {}
+    subtype_balanced  = _sp.get("mode", "off")
+    target_boosts     = _sp.get("target_boosts", {})
     samples = _collect_samples(config.DATA_ROOT, include_hybrid=include_hybrid)
     if len(samples) == 0:
         raise RuntimeError(f"No valid samples found in {config.DATA_ROOT}")
@@ -410,7 +479,7 @@ def build_loaders(
     train_loader = _make_train_loader(
         train_samples, image_size, batch_size, num_workers, augment,
         multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
-        subtype_balanced,
+        subtype_balanced, extra_aug=extra_aug, target_boosts=target_boosts,
     ) if build_train_loader else None
 
     val_loader = DataLoader(
