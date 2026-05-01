@@ -121,17 +121,47 @@ def parse_args():
                         help="Subtype head architecture. 'linear' = single Linear layer (default). "
                              "'mlp' = deep MLP with GELU+Dropout (dim->512->256->num_classes).")
     parser.add_argument("--subtype-balanced-sampling",
-                        choices=["off", "global", "within-lineage"], default="off",
-                        help="Subtype-balanced WeightedRandomSampler mode. "
-                             "'off' (default): standard shuffle=True. "
-                             "'within-lineage': equalises subtypes inside each lineage while "
-                             "preserving natural lineage proportions — recommended for rare subtypes. "
-                             "'global': equalises all subtypes globally (distorts lineage distribution, "
-                             "ablation only).")
+                        choices=["off", "global", "within-lineage", "targeted"], default="off",
+                        help="WeightedRandomSampler mode. "
+                             "'off': shuffle=True (default). "
+                             "'targeted': boost specific low-F1 classes via --sampler-boost-* flags "
+                             "while preserving lineage proportions exactly — recommended. "
+                             "'within-lineage': equalises all subtypes inside each lineage (proven to "
+                             "hurt dominant classes). "
+                             "'global': ablation only.")
+    # Targeted sampler boosts: only (lin_idx, sub_idx) pairs with boost > 1.0 are upsampled.
+    # Lineage proportions are always preserved — boosting Mac2 does NOT add more Immune batches overall.
+    parser.add_argument("--sampler-boost-prolif",       type=float, default=1.0,
+                        help="Targeted sampler boost for Prolif_Invasive_Tumor (Tumour, sub=1).")
+    parser.add_argument("--sampler-boost-mac2",         type=float, default=1.0,
+                        help="Targeted sampler boost for Macrophages_2 (Immune, sub=4).")
+    parser.add_argument("--sampler-boost-periv",        type=float, default=1.0,
+                        help="Targeted sampler boost for Perivascular-Like (Stromal, sub=3).")
+    parser.add_argument("--sampler-boost-b-cells",      type=float, default=1.0,
+                        help="Targeted sampler boost for B_Cells (Immune, sub=2).")
+    parser.add_argument("--sampler-boost-endothelial",  type=float, default=1.0,
+                        help="Targeted sampler boost for Endothelial (Stromal, sub=0).")
+    parser.add_argument("--sampler-boost-macrophages1", type=float, default=1.0,
+                        help="Targeted sampler boost for Macrophages_1 (Immune, sub=3).")
     parser.add_argument("--sq-inverse", action="store_true",
                         help="Auto-compute per-class weights as 1/sqrt(train_count) within each lineage head. "
                              "Overrides all manual --weight-* values.")
     return parser.parse_args()
+
+
+def _build_targeted_boosts(args) -> dict:
+    """Map CLI --sampler-boost-* flags to {(lin_idx, sub_idx): float} for the targeted sampler."""
+    lin = config.LINEAGE_TO_INDEX
+    sub = config.SUBTYPE_LOCAL_INDEX
+    raw = {
+        (lin["Tumour"], sub["Tumour"]["Prolif_Invasive_Tumor"]): args.sampler_boost_prolif,
+        (lin["Immune"], sub["Immune"]["Macrophages_2"]):          args.sampler_boost_mac2,
+        (lin["Stromal"], sub["Stromal"]["Perivascular-Like"]):    args.sampler_boost_periv,
+        (lin["Immune"], sub["Immune"]["B_Cells"]):                args.sampler_boost_b_cells,
+        (lin["Stromal"], sub["Stromal"]["Endothelial"]):          args.sampler_boost_endothelial,
+        (lin["Immune"], sub["Immune"]["Macrophages_1"]):          args.sampler_boost_macrophages1,
+    }
+    return {k: v for k, v in raw.items() if v != 1.0}
 
 
 def _build_loaders_from_args(args):
@@ -153,7 +183,10 @@ def _build_loaders_from_args(args):
             "crop_scale_min": args.crop_scale_min,
             "crop_scale_max": args.crop_scale_max,
         },
-        subtype_balanced=args.subtype_balanced_sampling,
+        sampler_options={
+            "mode":          args.subtype_balanced_sampling,
+            "target_boosts": _build_targeted_boosts(args),
+        },
     )
 
 
