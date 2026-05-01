@@ -210,6 +210,10 @@ class HierarchicalCellDataset(Dataset):
                 transforms.RandomRotation(degrees=90),
                 transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.02),
                 transforms.RandomGrayscale(p=0.05),
+                # GaussianBlur: simulates microscope focus variation (kernel must be odd)
+                transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.3),
+                # ElasticTransform: simulates cell shape deformation across tissue sections
+                transforms.RandomApply([transforms.ElasticTransform(alpha=50.0, sigma=5.0)], p=0.3),
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ])
