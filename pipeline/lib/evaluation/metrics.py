@@ -8,7 +8,7 @@ from sklearn.metrics import (
     top_k_accuracy_score,
 )
 
-import config
+from pipeline.lib import config
 
 
 def _subtype_offsets():

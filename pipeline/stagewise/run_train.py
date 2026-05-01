@@ -11,13 +11,12 @@ Prereq: run prepare_splits.py first so splits/ contains train/val/test CSVs and
 weights_*.csv files.
 
 Usage:
-    python run_train.py --backbone resnet --models all --epochs 30
-    python run_train.py --backbone vit --models flat l1 l2-tumour --epochs 40
+    python -m pipeline.stagewise.run_train --model resnet --models all --epochs 12
+    python -m pipeline.stagewise.run_train --model vit --models flat l1 l2-tumour --epochs 12
 """
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 
@@ -33,19 +32,13 @@ from sklearn.metrics import (
     f1_score, precision_score, recall_score,
 )
 from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms, models as tv_models
+from torchvision import transforms
 
-# Make baseline/ importable so we reuse its training utilities verbatim.
-_THIS_DIR = Path(__file__).resolve().parent
-_BASELINE_DIR = _THIS_DIR.parent / "baseline"
-sys.path.insert(0, str(_BASELINE_DIR))
-
-import config as baseline_config  # noqa: E402
-from train.train_end_to_end import (  # noqa: E402
-    _build_scheduler,
-    _classification_loss,
-    _load_checkpoint,
-)
+from pipeline.lib import config as baseline_config
+from pipeline.lib.losses import classification_loss
+from pipeline.lib.scheduler import build_scheduler
+from pipeline.lib.checkpoint import load_checkpoint
+from .models import FlatClassifier, create_flat_model
 
 DEVICE = baseline_config.DEVICE
 NUM_WORKERS = baseline_config.NUM_WORKERS
@@ -80,53 +73,9 @@ TASK_ALIASES = {
 
 # ------------------------------------------------------------
 # Model wrapper: flat classifier whose forward returns {"logits": ...}.
-# The dict shape lets evaluation/gradcam.ScoreCAM work without changes
-# (it expects model output to be a dict; we'll alias "lineage" -> "logits"
-# in run_evaluation.py with a thin wrapper).
+# The dict shape lets evaluation/gradcam.ScoreCAM work without changes.
+# FlatClassifier and create_flat_model are imported from .models above.
 # ------------------------------------------------------------
-class FlatClassifier(nn.Module):
-    SUPPORTED_BACKBONES = ("resnet", "vit", "mobilenet")
-
-    def __init__(self, backbone: str, num_classes: int):
-        super().__init__()
-        if backbone not in self.SUPPORTED_BACKBONES:
-            raise ValueError(f"Unsupported backbone: {backbone}. Choose from {self.SUPPORTED_BACKBONES}.")
-        self.backbone_name = backbone
-        if backbone == "resnet":
-            net = tv_models.resnet18(weights=tv_models.ResNet18_Weights.IMAGENET1K_V1)
-            in_features = net.fc.in_features
-            net.fc = nn.Identity()
-            self.backbone = net
-            self.head = nn.Linear(in_features, num_classes)
-            self._forward_impl = self._forward_resnet
-        elif backbone == "vit":
-            net = tv_models.vit_b_16(weights=tv_models.ViT_B_16_Weights.IMAGENET1K_V1)
-            in_features = net.hidden_dim
-            net.heads = nn.Identity()
-            self.backbone = net
-            self.head = nn.Linear(in_features, num_classes)
-            self._forward_impl = self._forward_vit
-        else:  # mobilenet
-            net = tv_models.mobilenet_v2(weights=tv_models.MobileNet_V2_Weights.IMAGENET1K_V1)
-            in_features = net.classifier[1].in_features
-            self.features = net.features
-            self.pool = nn.AdaptiveAvgPool2d((1, 1))
-            self.head = nn.Linear(in_features, num_classes)
-            self._forward_impl = self._forward_mobilenet
-
-    def _forward_resnet(self, x):
-        return self.head(self.backbone(x))
-
-    def _forward_vit(self, x):
-        return self.head(self.backbone(x))
-
-    def _forward_mobilenet(self, x):
-        x = self.features(x)
-        x = self.pool(x).flatten(1)
-        return self.head(x)
-
-    def forward(self, x):
-        return {"logits": self._forward_impl(x)}
 
 
 # ------------------------------------------------------------
@@ -263,7 +212,7 @@ def _train_epoch(model, loader, optimizer, scheduler, criterion_kwargs, device, 
         optimizer.zero_grad()
         out = model(images)
         logits = out["logits"]
-        loss = _classification_loss(logits, labels, **criterion_kwargs)
+        loss = classification_loss(logits, labels, **criterion_kwargs)
         loss.backward()
         if grad_clip_norm > 0.0:
             nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
@@ -286,7 +235,7 @@ def _eval_epoch(model, loader, criterion_kwargs, device):
         labels = labels.to(device)
         out = model(images)
         logits = out["logits"]
-        loss = _classification_loss(logits, labels, **criterion_kwargs)
+        loss = classification_loss(logits, labels, **criterion_kwargs)
         total_loss += loss.item() * images.size(0)
         correct += (logits.argmax(dim=1) == labels).sum().item()
         total += images.size(0)
@@ -320,11 +269,11 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     else:
         df_train_t, df_val_t, df_test_t = df_train.copy(), df_val.copy(), df_test.copy()
 
-    save_dir = Path(args.checkpoint_dir) / f"{task}_{args.backbone}"
+    save_dir = Path(args.checkpoint_dir) / f"{task}_{args.model}"
     save_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n{'=' * 60}")
-    print(f"TRAINING: {task}  (backbone={args.backbone})")
+    print(f"TRAINING: {task}  (backbone={args.model})")
     print(f"  Classes ({num_classes}): {label_names}")
     print(f"  Train/Val/Test = {len(df_train_t)}/{len(df_val_t)}/{len(df_test_t)}")
     print(f"  Output dir   : {save_dir}")
@@ -338,9 +287,9 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     test_loader = DataLoader(CellImageDataset(df_test_t, label_col, eval_t),
                              batch_size=args.batch_size, shuffle=False, num_workers=NUM_WORKERS)
 
-    model = FlatClassifier(args.backbone, num_classes).to(DEVICE)
+    model = create_flat_model(args.model, num_classes).to(DEVICE)
     optimizer = _build_optimizer(model, args.lr, args.weight_decay)
-    scheduler = _build_scheduler(optimizer, train_loader, args.epochs, args.warmup_ratio)
+    scheduler = build_scheduler(optimizer, train_loader, args.epochs, args.warmup_ratio)
 
     weight_tensor = torch.tensor(weights, dtype=torch.float32, device=DEVICE)
     criterion_kwargs = dict(
@@ -356,9 +305,9 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     start_epoch = 1
 
     if args.resume:
-        resume_path = Path(args.resume) / f"{task}_{args.backbone}" / "last_checkpoint.pt"
+        resume_path = Path(args.resume) / f"{task}_{args.model}" / "last_checkpoint.pt"
         if resume_path.exists():
-            ckpt = _load_checkpoint(resume_path, model, optimizer, scheduler)
+            ckpt = load_checkpoint(resume_path, model, optimizer, scheduler)
             history = ckpt.get("history", [])
             best_loss = ckpt.get("best_loss", best_loss)
             best_score = ckpt.get("best_score", best_score)
@@ -384,6 +333,7 @@ def _run_one_task(task, args, df_train, df_val, df_test):
             "epoch": epoch,
             "train_loss": train_loss, "train_acc": train_acc,
             "val_loss": val_loss, "val_acc": val_acc,
+            "lr": lr_now,
         })
 
         _save_checkpoint(save_dir / "last_checkpoint.pt", model, optimizer, scheduler,
@@ -404,15 +354,17 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     # ---- Persist history + curves ----
     hist_df = pd.DataFrame(history)
     hist_df.to_csv(save_dir / "training_history.csv", index=False)
+    with open(save_dir / "training_history.json", "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
     ax1.plot(hist_df["epoch"], hist_df["train_loss"], "o-", markersize=3, label="Train")
     ax1.plot(hist_df["epoch"], hist_df["val_loss"], "o-", markersize=3, label="Val")
-    ax1.set_xlabel("Epoch"); ax1.set_ylabel("Loss"); ax1.set_title(f"{task}_{args.backbone} — Loss")
+    ax1.set_xlabel("Epoch"); ax1.set_ylabel("Loss"); ax1.set_title(f"{task}_{args.model} — Loss")
     ax1.legend(); ax1.grid(True, alpha=0.3)
     ax2.plot(hist_df["epoch"], hist_df["train_acc"], "o-", markersize=3, label="Train")
     ax2.plot(hist_df["epoch"], hist_df["val_acc"], "o-", markersize=3, label="Val")
-    ax2.set_xlabel("Epoch"); ax2.set_ylabel("Accuracy"); ax2.set_title(f"{task}_{args.backbone} — Accuracy")
+    ax2.set_xlabel("Epoch"); ax2.set_ylabel("Accuracy"); ax2.set_title(f"{task}_{args.model} — Accuracy")
     ax2.set_ylim(0, 1); ax2.legend(); ax2.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig(save_dir / "training_curves.png", dpi=150, bbox_inches="tight")
@@ -437,7 +389,7 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     all_probs = np.concatenate(all_probs, axis=0) if all_probs else np.zeros((0, num_classes))
 
     test_acc = float((all_preds == all_labels).mean()) if len(all_labels) else float("nan")
-    print(f"  {task}_{args.backbone} — Test Accuracy: {test_acc:.4f} (best val acc: {best_score:.4f})")
+    print(f"  {task}_{args.model} — Test Accuracy: {test_acc:.4f} (best val acc: {best_score:.4f})")
 
     pd.DataFrame({
         "true_label": all_labels,
@@ -467,7 +419,7 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     ax.set_xticklabels(label_names, rotation=45, ha="right", fontsize=8)
     ax.set_yticklabels(label_names, fontsize=8)
     ax.set_xlabel("Predicted"); ax.set_ylabel("True")
-    ax.set_title(f"{task}_{args.backbone} — Normalized Confusion")
+    ax.set_title(f"{task}_{args.model} — Normalized Confusion")
     for i in range(num_classes):
         for j in range(num_classes):
             v = cm_norm[i, j]
@@ -489,7 +441,7 @@ def _run_one_task(task, args, df_train, df_val, df_test):
     with open(save_dir / "train_summary.json", "w", encoding="utf-8") as f:
         json.dump({
             "task": task,
-            "backbone": args.backbone,
+            "backbone": args.model,
             "num_classes": num_classes,
             "label_names": label_names,
             "epochs_run": len(history),
@@ -498,7 +450,7 @@ def _run_one_task(task, args, df_train, df_val, df_test):
             "args": {k: v for k, v in vars(args).items() if isinstance(v, (str, int, float, bool, type(None)))},
         }, f, indent=2)
 
-    return {"task": task, "backbone": args.backbone, "test_acc": test_acc, "best_val_acc": best_score}
+    return {"task": task, "backbone": args.model, "test_acc": test_acc, "best_val_acc": best_score}
 
 
 # ------------------------------------------------------------
@@ -506,26 +458,42 @@ def _run_one_task(task, args, df_train, df_val, df_test):
 # ------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser(description="Stagewise hierarchical training (aligned with baseline/run_train.py).")
-    p.add_argument("--backbone", choices=list(FlatClassifier.SUPPORTED_BACKBONES), default="resnet")
+    p.add_argument("--model", dest="model", choices=list(FlatClassifier.SUPPORTED_BACKBONES), default="resnet",
+                   help="Backbone model to train (aligned with baseline --model).")
+    p.add_argument("--backbone", dest="model", choices=list(FlatClassifier.SUPPORTED_BACKBONES), default=argparse.SUPPRESS,
+                   help="Deprecated alias for --model; will be removed in a future release.")
     p.add_argument("--models", nargs="+", default=["all"],
                    help="Tasks to train: any of {flat,l1,l2-tumour,l2-immune,l2-stromal,all} or numeric "
                         "aliases 1..5. Default: all.")
-    p.add_argument("--epochs", type=int, default=40)
-    p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--lr", type=float, default=2e-4)
-    p.add_argument("--warmup-ratio", type=float, default=0.1)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--grad-clip-norm", type=float, default=0.0)
-    p.add_argument("--label-smoothing", type=float, default=0.0)
-    p.add_argument("--focal-gamma", type=float, default=0.0)
-    p.add_argument("--patience", type=int, default=8)
-    p.add_argument("--no-augment", action="store_true")
+    p.add_argument("--epochs", type=int, default=12, help="Number of training epochs.")
+    p.add_argument("--batch-size", type=int, default=baseline_config.BATCH_SIZE,
+                   help="Batch size for training and validation.")
+    p.add_argument("--lr", type=float, default=2e-4, help="Initial learning rate.")
+    p.add_argument("--warmup-ratio", type=float, default=0.1, help="Fraction of total steps used for warmup.")
+    p.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay.")
+    p.add_argument("--grad-clip-norm", type=float, default=0.0,
+                   help="Gradient clipping max norm (0 disables clipping).")
+    p.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing value for CE/Focal losses.")
+    p.add_argument("--focal-gamma", type=float, default=0.0,
+                   help="Focal loss gamma (>0 enables focal loss, 0 keeps CE).")
+    p.add_argument("--patience", type=int, default=15,
+                   help="Early stopping patience (epochs with no val loss improvement).")
+    p.add_argument("--no-augment", action="store_true",
+                   help="Disable training augmentation (use only resize+normalize).")
     p.add_argument("--splits-dir", type=str, default="splits")
-    p.add_argument("--checkpoint-dir", type=str, default="../saved_models/stagewise")
+    p.add_argument("--checkpoint-dir", type=str,
+                   default=str(baseline_config.MODEL_ROOT / "stagewise"),
+                   help="Root directory for stagewise checkpoints; per-task subdirs are created inside.")
     p.add_argument("--resume", type=str, default=None,
-                   help="Path to a previous --checkpoint-dir; per-task last_checkpoint.pt will be loaded if present.")
-    p.add_argument("--seed", type=int, default=3888)
-    return p.parse_args()
+                   help="Path to a previous --checkpoint-dir (NOT a single .pt file — stagewise resume "
+                        "scans for <task>_<model>/last_checkpoint.pt under that directory).")
+    p.add_argument("--seed", type=int, default=3888,
+                   help="Seed for torch / numpy RNGs (default 3888 to match baseline).")
+    args = p.parse_args()
+    if any(tok == "--backbone" for tok in __import__("sys").argv):
+        import warnings
+        warnings.warn("--backbone is deprecated; use --model instead.", DeprecationWarning, stacklevel=2)
+    return args
 
 
 def main():
@@ -540,7 +508,7 @@ def main():
     args.checkpoint_dir = str(Path(args.checkpoint_dir).resolve())
     Path(args.checkpoint_dir).mkdir(parents=True, exist_ok=True)
 
-    print(f"Device: {DEVICE} | Backbone: {args.backbone} | Splits: {splits_dir}")
+    print(f"Device: {DEVICE} | Backbone: {args.model} | Splits: {splits_dir}")
     df_train = pd.read_csv(splits_dir / "train.csv")
     df_val = pd.read_csv(splits_dir / "val.csv")
     df_test = pd.read_csv(splits_dir / "test.csv")

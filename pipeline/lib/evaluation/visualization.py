@@ -1,4 +1,4 @@
-import config
+from pipeline.lib import config
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
