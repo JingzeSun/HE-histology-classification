@@ -182,6 +182,7 @@ class HierarchicalCellDataset(Dataset):
         multiscale_sizes: List[int] = None,
         crop_scale_min: float = 0.8,
         crop_scale_max: float = 1.0,
+        extra_aug: bool = True,
     ):
         self.samples = samples
         self.image_size = image_size
@@ -210,10 +211,15 @@ class HierarchicalCellDataset(Dataset):
                 transforms.RandomRotation(degrees=90),
                 transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.02),
                 transforms.RandomGrayscale(p=0.05),
-                # GaussianBlur: simulates microscope focus variation (kernel must be odd)
-                transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.3),
-                # ElasticTransform: simulates cell shape deformation across tissue sections
-                transforms.RandomApply([transforms.ElasticTransform(alpha=50.0, sigma=5.0)], p=0.3),
+            ])
+            if extra_aug:
+                aug_ops.extend([
+                    # GaussianBlur: simulates microscope focus variation (kernel must be odd)
+                    transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.3),
+                    # ElasticTransform: simulates cell shape deformation across tissue sections
+                    transforms.RandomApply([transforms.ElasticTransform(alpha=50.0, sigma=5.0)], p=0.3),
+                ])
+            aug_ops.extend([
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ])
@@ -274,7 +280,7 @@ def _make_subtype_balanced_sampler(samples, mode: str = "global") -> WeightedRan
 def _make_train_loader(
     train_samples, image_size, batch_size, num_workers, augment,
     multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
-    subtype_balanced,
+    subtype_balanced, extra_aug=True,
 ) -> DataLoader:
     dataset = HierarchicalCellDataset(
         train_samples,
@@ -284,6 +290,7 @@ def _make_train_loader(
         multiscale_sizes=multiscale_sizes,
         crop_scale_min=crop_scale_min,
         crop_scale_max=crop_scale_max,
+        extra_aug=extra_aug,
     )
     if subtype_balanced in ("global", "within-lineage"):
         sampler = _make_subtype_balanced_sampler(train_samples, mode=subtype_balanced)
@@ -308,6 +315,7 @@ def build_loaders(
     include_hybrid: bool = False,
     build_train_loader: bool = True,
     augment: bool = True,
+    extra_aug: bool = True,
     subset_fraction: float = 1.0,
     split_mode: str = "spatial",
     split_options: dict = None,
@@ -390,7 +398,7 @@ def build_loaders(
     train_loader = _make_train_loader(
         train_samples, image_size, batch_size, num_workers, augment,
         multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
-        subtype_balanced,
+        subtype_balanced, extra_aug=extra_aug,
     ) if build_train_loader else None
 
     val_loader = DataLoader(

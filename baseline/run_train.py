@@ -76,6 +76,7 @@ def parse_args():
     parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
+    parser.add_argument("--no-extra-aug", action="store_true", help="Disable GaussianBlur and ElasticTransform (keeps all other augmentations). For ablation vs the full aug pipeline.")
     parser.add_argument("--subset", type=float, default=1.0, help="Fraction of training set to use (e.g. 0.2 for quick ablation). Stratified by lineage.")
     parser.add_argument("--deferred-reweight-start", type=int, default=1,
                         help="Epoch to start applying class weights (deferred reweighting).")
@@ -138,6 +139,7 @@ def _build_loaders_from_args(args):
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         augment=not args.no_augment,
+        extra_aug=not args.no_extra_aug,
         subset_fraction=args.subset,
         split_mode=args.split_mode,
         split_options={
