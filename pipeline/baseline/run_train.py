@@ -3,10 +3,10 @@ import math
 from pathlib import Path
 
 import torch
-import config
-from data_utils import build_loaders
-from models import create_model
-from train.train_end_to_end import train_model as train_end_to_end
+from pipeline.lib import config
+from pipeline.lib.data_utils import build_loaders
+from .models import create_model
+from .train.train_end_to_end import train_model as train_end_to_end
 
 
 # ------------------------------------------------------------
@@ -102,6 +102,8 @@ def parse_args():
     parser.add_argument("--sq-inverse", action="store_true",
                         help="Auto-compute per-class weights as 1/sqrt(train_count) within each lineage head. "
                              "Overrides all manual --weight-* values.")
+    parser.add_argument("--seed", type=int, default=3888,
+                        help="Seed for torch / numpy RNGs (default 3888 to match stagewise).")
     return parser.parse_args()
 
 
@@ -210,7 +212,12 @@ def _build_subtype_class_weights(args, per_class_counts=None):
 
 def main():
     args = parse_args()
-    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
+    import numpy as np
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}, seed={args.seed}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
     train_loader, val_loader, lineages, subtype_counts, per_class_counts = _build_loaders_from_args(args)
@@ -230,7 +237,7 @@ def main():
     model = model.to(config.DEVICE)
     print(f"Model initialized: {args.model}, head={args.head}\n", flush=True)
 
-    model, _ = train_end_to_end(
+    model, history = train_end_to_end(
         model,
         train_loader,
         val_loader,
@@ -261,6 +268,30 @@ def main():
     output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), output_path)
     print(f"Saved final model weights to {output_path}", flush=True)
+
+    import json
+    checkpoint_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else config.MODEL_ROOT
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    best_score = None
+    if history:
+        best_score = max(
+            (h.get("lineage_acc", 0.0) + h.get("subtype_acc", 0.0)) / 2.0
+            for h in history
+        )
+    summary = {
+        "model": args.model,
+        "head": args.head,
+        "lineages": lineages,
+        "subtype_counts": subtype_counts,
+        "epochs_run": len(history),
+        "best_val_metric": best_score,
+        "args": vars(args),
+    }
+    with open(checkpoint_dir / "train_summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, default=str)
+    with open(checkpoint_dir / "training_history.json", "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2, default=str)
+    print(f"Saved train_summary.json + training_history.json to {checkpoint_dir}", flush=True)
 
 
 if __name__ == "__main__":

@@ -19,8 +19,6 @@ Usage:
 """
 
 import argparse
-import os
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -29,17 +27,13 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 from sklearn.model_selection import train_test_split
 
-# Make baseline/ importable so we share LINEAGES / SUBTYPE_MAP / EXCLUDED_FOLDERS
-# and reuse the spatial-grouping utilities verbatim instead of forking them.
 _THIS_DIR = Path(__file__).resolve().parent
-_BASELINE_DIR = _THIS_DIR.parent / "baseline"
-sys.path.insert(0, str(_BASELINE_DIR))
 
-import config as baseline_config  # noqa: E402
-from data_utils import (  # noqa: E402
-    _extract_cell_id,
-    _group_id_for_sample,
-    _load_cell_centers,
+from pipeline.lib import config as baseline_config
+from pipeline.lib.data_utils import (
+    extract_cell_id,
+    group_id_for_sample,
+    load_cell_centers,
 )
 
 LINEAGES = baseline_config.LINEAGES
@@ -114,14 +108,14 @@ def _stratified_spatial_split(df: pd.DataFrame, metadata_dir: Path, tile_size: i
     Stratification key is the dominant lineage within each group; falls back to non-stratified
     if class/group counts are too small.
     """
-    centers = _load_cell_centers(metadata_dir)
+    centers = load_cell_centers(metadata_dir)
     if not centers:
         print(f"WARNING: cbr.csv not found or empty under {metadata_dir} — every image becomes its own group.")
 
     group_ids = []
     for fp in df["filepath"]:
         image_path = Path(fp)
-        gid = _group_id_for_sample(image_path, centers, tile_size)
+        gid = group_id_for_sample(image_path, centers, tile_size)
         group_ids.append(gid)
     df = df.copy()
     df["group_id"] = group_ids
@@ -194,7 +188,7 @@ def main():
     args = parse_args()
     np.random.seed(args.seed)
 
-    data_root = Path(args.data_dir).resolve() if args.data_dir else (_THIS_DIR.parent / "Data").resolve()
+    data_root = Path(args.data_dir).resolve() if args.data_dir else (_THIS_DIR.parent.parent / "Data").resolve()
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 

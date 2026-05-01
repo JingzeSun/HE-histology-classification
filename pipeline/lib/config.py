@@ -8,10 +8,11 @@ from pathlib import Path
 # ------------------------------------------------------------
 
 ROOT = Path(__file__).resolve().parent
-PROJECT_ROOT = ROOT.parent
-DATA_ROOT = PROJECT_ROOT / "Data" if (PROJECT_ROOT / "Data").exists() else ROOT / "Data"
-MODEL_ROOT = PROJECT_ROOT / "saved_models" if (PROJECT_ROOT / "saved_models").exists() else ROOT / "saved_models"
-RESULT_ROOT = PROJECT_ROOT / "results" if (PROJECT_ROOT / "results").exists() else ROOT / "results"
+# config.py lives at <repo>/pipeline/lib/config.py — repo root is two levels up.
+PROJECT_ROOT = ROOT.parent.parent
+DATA_ROOT = PROJECT_ROOT / "Data"
+MODEL_ROOT = PROJECT_ROOT / "saved_models"
+RESULT_ROOT = PROJECT_ROOT / "results"
 CAM_ROOT = RESULT_ROOT / "cams"
 PLOT_ROOT = RESULT_ROOT / "plots"
 

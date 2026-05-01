@@ -10,22 +10,22 @@ from PIL import Image
 from sklearn.metrics import confusion_matrix as sk_confusion_matrix, f1_score, recall_score
 from torch.utils.data import DataLoader
 
-import config
-from data_utils import build_loaders
-from evaluation.gradcam import ScoreCAM, select_target_layer
-from evaluation.metrics import (
+from pipeline.lib import config
+from pipeline.lib.data_utils import build_loaders
+from pipeline.lib.evaluation.gradcam import ScoreCAM, select_target_layer
+from pipeline.lib.evaluation.metrics import (
     compute_lineage_metrics,
     compute_subtype_metrics,
     expected_calibration_error,
     hierarchical_accuracy_result,
     top_k_accuracy,
 )
-from evaluation.visualization import (
+from pipeline.lib.evaluation.visualization import (
     overlay_cam_on_image,
     plot_confusion_matrix,
     plot_reliability_diagram,
 )
-from models import create_model
+from .models import create_model
 
 
 # ------------------------------------------------------------

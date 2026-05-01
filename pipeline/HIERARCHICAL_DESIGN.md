@@ -44,37 +44,57 @@ memory directly from the dataset. The stagewise pipeline, however, trains five m
 that must share the *same* train/val/test partition for the comparison to be valid.
 Splitting once and writing CSVs to `splits/` is the cleanest way to enforce that, at
 the cost of one extra script. The split logic itself reuses
-`baseline/data_utils._load_cell_centers` / `_group_id_for_sample` / `_extract_cell_id`
+`pipeline.lib.data_utils.load_cell_centers` / `group_id_for_sample` / `extract_cell_id`
 verbatim, so spatial tiling matches baseline byte-for-byte.
 
 ## What's shared (and where)
 
+Both pipelines now live under `pipeline/` and import a real Python package
+`pipeline.lib` for everything they share — no `sys.path` hacks.
+
 ```
-baseline/
-├── config.py                       imported by prepare_splits.py + run_train.py + run_evaluation.py
-├── data_utils.py
-│   ├── _load_cell_centers          imported by prepare_splits.py
-│   ├── _group_id_for_sample        imported by prepare_splits.py
-│   └── _extract_cell_id            imported by prepare_splits.py
-├── train/train_end_to_end.py
-│   ├── _build_scheduler            imported by run_train.py
-│   ├── _classification_loss        imported by run_train.py
-│   └── _load_checkpoint            imported by run_train.py
-└── evaluation/
-    ├── metrics.py                  fully imported by run_evaluation.py
-    ├── visualization.py            fully imported by run_evaluation.py
-    └── gradcam.py (ScoreCAM, select_target_layer)  imported by run_evaluation.py
+pipeline/
+├── lib/                                            shared across baseline + stagewise
+│   ├── config.py                                   imported by all entry points
+│   ├── data_utils.py
+│   │   ├── build_loaders                           used by baseline.run_train / run_evaluation
+│   │   ├── load_cell_centers                       used by stagewise.prepare_splits
+│   │   ├── group_id_for_sample                     used by stagewise.prepare_splits
+│   │   └── extract_cell_id                         used by stagewise.prepare_splits
+│   ├── losses.py
+│   │   └── classification_loss                     used by baseline + stagewise train loops
+│   ├── scheduler.py
+│   │   └── build_scheduler                         used by baseline + stagewise train loops
+│   ├── checkpoint.py
+│   │   ├── save_last_checkpoint                    used by baseline train loop
+│   │   ├── resolve_checkpoint_path
+│   │   ├── build_fallback_checkpoint_candidates
+│   │   └── load_checkpoint                         used by baseline + stagewise resume
+│   └── evaluation/
+│       ├── metrics.py                              fully imported by both run_evaluation.py
+│       ├── visualization.py                        fully imported by both run_evaluation.py
+│       └── gradcam.py (ScoreCAM, select_target_layer)
+│
+├── baseline/                                       end-to-end hierarchical pipeline
+│   ├── run_train.py / run_evaluation.py
+│   ├── models/                                     hierarchical models (lineage + subtype heads)
+│   └── train/train_end_to_end.py
+│
+└── stagewise/                                      5 flat classifiers + chained inference
+    ├── prepare_splits.py
+    ├── run_train.py / run_evaluation.py
+    └── models/flat_classifier.py                   FlatClassifier + create_flat_model
 ```
 
-The stagewise pipeline does not redefine any of those functions — every difference
-between the two final reports is therefore an architectural one, not an
-implementation accident.
+The stagewise pipeline does not redefine any of the shared functions — every
+difference between the two final reports is therefore an architectural one, not
+an implementation accident.
 
 ## What's stagewise-only
 
 | Component | Why it can't be reused as-is |
 |---|---|
-| `FlatClassifier` (in `run_train.py`) | Backbone + single linear head, returns `{"logits": ...}`. Baseline's models return `{"lineage": ..., "subtype_logits": {...}}`. |
+| `FlatClassifier` (in `stagewise/models/flat_classifier.py`) | Backbone + single linear head, returns `{"logits": ...}`. Baseline's models return `{"lineage": ..., "subtype_logits": {...}}`. |
 | Per-task DataLoader filtering | Each L2 model must see only its lineage's rows. |
 | `StagewiseTestDataset` (in `run_evaluation.py`) | Returns `(image, lineage_idx, subtype_local_idx)` from CSV rows so it lines up with baseline's metric format. |
 | `_CAMAdapter` (in `run_evaluation.py`) | Makes Score-CAM (which reads `output["lineage"]`) work on a flat model. |
@@ -92,18 +112,14 @@ The stagewise pipeline follows baseline's naming exactly so things grep / diff c
 
 ## Notes for future work
 
-- **Augmentation reuse**: `run_train.py::_build_transforms` duplicates the augmentation
-  chain from `HierarchicalCellDataset`. If both pipelines later need additional
-  transforms (e.g. multi-scale), prefer extracting a shared helper into
-  `baseline/data_utils.py` rather than divergent copies.
+- **Augmentation reuse**: `stagewise/run_train.py::_build_transforms` still duplicates
+  the augmentation chain from `HierarchicalCellDataset`. If both pipelines later need
+  additional transforms (e.g. multi-scale), extract a shared helper into
+  `pipeline/lib/transforms.py` rather than maintain divergent copies.
 - **Hybrid handling**: hybrid samples are written to `splits/hybrid_holdout.csv` but
   not currently consumed. If end-to-end results suggest hybrid samples help, mirror
   baseline's `--hybrid` flag here (a per-lineage L2 model can only consume hybrids if
   the lineage label is unambiguous).
-- **Checkpoint resume**: implemented via `--resume <previous-checkpoint-dir>`; the loop
-  delegates to baseline's `_load_checkpoint`, so any checkpoint format change in
-  baseline is picked up automatically.
-- **Reusable library**: if the next iteration needs a third pipeline, the right move
-  is probably to extract a `lib/` package (hierarchy / spatial split / training loop /
-  metrics) and have all pipelines import from it. The current `sys.path` import
-  arrangement is a deliberately minimal stepping stone toward that.
+- **Checkpoint resume**: implemented via `--resume <previous-checkpoint-dir>`; both
+  pipelines delegate to `pipeline.lib.checkpoint.load_checkpoint`, so any checkpoint
+  format change is picked up automatically.

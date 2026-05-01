@@ -6,7 +6,7 @@ import ast
 import csv
 from pathlib import Path
 
-import config
+from pipeline.lib import config
 
 
 # ------------------------------------------------------------

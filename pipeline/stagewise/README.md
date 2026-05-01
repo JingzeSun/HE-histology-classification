@@ -145,8 +145,8 @@ older notes, they were superseded by this layout.
 | Same data | Both pipelines use the same `Data/` folder, same `EXCLUDED_FOLDERS`, same hybrid handling |
 | Same split | Use `--split-mode spatial` here; pass `--split-mode spatial --metadata-dir ../Data/metadata_code` to `baseline/run_train.py` |
 | Same augmentation | Both use the same RandomResizedCrop+flip+rotate+ColorJitter+grayscale chain |
-| Same scheduler | Both call `baseline/train/train_end_to_end._build_scheduler` (warmup + cosine) |
-| Same loss helper | Both call `baseline/train/train_end_to_end._classification_loss` (CE / focal / smoothing) |
+| Same scheduler | Both call `pipeline.lib.scheduler.build_scheduler` (warmup + cosine) |
+| Same loss helper | Both call `pipeline.lib.losses.classification_loss` (CE / focal / smoothing) |
 | Same backbone weights | Both use torchvision `IMAGENET1K_V1` pretrained weights |
-| Same metrics & plots | `run_evaluation.py` calls `baseline/evaluation/metrics.py` and `baseline/evaluation/visualization.py` |
+| Same metrics & plots | `run_evaluation.py` calls `pipeline.lib.evaluation.metrics` and `pipeline.lib.evaluation.visualization` |
 | Same test set | `prepare_splits.py` writes a fixed `test.csv`; both pipelines evaluate on it |
