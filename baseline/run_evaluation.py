@@ -89,17 +89,40 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
     if not isinstance(state_dict, dict):
         raise RuntimeError(f"Unsupported weights format in {weights_path}")
 
+    # Architecture additions (Step 3 / Step 2) are not present in older checkpoints.
+    # These keys can be safely re-initialised — the model still works, but features
+    # using these heads (aux fusion, spatial features) will be no-ops or use random init.
+    BACKWARD_COMPAT_OPTIONAL_PREFIXES = (
+        "aux_immune_stromal_head.",   # added in Step 3
+        "spatial_encoder.",           # added in Step 2
+    )
+
     try:
-        model.load_state_dict(state_dict)
+        model.load_state_dict(state_dict, strict=True)
         return
-    except RuntimeError as exc:
+    except RuntimeError:
+        pass  # Try the lenient path below.
+
+    # Lenient retry: only allow the well-known optional architecture additions to be missing.
+    # Any unexpected missing/extra key still raises.
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    bad_missing = [k for k in missing if not k.startswith(BACKWARD_COMPAT_OPTIONAL_PREFIXES)]
+    if bad_missing or unexpected:
         msg = (
-            f"Failed to load weights from {weights_path}. "
-            "If this file is a training checkpoint container, pass --weights to best_checkpoint.pt or last_checkpoint.pt; "
-            "if model head differs, set --head mlp/linear to match training. "
+            f"Failed to load weights from {weights_path}.\n"
+            f"  unexpected keys: {unexpected}\n"
+            f"  unexpected-missing keys: {bad_missing}\n"
+            "If model head differs, set --head mlp/linear to match training. "
             "If this checkpoint was trained with an older model implementation, retrain or export a compatible state_dict."
         )
-        raise RuntimeError(msg) from exc
+        raise RuntimeError(msg)
+    # Only optional architecture additions are missing — accept with a warning.
+    print(
+        f"NOTE: checkpoint does not contain optional newer architecture parts {missing}. "
+        f"They were initialised randomly; aux fusion / spatial features will be no-ops "
+        f"or untrained. This is normal when re-evaluating older checkpoints.",
+        flush=True,
+    )
 
 
 def _compute_subtype_lineage_breakdown(
