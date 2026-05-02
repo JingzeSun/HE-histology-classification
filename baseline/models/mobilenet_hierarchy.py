@@ -65,6 +65,7 @@ class HierarchicalMobileNetV2(nn.Module):
             }
         )
         self.aux_immune_stromal_head = nn.Linear(head_in, 2)
+        self.aux_tumour_stromal_head = nn.Linear(head_in, 2)
 
     def forward(self, x, spatial=None):
         x = self.features(x)
@@ -85,4 +86,5 @@ class HierarchicalMobileNetV2(nn.Module):
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
             "aux_immune_stromal": self.aux_immune_stromal_head(features),
+            "aux_tumour_stromal": self.aux_tumour_stromal_head(features),
         }

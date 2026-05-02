@@ -65,6 +65,7 @@ class HierarchicalResNet18(nn.Module):
             }
         )
         self.aux_immune_stromal_head = nn.Linear(head_in, 2)
+        self.aux_tumour_stromal_head = nn.Linear(head_in, 2)
 
     def forward(self, x, spatial=None):
         features = self.backbone(x)
@@ -84,4 +85,5 @@ class HierarchicalResNet18(nn.Module):
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
             "aux_immune_stromal": self.aux_immune_stromal_head(features),
+            "aux_tumour_stromal": self.aux_tumour_stromal_head(features),
         }

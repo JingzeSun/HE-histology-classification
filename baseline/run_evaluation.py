@@ -55,6 +55,9 @@ def parse_args():
     parser.add_argument("--aux-fusion-threshold", type=float, default=0.0,
                         help="If >0 and the checkpoint has an aux Immune-vs-Stromal head, fuse predictions: "
                              "when |P(Immune)-P(Stromal)| < threshold, defer to aux head. Default 0 = main head only.")
+    parser.add_argument("--aux-tumour-stromal-fusion-threshold", type=float, default=0.0,
+                        help="Plan H. If >0 and the checkpoint has an aux Tumour-vs-Stromal head, fuse: "
+                             "when |P(Tumour)-P(Stromal)| < threshold, defer to that aux head. Default 0 = no fusion.")
     return parser.parse_args()
 
 
@@ -135,6 +138,7 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
     # using these heads (aux fusion, spatial features) will be no-ops or use random init.
     BACKWARD_COMPAT_OPTIONAL_PREFIXES = (
         "aux_immune_stromal_head.",   # added in Step 3
+        "aux_tumour_stromal_head.",   # added in Plan H (Section 55)
         "spatial_encoder.",           # added in Step 2
     )
 
@@ -451,6 +455,7 @@ def main():
     sample_paths = []
 
     aux_logits_all = []
+    aux_ts_logits_all = []
     with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader, 1):
             images, spatial, lineage_label_batch, subtype_label_batch = batch
@@ -460,6 +465,8 @@ def main():
             lineage_logits.append(outputs["lineage"].cpu())
             if "aux_immune_stromal" in outputs:
                 aux_logits_all.append(outputs["aux_immune_stromal"].cpu())
+            if "aux_tumour_stromal" in outputs:
+                aux_ts_logits_all.append(outputs["aux_tumour_stromal"].cpu())
             lineage_targets.append(lineage_label_batch.cpu())
             subtype_targets.append(subtype_label_batch.cpu())
             start_idx = (batch_idx - 1) * args.batch_size
@@ -499,7 +506,7 @@ def main():
         is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
         uncertain = is_imm_or_str & (np.abs(main_probs[:, immune_idx] - main_probs[:, stromal_idx]) < args.aux_fusion_threshold)
         n_fused = int(uncertain.sum())
-        print(f"Aux fusion: replacing {n_fused}/{len(main_preds)} uncertain Immune/Stromal predictions "
+        print(f"Aux fusion (Imm-Str): replacing {n_fused}/{len(main_preds)} uncertain Immune/Stromal predictions "
               f"(threshold={args.aux_fusion_threshold}).", flush=True)
         if n_fused > 0:
             aux_pred = aux_logits_cat.argmax(axis=1)  # 0=Immune, 1=Stromal
@@ -510,6 +517,27 @@ def main():
             for i in np.where(uncertain)[0]:
                 fused[i] = lineage_logits.numpy()[i].copy()
                 fused[i, new_lineage[i]] = fused[i].max() + 5.0  # ensure argmax flips
+            lineage_logits = torch.from_numpy(fused)
+
+    # Plan H: Apply auxiliary Tumour-vs-Stromal fusion if requested AND model has it.
+    if args.aux_tumour_stromal_fusion_threshold > 0.0 and len(aux_ts_logits_all) > 0:
+        aux_ts_cat = torch.cat(aux_ts_logits_all, dim=0).numpy()
+        main_probs = torch.softmax(lineage_logits, dim=1).numpy()
+        tumour_idx = config.LINEAGES.index("Tumour")
+        stromal_idx = config.LINEAGES.index("Stromal")
+        main_preds = lineage_logits.numpy().argmax(axis=1)
+        is_tum_or_str = (main_preds == tumour_idx) | (main_preds == stromal_idx)
+        uncertain = is_tum_or_str & (np.abs(main_probs[:, tumour_idx] - main_probs[:, stromal_idx]) < args.aux_tumour_stromal_fusion_threshold)
+        n_fused = int(uncertain.sum())
+        print(f"Aux fusion (Tum-Str): replacing {n_fused}/{len(main_preds)} uncertain Tumour/Stromal predictions "
+              f"(threshold={args.aux_tumour_stromal_fusion_threshold}).", flush=True)
+        if n_fused > 0:
+            aux_pred = aux_ts_cat.argmax(axis=1)  # 0=Tumour, 1=Stromal
+            new_lineage = np.where(aux_pred == 0, tumour_idx, stromal_idx).astype(np.int64)
+            fused = lineage_logits.numpy().copy()
+            for i in np.where(uncertain)[0]:
+                fused[i] = lineage_logits.numpy()[i].copy()
+                fused[i, new_lineage[i]] = fused[i].max() + 5.0
             lineage_logits = torch.from_numpy(fused)
 
     lineage_metrics = compute_lineage_metrics(lineage_logits.numpy(), lineage_targets)

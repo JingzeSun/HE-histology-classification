@@ -37,7 +37,8 @@ def _classification_loss(logits, targets, weight=None, label_smoothing=0.0, foca
 def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
                                label_smoothing=0.0, focal_gamma=0.0,
-                               aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0):
+                               aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
+                               aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0):
     # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
     if lineage_weights is not None:
         lw = torch.tensor(lineage_weights, dtype=torch.float32, device=outputs["lineage"].device)
@@ -108,6 +109,27 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
                 focal_gamma=aux_focal_gamma,
             )
             total_loss = total_loss + aux_immune_stromal_weight * aux_loss
+
+    # Plan H: Auxiliary Tumour-vs-Stromal binary head — addresses Myoepi → Tumour
+    # misrouting. Trained on samples where GT lineage ∈ {Tumour, Stromal}; Immune ignored.
+    # Target: 0 = Tumour, 1 = Stromal.
+    if aux_tumour_stromal_weight > 0.0 and "aux_tumour_stromal" in outputs:
+        tumour_idx = config.LINEAGE_TO_INDEX["Tumour"]
+        stromal_idx = config.LINEAGE_TO_INDEX["Stromal"]
+        is_tum = lineage_targets == tumour_idx
+        is_str = lineage_targets == stromal_idx
+        mask_ts = is_tum | is_str
+        if mask_ts.sum() > 0:
+            aux_logits = outputs["aux_tumour_stromal"][mask_ts]
+            aux_target = is_str[mask_ts].long()  # 0=Tumour, 1=Stromal
+            aux_loss = _classification_loss(
+                aux_logits,
+                aux_target,
+                weight=None,
+                label_smoothing=0.0,
+                focal_gamma=aux_tumour_stromal_focal_gamma,
+            )
+            total_loss = total_loss + aux_tumour_stromal_weight * aux_loss
 
     return total_loss
 
@@ -240,7 +262,8 @@ def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
                 label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0,
-                aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0):
+                aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
+                aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0):
     print("Starting train_epoch...", flush=True)
     model.train()
     running_loss = 0.0
@@ -263,7 +286,9 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                                           subtype_weight, lineage_weights, subtype_class_weights,
                                           label_smoothing=label_smoothing, focal_gamma=focal_gamma,
                                           aux_immune_stromal_weight=aux_immune_stromal_weight,
-                                          aux_focal_gamma=aux_focal_gamma)
+                                          aux_focal_gamma=aux_focal_gamma,
+                                          aux_tumour_stromal_weight=aux_tumour_stromal_weight,
+                                          aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma)
         loss.backward()
         if grad_clip_norm > 0.0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
@@ -297,38 +322,63 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
     return running_loss / len(loader.dataset)
 
 
-def _fuse_lineage_with_aux(lineage_logits, aux_logits, fusion_threshold: float):
-    """When the main lineage head is uncertain between Immune and Stromal,
-    defer to the auxiliary binary head.
+def _fuse_lineage_with_aux(lineage_logits,
+                           aux_imm_str_logits, fusion_threshold: float,
+                           aux_tum_str_logits=None, aux_tum_str_threshold: float = 0.0):
+    """Two-stage fusion of the main lineage head with up to two binary aux heads.
 
-    fusion_threshold: |P(Immune) - P(Stromal)| < threshold triggers fusion.
-                      0.0 disables fusion.
-    Returns: tensor of predicted lineage indices (same shape as lineage_logits.argmax(-1)).
+    Stage 1 (Immune-vs-Stromal): when the main head's argmax is Immune or Stromal AND
+        |P(Immune) - P(Stromal)| < fusion_threshold, defer to aux_imm_str.
+    Stage 2 (Tumour-vs-Stromal, Plan H): when the main head's argmax is Tumour or Stromal AND
+        |P(Tumour) - P(Stromal)| < aux_tum_str_threshold, defer to aux_tum_str.
+
+    Either threshold can be 0 (or aux logits None) to disable that stage. Both stages
+    are independent — a sample on the Imm-Str border won't be touched by Stage 2 and
+    vice versa.
+
+    Returns: tensor of predicted lineage indices.
     """
     main_preds = lineage_logits.argmax(dim=1)
-    if fusion_threshold <= 0.0 or aux_logits is None:
-        return main_preds
-
     main_probs = torch.softmax(lineage_logits, dim=1)
     immune_idx = config.LINEAGE_TO_INDEX["Immune"]
     stromal_idx = config.LINEAGE_TO_INDEX["Stromal"]
+    tumour_idx = config.LINEAGE_TO_INDEX["Tumour"]
 
-    p_imm = main_probs[:, immune_idx]
-    p_str = main_probs[:, stromal_idx]
-    is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
-    uncertain = is_imm_or_str & ((p_imm - p_str).abs() < fusion_threshold)
+    # Stage 1 — Immune-vs-Stromal aux fusion (existing behaviour, unchanged).
+    if fusion_threshold > 0.0 and aux_imm_str_logits is not None:
+        p_imm = main_probs[:, immune_idx]
+        p_str = main_probs[:, stromal_idx]
+        is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
+        uncertain = is_imm_or_str & ((p_imm - p_str).abs() < fusion_threshold)
+        if uncertain.sum() > 0:
+            aux_preds = aux_imm_str_logits.argmax(dim=1)  # 0=Immune, 1=Stromal
+            aux_lineage = torch.where(
+                aux_preds == 0,
+                torch.full_like(main_preds, immune_idx),
+                torch.full_like(main_preds, stromal_idx),
+            )
+            main_preds = torch.where(uncertain, aux_lineage, main_preds)
 
-    if uncertain.sum() > 0:
-        aux_preds = aux_logits.argmax(dim=1)  # 0=Immune, 1=Stromal
-        aux_lineage = torch.where(aux_preds == 0,
-                                  torch.full_like(main_preds, immune_idx),
-                                  torch.full_like(main_preds, stromal_idx))
-        main_preds = torch.where(uncertain, aux_lineage, main_preds)
+    # Stage 2 — Plan H Tumour-vs-Stromal aux fusion.
+    if aux_tum_str_threshold > 0.0 and aux_tum_str_logits is not None:
+        p_tum = main_probs[:, tumour_idx]
+        p_str = main_probs[:, stromal_idx]
+        is_tum_or_str = (main_preds == tumour_idx) | (main_preds == stromal_idx)
+        uncertain = is_tum_or_str & ((p_tum - p_str).abs() < aux_tum_str_threshold)
+        if uncertain.sum() > 0:
+            aux_preds = aux_tum_str_logits.argmax(dim=1)  # 0=Tumour, 1=Stromal
+            aux_lineage = torch.where(
+                aux_preds == 0,
+                torch.full_like(main_preds, tumour_idx),
+                torch.full_like(main_preds, stromal_idx),
+            )
+            main_preds = torch.where(uncertain, aux_lineage, main_preds)
+
     return main_preds
 
 
 def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0,
-               aux_fusion_threshold=0.0):
+               aux_fusion_threshold=0.0, aux_tumour_stromal_fusion_threshold=0.0):
     print("Starting eval_epoch...", flush=True)
     model.eval()
     running_loss = 0.0
@@ -363,11 +413,14 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
             lineage_correct += batch_results["lineage_correct"]
             subtype_correct += batch_results["subtype_correct"]
 
-            # Fused lineage prediction (uses aux Immune-vs-Stromal head when main is uncertain).
+            # Fused lineage prediction (uses aux Immune-vs-Stromal and Tumour-vs-Stromal
+            # heads when main is uncertain on the respective boundary).
             lineage_preds = _fuse_lineage_with_aux(
                 outputs["lineage"],
                 outputs.get("aux_immune_stromal"),
                 aux_fusion_threshold,
+                aux_tum_str_logits=outputs.get("aux_tumour_stromal"),
+                aux_tum_str_threshold=aux_tumour_stromal_fusion_threshold,
             )
             subtype_pred_list = []
             for i in range(images.size(0)):
@@ -445,6 +498,9 @@ def train_model(
     aux_immune_stromal_weight=0.0,
     aux_focal_gamma=2.0,
     aux_fusion_threshold=0.0,
+    aux_tumour_stromal_weight=0.0,
+    aux_tumour_stromal_focal_gamma=2.0,
+    aux_tumour_stromal_fusion_threshold=0.0,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -534,7 +590,9 @@ def train_model(
                                  focal_gamma=focal_gamma,
                                  grad_clip_norm=grad_clip_norm,
                                  aux_immune_stromal_weight=aux_immune_stromal_weight,
-                                 aux_focal_gamma=aux_focal_gamma)
+                                 aux_focal_gamma=aux_focal_gamma,
+                                 aux_tumour_stromal_weight=aux_tumour_stromal_weight,
+                                 aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma)
         val_metrics = eval_epoch(
             model,
             val_loader,
@@ -543,6 +601,7 @@ def train_model(
             label_smoothing=label_smoothing,
             focal_gamma=focal_gamma,
             aux_fusion_threshold=aux_fusion_threshold,
+            aux_tumour_stromal_fusion_threshold=aux_tumour_stromal_fusion_threshold,
         )
         elapsed = time.time() - start_time
 

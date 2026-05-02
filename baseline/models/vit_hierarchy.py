@@ -73,6 +73,8 @@ class HierarchicalViT(nn.Module):
         )
         # Auxiliary binary Immune-vs-Stromal head (added in Step 3)
         self.aux_immune_stromal_head = nn.Linear(head_in, 2)
+        # Auxiliary binary Tumour-vs-Stromal head (Plan H — addresses Myoepi → Tumour misrouting)
+        self.aux_tumour_stromal_head = nn.Linear(head_in, 2)
 
     def forward(self, x, spatial=None):
         features = self.backbone(x)
@@ -92,4 +94,5 @@ class HierarchicalViT(nn.Module):
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
             "aux_immune_stromal": self.aux_immune_stromal_head(features),
+            "aux_tumour_stromal": self.aux_tumour_stromal_head(features),
         }
