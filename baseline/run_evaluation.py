@@ -44,6 +44,10 @@ def parse_args():
     parser.add_argument("--use-spatial-features", action="store_true",
                         help="Enable spatial neighbor features (must match training-time setting). "
                              "Auto-detected from checkpoint state_dict if --use-spatial-features is omitted.")
+    parser.add_argument("--use-shape-features", action="store_true",
+                        help="Enable per-cell morphology features (must match training-time setting). "
+                             "Auto-detected jointly with --use-spatial-features by inspecting the trained "
+                             "spatial_encoder's input dimension.")
     parser.add_argument("--aux-fusion-threshold", type=float, default=0.0,
                         help="If >0 and the checkpoint has an aux Immune-vs-Stromal head, fuse predictions: "
                              "when |P(Immune)-P(Stromal)| < threshold, defer to aux head. Default 0 = main head only.")
@@ -55,6 +59,20 @@ def _checkpoint_uses_spatial_features(state_dict) -> bool:
     if not isinstance(state_dict, dict):
         return False
     return any(k.startswith("spatial_encoder.") for k in state_dict)
+
+
+def _detect_spatial_dim_from_checkpoint(state_dict):
+    """Read the spatial_encoder's first Linear input dim to recover total spatial_dim.
+
+    Returns None if the checkpoint has no spatial encoder.
+    """
+    if not isinstance(state_dict, dict):
+        return None
+    for k, v in state_dict.items():
+        if k.startswith("spatial_encoder.") and k.endswith(".weight") and v.ndim == 2:
+            # The first Linear of the encoder maps spatial_dim → 32
+            return int(v.shape[1])
+    return None
 
 
 def _extract_state_dict(payload):
@@ -284,7 +302,29 @@ def main():
 
     inferred_model = _infer_model_from_state_dict(state_dict)
     inferred_head = _infer_head_from_state_dict(state_dict)
-    use_spatial = args.use_spatial_features or _checkpoint_uses_spatial_features(state_dict)
+
+    # Detect what spatial/shape features the checkpoint was trained with.
+    # The spatial_encoder's input dim is the SUM of (5 if spatial) + (7 if shape).
+    ckpt_spatial_dim = _detect_spatial_dim_from_checkpoint(state_dict)
+    if ckpt_spatial_dim is None:
+        # No spatial encoder in checkpoint → CLI flags decide (but lookup will be zero
+        # since spatial_dim_for_model below ends up = 0 unless user forces it).
+        use_spatial = args.use_spatial_features
+        use_shape = args.use_shape_features
+    else:
+        # Reverse-engineer the combination from the encoder's input dim.
+        # 5 = spatial only ; 7 = shape only ; 12 = both.
+        if ckpt_spatial_dim == 5:
+            use_spatial, use_shape = True, False
+        elif ckpt_spatial_dim == 7:
+            use_spatial, use_shape = False, True
+        elif ckpt_spatial_dim == 12:
+            use_spatial, use_shape = True, True
+        else:
+            print(f"WARNING: spatial_encoder input dim={ckpt_spatial_dim} doesn't match a known "
+                  f"(spatial=5, shape=7, both=12) combination. Falling back to CLI flags.", flush=True)
+            use_spatial = args.use_spatial_features
+            use_shape = args.use_shape_features
 
     resolved_model = inferred_model if args.model == "auto" else args.model
     resolved_head = inferred_head if args.head == "auto" else args.head
@@ -309,7 +349,8 @@ def main():
     )
 
     # End-to-end evaluation
-    print(f"Spatial features: {'ENABLED' if use_spatial else 'disabled'}", flush=True)
+    print(f"Spatial neighbor features: {'ENABLED' if use_spatial else 'disabled'} | "
+          f"Shape features: {'ENABLED' if use_shape else 'disabled'}", flush=True)
     print("Building validation loader...", flush=True)
     _, val_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
@@ -321,6 +362,7 @@ def main():
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
         use_spatial_features=use_spatial,
+        use_shape_features=use_shape,
     )
     val_dataset = val_loader.dataset
 
@@ -339,8 +381,11 @@ def main():
 
     print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
-    from spatial_features import SPATIAL_FEATURE_DIM
-    spatial_dim_for_model = SPATIAL_FEATURE_DIM if use_spatial else 0
+    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    spatial_dim_for_model = (
+        (SPATIAL_FEATURE_DIM if use_spatial else 0)
+        + (SHAPE_FEATURE_DIM if use_shape else 0)
+    )
     model = create_model(
         resolved_model,
         num_lineages=len(lineages),
