@@ -3,6 +3,16 @@ from torch import nn
 import torchvision.models as models
 
 
+def _make_spatial_encoder(spatial_in: int, spatial_out: int) -> nn.Module:
+    return nn.Sequential(
+        nn.Linear(spatial_in, 32),
+        nn.ReLU(inplace=True),
+        nn.Dropout(p=0.2),
+        nn.Linear(32, spatial_out),
+        nn.ReLU(inplace=True),
+    )
+
+
 def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
     if not mlp:
         return nn.Linear(in_dim, num_classes)
@@ -25,7 +35,8 @@ def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
 
 
 class HierarchicalMobileNetV2(nn.Module):
-    def __init__(self, num_lineages: int, subtype_counts: list, mlp_head: bool = False):
+    def __init__(self, num_lineages: int, subtype_counts: list, mlp_head: bool = False,
+                 spatial_dim: int = 0, spatial_emb_dim: int = 32):
         super().__init__()
         backbone = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.IMAGENET1K_V1)
         self.features = backbone.features
@@ -38,18 +49,33 @@ class HierarchicalMobileNetV2(nn.Module):
             nn.ReLU(inplace=True),
         )
 
-        self.lineage_head = nn.Linear(hidden_dim, num_lineages)
+        self.spatial_dim = spatial_dim
+        self.spatial_emb_dim = spatial_emb_dim if spatial_dim > 0 else 0
+        if self.spatial_dim > 0:
+            self.spatial_encoder = _make_spatial_encoder(spatial_dim, self.spatial_emb_dim)
+        else:
+            self.spatial_encoder = None
+        head_in = hidden_dim + self.spatial_emb_dim
+
+        self.lineage_head = nn.Linear(head_in, num_lineages)
         self.subtype_heads = nn.ModuleDict(
             {
-                f"lineage_{idx}": _make_subtype_head(hidden_dim, count, mlp=mlp_head)
+                f"lineage_{idx}": _make_subtype_head(head_in, count, mlp=mlp_head)
                 for idx, count in enumerate(subtype_counts)
             }
         )
+        self.aux_immune_stromal_head = nn.Linear(head_in, 2)
 
-    def forward(self, x):
+    def forward(self, x, spatial=None):
         x = self.features(x)
         x = self.pool(x).flatten(1)
         features = self.projection(x)
+        if self.spatial_encoder is not None:
+            if spatial is None:
+                spatial = torch.zeros(features.size(0), self.spatial_dim,
+                                      device=features.device, dtype=features.dtype)
+            spatial_emb = self.spatial_encoder(spatial)
+            features = torch.cat([features, spatial_emb], dim=1)
         lineage_logits = self.lineage_head(features)
         subtype_logits = {
             name: head(features)
@@ -58,4 +84,5 @@ class HierarchicalMobileNetV2(nn.Module):
         return {
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
+            "aux_immune_stromal": self.aux_immune_stromal_head(features),
         }

@@ -36,7 +36,8 @@ def _classification_loss(logits, targets, weight=None, label_smoothing=0.0, foca
 
 def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
-                               label_smoothing=0.0, focal_gamma=0.0):
+                               label_smoothing=0.0, focal_gamma=0.0,
+                               aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0):
     # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
     if lineage_weights is not None:
         lw = torch.tensor(lineage_weights, dtype=torch.float32, device=outputs["lineage"].device)
@@ -84,7 +85,31 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
             focal_gamma=focal_gamma,
         )
 
-    return lineage_loss + subtype_weight * subtype_loss
+    total_loss = lineage_loss + subtype_weight * subtype_loss
+
+    # Auxiliary Immune-vs-Stromal binary head: trained with focal loss only on
+    # samples where GT lineage ∈ {Immune, Stromal}. Tumour samples are ignored
+    # (they are not the source of the misclassification problem we're fixing).
+    # Target: 0 = Immune, 1 = Stromal.
+    if aux_immune_stromal_weight > 0.0 and "aux_immune_stromal" in outputs:
+        immune_idx = config.LINEAGE_TO_INDEX["Immune"]
+        stromal_idx = config.LINEAGE_TO_INDEX["Stromal"]
+        is_imm = lineage_targets == immune_idx
+        is_str = lineage_targets == stromal_idx
+        mask = is_imm | is_str
+        if mask.sum() > 0:
+            aux_logits = outputs["aux_immune_stromal"][mask]
+            aux_target = is_str[mask].long()  # 0=Immune, 1=Stromal
+            aux_loss = _classification_loss(
+                aux_logits,
+                aux_target,
+                weight=None,
+                label_smoothing=0.0,
+                focal_gamma=aux_focal_gamma,
+            )
+            total_loss = total_loss + aux_immune_stromal_weight * aux_loss
+
+    return total_loss
 
 
 def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):
@@ -214,7 +239,8 @@ def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
 
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
-                label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0):
+                label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0,
+                aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0):
     print("Starting train_epoch...", flush=True)
     model.train()
     running_loss = 0.0
@@ -223,16 +249,21 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
     total = 0
     start_time = time.time()
 
-    for step, (images, lineage_targets, subtype_targets) in enumerate(loader, start=1):
+    for step, batch in enumerate(loader, start=1):
+        # Dataset returns (image, spatial, lineage, subtype) — 4-tuple format.
+        images, spatial, lineage_targets, subtype_targets = batch
         images = images.to(device)
+        spatial = spatial.to(device)
         lineage_targets = lineage_targets.to(device)
         subtype_targets = subtype_targets.to(device)
 
         optimizer.zero_grad()
-        outputs = model(images)
+        outputs = model(images, spatial=spatial)
         loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                           subtype_weight, lineage_weights, subtype_class_weights,
-                                          label_smoothing=label_smoothing, focal_gamma=focal_gamma)
+                                          label_smoothing=label_smoothing, focal_gamma=focal_gamma,
+                                          aux_immune_stromal_weight=aux_immune_stromal_weight,
+                                          aux_focal_gamma=aux_focal_gamma)
         loss.backward()
         if grad_clip_norm > 0.0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
@@ -266,7 +297,38 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
     return running_loss / len(loader.dataset)
 
 
-def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0):
+def _fuse_lineage_with_aux(lineage_logits, aux_logits, fusion_threshold: float):
+    """When the main lineage head is uncertain between Immune and Stromal,
+    defer to the auxiliary binary head.
+
+    fusion_threshold: |P(Immune) - P(Stromal)| < threshold triggers fusion.
+                      0.0 disables fusion.
+    Returns: tensor of predicted lineage indices (same shape as lineage_logits.argmax(-1)).
+    """
+    main_preds = lineage_logits.argmax(dim=1)
+    if fusion_threshold <= 0.0 or aux_logits is None:
+        return main_preds
+
+    main_probs = torch.softmax(lineage_logits, dim=1)
+    immune_idx = config.LINEAGE_TO_INDEX["Immune"]
+    stromal_idx = config.LINEAGE_TO_INDEX["Stromal"]
+
+    p_imm = main_probs[:, immune_idx]
+    p_str = main_probs[:, stromal_idx]
+    is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
+    uncertain = is_imm_or_str & ((p_imm - p_str).abs() < fusion_threshold)
+
+    if uncertain.sum() > 0:
+        aux_preds = aux_logits.argmax(dim=1)  # 0=Immune, 1=Stromal
+        aux_lineage = torch.where(aux_preds == 0,
+                                  torch.full_like(main_preds, immune_idx),
+                                  torch.full_like(main_preds, stromal_idx))
+        main_preds = torch.where(uncertain, aux_lineage, main_preds)
+    return main_preds
+
+
+def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0,
+               aux_fusion_threshold=0.0):
     print("Starting eval_epoch...", flush=True)
     model.eval()
     running_loss = 0.0
@@ -279,12 +341,14 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
     all_subtype_preds = []
 
     with torch.no_grad():
-        for step, (images, lineage_targets, subtype_targets) in enumerate(loader, start=1):
+        for step, batch in enumerate(loader, start=1):
+            images, spatial, lineage_targets, subtype_targets = batch
             images = images.to(device)
+            spatial = spatial.to(device)
             lineage_targets = lineage_targets.to(device)
             subtype_targets = subtype_targets.to(device)
 
-            outputs = model(images)
+            outputs = model(images, spatial=spatial)
             loss = _compute_hierarchical_loss(
                 outputs,
                 lineage_targets,
@@ -299,7 +363,12 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
             lineage_correct += batch_results["lineage_correct"]
             subtype_correct += batch_results["subtype_correct"]
 
-            lineage_preds = outputs["lineage"].argmax(dim=1)
+            # Fused lineage prediction (uses aux Immune-vs-Stromal head when main is uncertain).
+            lineage_preds = _fuse_lineage_with_aux(
+                outputs["lineage"],
+                outputs.get("aux_immune_stromal"),
+                aux_fusion_threshold,
+            )
             subtype_pred_list = []
             for i in range(images.size(0)):
                 head = f"lineage_{int(lineage_preds[i])}"
@@ -373,6 +442,9 @@ def train_model(
     best_lineage_weight=0.5,
     best_subtype_weight=0.5,
     best_minority_weight=0.3,
+    aux_immune_stromal_weight=0.0,
+    aux_focal_gamma=2.0,
+    aux_fusion_threshold=0.0,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -460,7 +532,9 @@ def train_model(
                                  subtype_class_weights=active_subtype_weights,
                                  label_smoothing=label_smoothing,
                                  focal_gamma=focal_gamma,
-                                 grad_clip_norm=grad_clip_norm)
+                                 grad_clip_norm=grad_clip_norm,
+                                 aux_immune_stromal_weight=aux_immune_stromal_weight,
+                                 aux_focal_gamma=aux_focal_gamma)
         val_metrics = eval_epoch(
             model,
             val_loader,
@@ -468,6 +542,7 @@ def train_model(
             subtype_counts,
             label_smoothing=label_smoothing,
             focal_gamma=focal_gamma,
+            aux_fusion_threshold=aux_fusion_threshold,
         )
         elapsed = time.time() - start_time
 
