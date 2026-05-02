@@ -30,7 +30,11 @@ from models import create_model
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
-    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint.")
+    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet", "foundation"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint. Pass 'foundation' explicitly together with --foundation-name and --foundation-checkpoint.")
+    parser.add_argument("--foundation-name", choices=["uni", "phikon"], default=None,
+                        help="Required when --model foundation. Which pathology SSL encoder was used.")
+    parser.add_argument("--foundation-checkpoint", type=str, default=None,
+                        help="Required when --model foundation. Path to encoder weights (file for UNI, directory for Phikon).")
     parser.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
@@ -87,11 +91,30 @@ def _infer_model_from_state_dict(state_dict):
     if not isinstance(state_dict, dict):
         return "resnet"
     keys = state_dict.keys()
+    # Phikon (HuggingFace AutoModel wrapped via _PhikonWrap.self.hf)
+    if any(k.startswith("backbone.hf.") for k in keys):
+        return "foundation"
+    # UNI / other timm-based foundation backbones — they use cls_token (no underscore variant differs)
+    if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
+        return "foundation"
+    # torchvision vit_b_16
     if any(k.startswith("backbone.class_token") or k.startswith("backbone.encoder") for k in keys):
         return "vit"
     if any(k.startswith("backbone.features.") for k in keys):
         return "mobilenet"
     return "resnet"
+
+
+def _infer_foundation_name_from_state_dict(state_dict):
+    """Heuristic: foundation/Phikon has 'backbone.hf.' prefix; UNI uses raw timm keys."""
+    if not isinstance(state_dict, dict):
+        return None
+    keys = state_dict.keys()
+    if any(k.startswith("backbone.hf.") for k in keys):
+        return "phikon"
+    if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
+        return "uni"
+    return None
 
 
 def _infer_head_from_state_dict(state_dict):
@@ -302,6 +325,7 @@ def main():
 
     inferred_model = _infer_model_from_state_dict(state_dict)
     inferred_head = _infer_head_from_state_dict(state_dict)
+    inferred_foundation_name = _infer_foundation_name_from_state_dict(state_dict)
 
     # Detect what spatial/shape features the checkpoint was trained with.
     # The spatial_encoder's input dim is the SUM of (5 if spatial) + (7 if shape).
@@ -342,8 +366,25 @@ def main():
         )
         resolved_head = inferred_head
 
+    # Resolve foundation-specific args (only relevant when resolved_model == "foundation").
+    resolved_foundation_name = args.foundation_name or inferred_foundation_name
+    resolved_foundation_checkpoint = args.foundation_checkpoint
+    if resolved_model == "foundation":
+        if resolved_foundation_name is None:
+            raise ValueError(
+                "Could not infer foundation backbone from checkpoint. "
+                "Pass --foundation-name {uni|phikon} explicitly."
+            )
+        if resolved_foundation_checkpoint is None:
+            raise ValueError(
+                "--foundation-checkpoint is required when --model foundation. "
+                "Use the same path you used for training (e.g. ./pretrained/phikon for Phikon, "
+                "./pretrained/uni/pytorch_model.bin for UNI)."
+            )
+
     print(
         f"Starting evaluation: model={resolved_model}, head={resolved_head}, "
+        f"foundation={resolved_foundation_name if resolved_model == 'foundation' else 'n/a'}, "
         f"weights={args.weights}, batch_size={args.batch_size}, cam_count={args.cam_count}, split_mode={args.split_mode}",
         flush=True,
     )
@@ -392,6 +433,9 @@ def main():
         subtype_counts=subtype_counts,
         mlp_head=(resolved_head == "mlp"),
         spatial_dim=spatial_dim_for_model,
+        foundation_name=resolved_foundation_name if resolved_model == "foundation" else None,
+        foundation_checkpoint=resolved_foundation_checkpoint if resolved_model == "foundation" else None,
+        foundation_freeze=True,  # eval always uses frozen backbone (matches typical training)
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)

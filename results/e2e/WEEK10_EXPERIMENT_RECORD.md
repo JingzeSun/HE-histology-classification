@@ -1270,20 +1270,25 @@ F2 vs F1 attribution:
 
 ## Section 50. Plan G — Foundation Model Backbone Fallback
 
-**Run only if F2 fails to push Mac2 lineage_recall above 0.55 OR Mac2 F1 above 0.08.**
+**Revised after F2 results (Section 52).** F2 underperformed F1 — shape features systematically biased the ImageNet ViT toward "elongated → Stromal" predictions, hurting borderline Immune classes (Mac2/Mac1/B_Cells). Therefore G is built on **F1's configuration, NOT F2's**: shape features are dropped.
 
-The interpretation in that case: ImageNet-pretrained ViT-B does not produce a feature space that separates Mac2 from Stromal cells, regardless of spatial / shape / aux additions. We need a backbone trained on H&E.
+**Run only if Mac2 F1 ceiling at F1 (0.0603) is not deemed acceptable.** The hypothesis: ImageNet-pretrained ViT-B's feature space cannot cleanly separate Mac2 from Stromal cells — we need a backbone trained on H&E.
 
 ### Setup (autodl server, RTX PRO 6000)
 
 ```bash
 # Pre-flight: install + auth
 pip install -U timm
-hf auth login   # paste token from https://huggingface.co/settings/tokens
+# Note: huggingface-cli is deprecated; use the new `hf` CLI instead.
+# If hf auth login hangs at "Add token as git credential? [y/N]" on autodl
+# (no keyring helper installed), bypass with the cache-file approach:
+mkdir -p ~/.cache/huggingface
+printf "hf_xxxxxxxxxxxxxxxxxxxxxxxx" > ~/.cache/huggingface/token
+chmod 600 ~/.cache/huggingface/token
 
-# If HF endpoint is unreachable from server:
-#   export HF_ENDPOINT=https://hf-mirror.com
-#   # or:  source /etc/network_turbo
+# China network: set the mirror BEFORE downloading (do not combine with /etc/network_turbo)
+export HF_ENDPOINT=https://hf-mirror.com
+echo 'export HF_ENDPOINT=https://hf-mirror.com' >> ~/.bashrc
 
 # UNI requires gated access approval via browser:
 #   https://huggingface.co/MahmoodLab/UNI → Agree and access repository
@@ -1293,7 +1298,9 @@ hf download MahmoodLab/UNI --local-dir ./pretrained/uni
 hf download owkin/phikon --local-dir ./pretrained/phikon
 ```
 
-### Command — frozen UNI backbone, F2's full configuration on top
+### Command — frozen UNI backbone on **F1's configuration** (no shape features)
+
+The ONLY changes vs F1 are: (a) backbone swap (vit → foundation/uni), (b) lr 2.83e-4 → 2e-3 because the backbone is frozen. Everything else is identical to the proven F1 setup.
 
 ```bash
 python3 baseline/run_train.py \
@@ -1303,27 +1310,39 @@ python3 baseline/run_train.py \
   --lr 2e-3 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
   --split-mode spatial --metadata-dir Data/metadata_code \
   --checkpoint-dir saved_models/e2e/vit_uni_G \
-  --output saved_models/e2e/vit_uni_G/final_model.pt \
+  --output saved_models/e2e/vit_phikon_G/final_model.pt \
   --best-criterion minority_f1 --best-minority-weight 0.5 \
   --weight-prolif-invasive-tumor 5.0 \
   --weight-macrophages-2 5.5 \
   --weight-perivascular-like 2.5 \
   --immune-weight 1.3 \
   --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
-  --use-spatial-features --use-shape-features \
+  --use-spatial-features \
   --aux-immune-stromal-weight 0.5 --aux-focal-gamma 2.0 --aux-fusion-threshold 0.15 \
   --stain-aug --no-elastic-transform \
   --subtype-balanced-sampling targeted \
-  --sampler-boost-mac2 1.2
+  --sampler-boost-mac2 1.2 \
+  --sampler-boost-prolif 1.0 \
+  --sampler-boost-periv 1.0 \
+  --sampler-boost-b-cells 1.0 \
+  --sampler-boost-endothelial 1.0 \
+  --sampler-boost-macrophages1 1.0
 ```
 
-Note `lr=2e-3` (10× higher) because the backbone is frozen — only projection + heads + spatial encoder train. With UNI's 1024-dim CLS embedding, the head input is 1024 + 32 = 1056 dim.
+If UNI gated access is denied, swap `--foundation-name uni --foundation-checkpoint ./pretrained/uni/pytorch_model.bin` for `--foundation-name phikon --foundation-checkpoint ./pretrained/phikon`. Phikon's CLS embedding is 768-dim instead of UNI's 1024-dim; head input becomes 768+32=800 dim. No other change needed.
+
+Notes:
+- `lr=2e-3` (≈ 10× F1's 2.83e-4) because backbone is frozen. Only projection + heads + spatial encoder train.
+- With UNI's 1024-dim CLS embedding, head input is 1024+32 = 1056 dim. Phikon: 768+32 = 800 dim.
+- Shape features are deliberately OFF. F2 demonstrated shape features hurt Mac2 with ImageNet ViT. Whether they help with UNI's H&E-pretrained features is an open question — to keep G a clean ablation (one variable: backbone), we don't add them here. If G succeeds, a follow-up G+shape can test that.
 
 ### Decision rule for G
 
-If G achieves **Mac2 F1 ≥ 0.10** AND **hierarchical_accuracy ≥ 0.55**: G is the deployment model.
-
-If G also fails: the project's structural limit on Mac2 has been reached. Falls back to **inference-time threshold calibration** on the best of {F2, G} as the final mitigation.
+| G outcome | Interpretation |
+|---|---|
+| Mac2 F1 ≥ 0.10 AND hierarchical ≥ 0.55 | G is the deployment model |
+| Mac2 F1 0.05–0.10 with hierarchical ≥ 0.54 | UNI helped marginally; F1 still competitive — pick whichever has better lineage F1 |
+| Mac2 F1 < 0.05 | UNI doesn't fix Mac2 either → structural limit reached. Final fallback: inference-time threshold calibration on F1 |
 
 ---
 
@@ -1336,3 +1355,102 @@ If G also fails: the project's structural limit on Mac2 has been reached. Falls 
 | 3 | **G** | Replace ViT backbone with UNI/Phikon | Mac2 F1 ≥ 0.10 AND hierarchical ≥ 0.55 | Deployment candidate | Inference-time threshold calibration on best of {F2, G} |
 
 Each step changes ONE variable cluster and is interpretable in isolation. Failures attribute precisely.
+
+---
+
+## Section 51. Experiment F1 Result — InvT Fully Recovered, Hard Gate Passed
+
+F1 ran with the Section 48 command (Prolif weight 7.0 → 5.0, deferred start 3 → 5, aux fusion threshold 0.20 → 0.15, no shape features). Result: **all three hard gates passed; F1 reaches v2_b64_defer's hierarchical accuracy while keeping E's lineage-level Mac2 gain.**
+
+### Aggregate metrics
+
+| Metric | v2_b64_defer (ref) | E | **vit_b128_F1** | F1 vs E | F1 vs defer |
+|---|---:|---:|---:|---:|---:|
+| Lineage macro F1 | 0.7024 | 0.7107 | **0.7064** | −0.43 pp | +0.40 pp |
+| Lineage balanced acc | 0.6960 | 0.7165 | 0.7075 | −0.90 pp | +1.15 pp |
+| Lineage top-2 acc | 0.9470 | 0.9444 | 0.9454 | +0.10 pp | −0.16 pp |
+| Subtype macro F1 | 0.3057 | 0.2947 | **0.3065** | +1.18 pp | +0.08 pp |
+| lineage_acc | 0.7303 | 0.7327 | 0.7336 | +0.09 pp | +0.33 pp |
+| **subtype_acc** | 0.5867 | 0.5108 | **0.5900** | **+7.92 pp** | +0.33 pp |
+| **hierarchical_accuracy** | **0.5447** | 0.4670 | **0.5440** | **+7.70 pp** | −0.07 pp |
+
+### Hard-gate result
+
+| Condition | Target | F1 result | Pass? |
+|---|---|---:|:---:|
+| Invasive_Tumor F1 | ≥ 0.65 | **0.7449** | ✓ |
+| Hierarchical accuracy | ≥ 0.530 | **0.5440** | ✓ |
+| Lineage macro F1 | ≥ 0.700 | **0.7064** | ✓ |
+
+**All passed → F1 unlocks F2 (Section 49).**
+
+### Per-class F1 highlights
+
+| Class | v2_b64_defer | E | **F1** | Note |
+|---|---:|---:|---:|---|
+| **Invasive_Tumor** | **0.7457** | 0.4942 | **0.7449** | Fully recovered (+25 pp vs E) |
+| Prolif | 0.1280 | 0.1810 | 0.1381 | Slight regression vs E (expected — weight reduced); still above v2_b64_defer |
+| CD8+_T_Cells | 0.1446 | 0.1515 | **0.2176** | Best in series |
+| **Mac2** | **0.0330** | 0.0393 | **0.0603** | **Best ever, almost 2× v2_b64_defer** without shape features |
+| Endothelial | 0.1020 | 0.0463 | **0.1234** | Aux fusion threshold fix recovered Endothelial |
+| Periv | 0.0240 | 0.0588 | **0.0622** | Best in series |
+| Stromal | 0.6417 | 0.6529 | 0.6681 | Best in series |
+| Myoepi_ACTA2+ | 0.3125 | 0.2367 | 0.1815 | Regressed (see "new concerns" below) |
+| Myoepi_KRT15+ | 0.2602 | 0.3314 | 0.2142 | Regressed (see below) |
+| Mac1 | 0.0878 | 0.1279 | 0.0800 | Mild regression vs both E and defer |
+
+### Lineage-level recall (F1 vs E vs Section 44 diagnostic)
+
+| Subtype | Section 44 (calibrated) | E | **F1** |
+|---|---:|---:|---:|
+| CD4+ Immune | 0.65 | 0.87 | **0.81** |
+| CD8+ Immune | 0.44 | 0.66 | 0.61 |
+| B_Cells Immune | 0.47 | 0.69 | 0.61 |
+| Mac1 Immune | 0.28 | 0.45 | 0.39 |
+| **Mac2 Immune** | **0.15** | **0.37** | **0.34** |
+| Endothelial Stromal | 0.66 | 0.52 | **0.52** |
+| **Myoepi_ACTA2+ → Tumour** | **0.42** | 0.41 | **0.63** ⚠️ |
+| **Myoepi_KRT15+ → Tumour** | **0.57** | 0.57 | **0.77** ⚠️ |
+
+The Immune-class lineage gains from E are largely preserved in F1 (Mac2 lineage_recall dropped only 3 pp from 0.37 → 0.34, still well above the v2_b64_defer baseline of 0.15).
+
+### New concerns introduced by F1
+
+#### Myoepithelial classes are now over-routed to Tumour
+
+ACTA2+ Tumour fraction: 0.42 (defer) → 0.41 (E) → **0.63** (F1)
+KRT15+ Tumour fraction: 0.57 (defer) → 0.57 (E) → **0.77** (F1)
+
+This is a **new failure mode** — both myoepithelial subtypes are now misclassified as Tumour at the lineage layer significantly more than before. Plausible cause: reducing Prolif's loss weight (7.0 → 5.0) made the Tumour subtype head more "tolerant" of cells that look epithelial, so the lineage head learned to route ambiguous Stromal-epithelial cells toward Tumour because the Tumour head accepts them. The aux Immune-vs-Stromal head doesn't address this — it only covers Immune vs Stromal.
+
+This was already partially present in v2_b64_defer (Section 44 showed KRT15+ at 0.57 → Tumour) but F1 worsened it.
+
+**Action**: not addressed in F2 (since F2 is purely additive — adds shape features). If F2 also shows this issue, a follow-up experiment H could add a parallel **Tumour-vs-Stromal** aux head to mirror the existing Immune-vs-Stromal one.
+
+#### Mac1 mildly regressed
+
+Mac1 F1: 0.0878 (defer) → 0.1279 (E) → 0.0800 (F1). The aggressive aux fusion in E was helping Mac1 (its lineage_recall went 0.28 → 0.45). F1's lower fusion threshold reduced this benefit (lineage_recall back to 0.39). Could be revisited later via aux_fusion_threshold tuning, but it's not a hard gate.
+
+### Decision: proceed to F2
+
+F1 passes the Section 48 decision gate cleanly. F2 (Section 49) is the next step — strictly additive (only adds `--use-shape-features`), with the same loss config that just proved to work.
+
+**Expected effect of F2 on top of F1:**
+- Mac2 lineage_recall should push from 0.34 → ≥ 0.55 (shape features directly target eccentricity)
+- Mac2 F1 should push from 0.060 → ≥ 0.10
+- B_Cells F1 should benefit (B_Cells are highly circular)
+- InvT should remain ≈ 0.74 (F1's loss-config fix carries over; shape features don't compete with InvT-vs-Prolif distinction)
+- Myoepi regression is unlikely to be helped by F2 (not a shape-driven failure)
+
+If F2 succeeds it becomes the deployment candidate. If F2 fails to push Mac2 above 0.08 → Plan G (UNI foundation).
+
+---
+
+## Run order summary (after F1 success)
+
+| Order | Experiment | Status | Outcome |
+|---|---|---|---|
+| 1 | F1 (loss config + fusion calibration) | **DONE** | ✓ All 3 hard gates passed; InvT recovered; Mac2 F1 = 0.060 |
+| 2 | **F2 (F1 + shape features)** | **NEXT** | Expected: Mac2 lineage_recall ≥ 0.55, F1 ≥ 0.10 |
+| 3 | G (foundation backbone) | conditional | Run only if F2's Mac2 F1 < 0.08 |
+| 4 | H (Tumour-vs-Stromal aux head) | conditional | Run only if Myoepi → Tumour misrouting persists in F2 |
