@@ -630,19 +630,40 @@ Strategic shift:
 
 ### Pre-flight diagnostic — must run BEFORE Experiment E
 
-Re-evaluate `vit_v2_b64_defer` with the upgraded `run_evaluation.py` to quantify the lineage-level Mac2 problem:
+**No retraining required.** The new `run_evaluation.py` loads any existing checkpoint via backward-compatible weight loading:
+
+- Old checkpoints (no `aux_immune_stromal_head` / `spatial_encoder` keys) → those parts get random init and are skipped at inference (since default `--aux-fusion-threshold=0` and the dataset returns zero spatial features when the model has no spatial encoder).
+- The lineage diagnostic uses only the **main lineage head's predictions**, which are identical to before.
+
+Re-evaluate `vit_v2_b64_defer` (and any other prior model) with the upgraded script to quantify lineage-level Mac2 misclassification:
 
 ```bash
+# Re-eval on the current best model — produces lineage_breakdown_*.png
 python3 baseline/run_evaluation.py \
   --weights saved_models/e2e/vit_v2_b64_defer/best_checkpoint.pt \
   --save-dir results/e2e/vit_v2_b64_defer
+
+# Optionally compare with vit_v2_b64_calibrated and vit_v2_b64_aug to see if
+# minority_f1 / aug experiments shifted lineage behaviour
+python3 baseline/run_evaluation.py \
+  --weights saved_models/e2e/vit_v2_b64_calibrated/best_checkpoint.pt \
+  --save-dir results/e2e/vit_v2_b64_calibrated
+
+python3 baseline/run_evaluation.py \
+  --weights saved_models/e2e/vit_v2_b64_aug/best_checkpoint.pt \
+  --save-dir results/e2e/vit_v2_b64_aug
 ```
 
-This produces three new files: `lineage_breakdown_{tumour,immune,stromal}.png` and per-subtype recall lines in `evaluation_summary.txt`. The expected confirmation:
+Each run produces three new files: `lineage_breakdown_{tumour,immune,stromal}.png` and per-subtype recall lines in `evaluation_summary.txt`. Expected confirmation of the hypothesis:
 - Mac2: lineage_recall < 0.30 with predicted_dist[Stromal] > 0.50
 - Mac1: predicted_dist[Stromal] > 0.30
 
 If those numbers hold, Experiment E's design is justified. If Mac2 lineage recall is already > 0.60, the problem is at the subtype layer and a different fix is needed.
+
+**Backward-compat loader behaviour** (added in `run_evaluation.py`):
+- `strict=True` load is attempted first.
+- On failure, falls back to `strict=False` but only tolerates known optional keys (`aux_immune_stromal_head.*`, `spatial_encoder.*`). Any other missing/unexpected key still raises.
+- Prints a one-line `NOTE:` indicating which optional parts were re-initialised.
 
 ### Experiment E — The full stack
 
@@ -744,7 +765,11 @@ Note: lr is 10× higher (2e-3 vs 2e-4) because backbone is frozen — only heads
 
 ### Run order
 
-1. **Pre-flight diagnostic** (re-eval v2_b64_defer with upgraded run_evaluation) — 5 minutes
-2. **Experiment E** — main run, ~6 hours on 4070 laptop
-3. If E passes → ablations E_no_aux / E_no_spatial / E_no_aug_changes
-4. If E fails → Plan B (UNI foundation model)
+| Step | What to run | Retrain? | Time | Purpose |
+|---|---|---|---|---|
+| 1 | Pre-flight: re-eval v2_b64_defer (and optionally v2_b64_calibrated, v2_b64_aug) | **No** — uses existing checkpoints via backward-compat loader | ~5 min each | Quantify Mac2 lineage misclassification; confirm hypothesis |
+| 2 | Experiment E (the full stack) | **Yes** — single new training run | ~6 hours on 4070 laptop | Main attempt to break the Mac2 collapse structurally |
+| 3 | (Only if E passes) Ablations: E_no_aux / E_no_spatial / E_no_aug_changes | Yes — three runs | ~18 hours total | Attribute the gain to specific components |
+| 4 | (Only if E fails) Plan B: UNI foundation model | Yes — one run | ~2 hours (frozen backbone) | Fallback: replace ImageNet ViT with pathology SSL encoder |
+
+**Key clarification**: Step 1 (diagnostic) is just running the upgraded `run_evaluation.py` on existing checkpoints. The added `aux_immune_stromal_head` does not exist in older checkpoints, but the loader auto-initialises it randomly and the inference path does not use it (default `--aux-fusion-threshold=0`). Lineage prediction is unchanged — the diagnostic is just a new analysis of existing predictions.
