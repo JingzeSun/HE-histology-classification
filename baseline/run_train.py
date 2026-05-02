@@ -91,6 +91,11 @@ def parse_args():
                         help="Enable spatial neighbor features (5-dim per cell from cbr.csv): "
                              "local density, kNN distances, neighborhood eccentricity. "
                              "Designed to capture Immune-clustering vs Stromal-elongation context.")
+    parser.add_argument("--use-shape-features", action="store_true",
+                        help="Enable per-cell morphology features (7-dim from cbr.csv vertices): "
+                             "area, perimeter, circularity, eccentricity, major/minor axis, aspect ratio. "
+                             "Direct signal for distinguishing round Immune nuclei from elongated Stromal nuclei. "
+                             "Can be combined with --use-spatial-features (concatenated).")
     parser.add_argument("--aux-immune-stromal-weight", type=float, default=0.0,
                         help="Weight for the auxiliary Immune-vs-Stromal binary head loss. "
                              "0 disables this head entirely. Recommended: 0.3-0.5. "
@@ -203,6 +208,7 @@ def _build_loaders_from_args(args):
         augment=not args.no_augment,
         extra_aug=not args.no_extra_aug,
         use_spatial_features=args.use_spatial_features,
+        use_shape_features=args.use_shape_features,
         subset_fraction=args.subset,
         split_mode=args.split_mode,
         split_options={
@@ -270,8 +276,11 @@ def main():
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
 
-    from spatial_features import SPATIAL_FEATURE_DIM
-    spatial_dim = SPATIAL_FEATURE_DIM if args.use_spatial_features else 0
+    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    spatial_dim = (
+        (SPATIAL_FEATURE_DIM if args.use_spatial_features else 0)
+        + (SHAPE_FEATURE_DIM if args.use_shape_features else 0)
+    )
     model = create_model(
         args.model,
         num_lineages=len(lineages),

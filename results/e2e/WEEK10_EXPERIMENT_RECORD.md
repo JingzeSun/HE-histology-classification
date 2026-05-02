@@ -680,14 +680,16 @@ If those numbers hold, Experiment E's design is justified. If Mac2 lineage recal
 | Stronger minority criterion | `--best-criterion minority_f1 --best-minority-weight 0.5` | Penalise checkpoints where Prolif or Mac2 collapse |
 | Increased Immune weight | `--immune-weight 1.3` | Mild push at lineage head for Immune confidence |
 
+**Sampler parameters revised after Experiment D failure** (see Section 45 below for D's analysis). The original plan used uniform 1.3× boosts, which compounded with the 7.0 Prolif loss weight to give an effective gradient ratio of 9.1× — strong enough to crash Invasive_Tumor F1 from 0.746 → 0.462 (−28 pp). Revised plan: drop the Prolif boost entirely (avoid compound), keep only a small Mac2 boost, drop boosts on classes that didn't recover in D (Periv, B_Cells, Endo, Mac1). The lineage fix is delegated to the aux Immune-vs-Stromal head.
+
 ```bash
 python3 baseline/run_train.py \
   --model vit --head linear \
-  --epochs 30 --batch-size 64 \
-  --lr 2e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --epochs 30 --batch-size 128 \
+  --lr 2.83e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
   --split-mode spatial --metadata-dir Data/metadata_code \
-  --checkpoint-dir saved_models/e2e/vit_b64_E \
-  --output saved_models/e2e/vit_b64_E/final_model.pt \
+  --checkpoint-dir saved_models/e2e/vit_b128_E \
+  --output saved_models/e2e/vit_b128_E/final_model.pt \
   --best-criterion minority_f1 --best-minority-weight 0.5 \
   --weight-prolif-invasive-tumor 7.0 \
   --weight-macrophages-2 5.5 \
@@ -701,15 +703,33 @@ python3 baseline/run_train.py \
   --stain-aug \
   --no-elastic-transform \
   --subtype-balanced-sampling targeted \
-  --sampler-boost-mac2 1.3 \
-  --sampler-boost-prolif 1.3 \
-  --sampler-boost-periv 1.5 \
-  --sampler-boost-b-cells 1.2 \
-  --sampler-boost-endothelial 1.2 \
-  --sampler-boost-macrophages1 1.2
+  --sampler-boost-mac2 1.2 \
+  --sampler-boost-prolif 1.0 \
+  --sampler-boost-periv 1.0 \
+  --sampler-boost-b-cells 1.0 \
+  --sampler-boost-endothelial 1.0 \
+  --sampler-boost-macrophages1 1.0
 ```
 
-Note: GaussianBlur is kept (it simulates microscope defocus, doesn't harm shape). Only Elastic is dropped.
+**Notes on batch_size choice (b128 vs prior b64)**:
+- The previous b128 experiments (v2_b128_defer, v2_v128_same_weights) failed because of miscalibrated `--weight-*` values, NOT because of batch size itself (see Section 27/29 analysis).
+- Under the new architecture, the failure mode is mitigated:
+  - Sampler is now minimal (only Mac2 1.2×) — no longer relies on aggressive boosts that compound with loss weights.
+  - Aux Immune-vs-Stromal head provides independent supervision; not dependent on subtype loss weight calibration. **This is now the primary lineage-fix mechanism.**
+  - At b128, the aux head sees ~90 {Immune, Stromal} samples per batch (vs ~45 at b64), doubling its training stability.
+  - At b128, Mac2 appears 1.26 × 2 = 2.52/batch (vs 0.78 at b64 with same boost) — frequency problem largely resolved by batch size alone.
+- LR is scaled by √(128/64) ≈ 1.41×: `2e-4 → 2.83e-4` (sqrt rule for AdamW; full linear scaling 4e-4 is too aggressive for transformer fine-tuning).
+- If GPU memory is tight, fall back to `--batch-size 96 --lr 2.45e-4`.
+- GaussianBlur is kept (it simulates microscope defocus, doesn't harm shape). Only Elastic is dropped.
+
+**Why these specific sampler boosts**:
+
+| Class | Boost | Rationale |
+|---|---:|---|
+| Mac2 | 1.2 | Tiny class (n=286), still benefits from extra frequency. Compounds with weight 5.5 = 6.6× effective — well below the 9.1× that crashed InvT in D. |
+| Prolif | **1.0 (off)** | weight=7.0 alone is already strong; ANY additional sampler boost in D destroyed InvT. Sampler off here. |
+| Periv | **1.0 (off)** | D showed Periv collapsed even at 1.5× boost — sampler isn't the right tool for it. Defer to aux head + lineage fix. |
+| B_Cells, Endo, Mac1 | **1.0 (off)** | D showed boosting these caused dominant-class regression with no Mac2 benefit. Aux head is more efficient supervision. |
 
 ### Acceptance gate
 
@@ -740,10 +760,15 @@ If Experiment E still does not break Mac2 collapse, the bottleneck is feature qu
 
 ```bash
 # 1. Download UNI weights (requires HF gated access approval)
-huggingface-cli login
-huggingface-cli download MahmoodLab/UNI \
-  --local-dir ./pretrained/uni \
-  --local-dir-use-symlinks False
+#    Note: huggingface-cli is deprecated; use the new `hf` CLI instead.
+pip install -U timm
+hf auth login   # paste token from https://huggingface.co/settings/tokens
+# Then approve gated access at https://huggingface.co/MahmoodLab/UNI in a browser.
+hf download MahmoodLab/UNI --local-dir ./pretrained/uni
+
+# If HF endpoint is unreachable from your server (e.g. autodl in China):
+#   export HF_ENDPOINT=https://hf-mirror.com
+#   # or:  source /etc/network_turbo
 
 # 2. Run with frozen UNI backbone (linear-probe-style; very fast since backbone has no gradient)
 python3 baseline/run_train.py \
@@ -773,3 +798,541 @@ Note: lr is 10× higher (2e-3 vs 2e-4) because backbone is frozen — only heads
 | 4 | (Only if E fails) Plan B: UNI foundation model | Yes — one run | ~2 hours (frozen backbone) | Fallback: replace ImageNet ViT with pathology SSL encoder |
 
 **Key clarification**: Step 1 (diagnostic) is just running the upgraded `run_evaluation.py` on existing checkpoints. The added `aux_immune_stromal_head` does not exist in older checkpoints, but the loader auto-initialises it randomly and the inference path does not use it (default `--aux-fusion-threshold=0`). Lineage prediction is unchanged — the diagnostic is just a new analysis of existing predictions.
+
+---
+
+## Section 44. Pre-flight Diagnostic Result — Lineage-level Mac2 collapse confirmed
+
+> **Note on model identity**: The diagnostic was run with `--weights saved_models/e2e/vit_v2_b64_calibrated/best_checkpoint.pt` (saved into the `vit_v2_b64_defer/` results folder by save-dir mismatch). The numbers below match `v2_b64_calibrated`'s aggregate metrics exactly (lineage macro F1 = 0.6903, hierarchical = 0.5094). Both v2_b64_defer and v2_b64_calibrated share the same architecture and training regime, so the lineage-level failure pattern is structural and present in both.
+
+### Lineage-level recall per ground-truth subtype
+
+For each GT subtype, we measure the fraction of its samples assigned to each predicted lineage (Tumour / Immune / Stromal). The "recall" column is the fraction predicted as the **correct** lineage.
+
+| GT Lineage | GT Subtype | Support | Recall (correct lineage) | → Tumour | → Immune | → Stromal |
+|---|---|---:|---:|---:|---:|---:|
+| Tumour | Invasive_Tumor | 5769 | **0.937** | 0.94 | 0.01 | 0.05 |
+| Tumour | Prolif_Invasive_Tumor | 656 | **0.950** | 0.95 | 0.00 | 0.05 |
+| Tumour | DCIS_1 | 2500 | 0.789 | 0.79 | 0.01 | 0.20 |
+| Tumour | DCIS_2 | 2772 | 0.855 | 0.86 | 0.00 | 0.14 |
+| Immune | CD4+_T_Cells | 1453 | 0.651 | 0.07 | 0.65 | **0.28** |
+| Immune | CD8+_T_Cells | 1249 | **0.440** | 0.15 | 0.44 | **0.41** |
+| Immune | B_Cells | 927 | **0.466** | 0.05 | 0.47 | **0.48** |
+| Immune | Macrophages_1 | 1910 | **0.282** | 0.27 | 0.28 | **0.45** |
+| Immune | **Macrophages_2** | **286** | **0.147** | 0.04 | 0.15 | **0.81** |
+| Stromal | Endothelial | 1712 | 0.659 | 0.22 | 0.12 | 0.66 |
+| Stromal | Myoepi_ACTA2+ | 1340 | 0.565 | 0.42 | 0.02 | 0.56 |
+| Stromal | **Myoepi_KRT15+** | 475 | **0.417** | **0.57** | 0.01 | 0.42 |
+| Stromal | Perivascular-Like | 151 | 0.556 | 0.25 | 0.20 | 0.56 |
+| Stromal | Stromal | 8120 | 0.790 | 0.13 | 0.08 | 0.79 |
+
+### Hypothesis confirmed: systematic Immune → Stromal lineage misclassification
+
+**Macrophages_2** is the worst case but the pattern is broader:
+
+| Subtype | Immune recall | % misclassified to Stromal | Severity |
+|---|---:|---:|---|
+| Macrophages_2 | 0.15 | **0.81** | Catastrophic |
+| Macrophages_1 | 0.28 | 0.45 | Severe |
+| B_Cells | 0.47 | 0.48 | Coin-flip |
+| CD8+_T_Cells | 0.44 | 0.41 | Borderline |
+| CD4+_T_Cells | 0.65 | 0.28 | Mild |
+
+**Implication for v2_b64_defer's Mac2 F1 = 0.033**: only ~43 / 286 Mac2 samples (15%) reach the correct Immune subtype head at all. The other ~243 are routed to Stromal head where they MUST be misclassified. Even if the Immune subtype head were 100% accurate on the 43 it sees, the maximum achievable Mac2 F1 would still be capped at recall ≤ 0.15 — no amount of subtype-level loss reweighting can fix this.
+
+**This validates the entire premise of Experiment E.** The aux Immune-vs-Stromal head + spatial features are aimed exactly at the lineage layer where the failure originates.
+
+### Bonus finding: Stromal/Tumour confusion (separate problem)
+
+**Myoepi_KRT15+** has its OWN lineage problem in the opposite direction: 57% predicted as Tumour, only 42% as Stromal. KRT15+ myoepithelial cells share nuclear morphology with epithelial tumour cells. The current Experiment E does not address this (the aux head only covers Immune-vs-Stromal). If E succeeds, a follow-up could add a parallel **Tumour-vs-Stromal** aux head with the same architectural pattern.
+
+### Why the aux head will work (quantitative argument)
+
+Aux head training data = Immune ∪ Stromal samples:
+
+| Source | Train samples (approx) | Notes |
+|---|---:|---|
+| Immune total | 5825 | CD4 + CD8 + B + Mac1 + Mac2 |
+| Stromal total | 11798 | Endothelial + Myoepi×2 + Periv + Stromal |
+| **Aux head total** | **17623** | Tumour samples ignored |
+
+Class balance Immune:Stromal ≈ 1:2. Focal loss (γ=2.0) automatically focuses gradient on the **hard examples**, which are precisely the Mac2/Mac1/B_Cells samples that get mis-routed to Stromal. No additional class weighting needed in the aux head — the focal mechanism plus the large training-set size for "hard" Immune samples (Mac1=1910, B_Cells=927) provides plenty of supervision.
+
+### Decision: proceed to Experiment E with current configuration
+
+No changes to the planned Experiment E command. The diagnostic confirms the design hypothesis and the aux head's training set is well-conditioned. Run it.
+
+---
+
+## Section 45. Update After Experiment D — Sampler Boosts Are Risky
+
+Experiment D was the targeted-sampler ablation: same as v2_b64_defer + minority_f1, but with `--subtype-balanced-sampling targeted` and uniform 1.3× boosts on the rare classes.
+
+### Results vs reference
+
+| Metric | v2_b64_defer | **vit_b64_D** | Δ |
+|---|---:|---:|---:|
+| Lineage macro F1 | 0.7024 | 0.6932 | −0.92 pp |
+| Lineage balanced acc | 0.6960 | 0.6874 | −0.86 pp |
+| Subtype macro F1 | 0.3057 | **0.2809** | **−2.48 pp** |
+| subtype_acc | 0.5867 | 0.5072 | **−7.95 pp** |
+| hierarchical_accuracy | **0.5447** | **0.4715** | **−7.32 pp** |
+
+**Failed all subtype-level gates.** Hierarchical accuracy dropped 7.3 pp. The single dominant cause: **Invasive_Tumor F1 collapsed from 0.746 → 0.462 (−28.4 pp)**.
+
+### Per-class F1
+
+| Class | v2_b64_defer | **vit_b64_D** | Δ |
+|---|---:|---:|---:|
+| Invasive_Tumor | **0.7457** | **0.4617** | **−28.4 pp** |
+| Prolif_Invasive_Tumor | 0.1280 | 0.1755 | +4.7 pp |
+| DCIS_1 | 0.6150 | 0.6210 | +0.6 pp |
+| DCIS_2 | 0.7222 | 0.7263 | +0.4 pp |
+| CD4+_T_Cells | 0.3866 | 0.3760 | −1.1 pp |
+| CD8+_T_Cells | 0.1446 | **0.0436** | **−10.1 pp** |
+| B_Cells | 0.0764 | 0.1134 | +3.7 pp |
+| Macrophages_1 | 0.0878 | 0.1510 | +6.3 pp |
+| Macrophages_2 | **0.0330** | **0.0222** | −1.1 pp (worse!) |
+| Endothelial | 0.1020 | 0.1313 | +2.9 pp |
+| Myoepi_ACTA2+ | 0.3125 | 0.2361 | −7.6 pp |
+| Myoepi_KRT15+ | 0.2602 | 0.2241 | −3.6 pp |
+| Perivascular-Like | 0.0240 | **0.0000** | **−2.4 pp (collapsed!)** |
+| Stromal | 0.6417 | 0.6500 | +0.8 pp |
+
+### Lineage-level breakdown vs Section 44 diagnostic
+
+The sampler **DID** improve the lineage head (the originally-targeted purpose):
+
+| Class | Section 44 Immune recall | **D** Immune recall | Improvement |
+|---|---:|---:|---:|
+| Mac2 | 0.15 | **0.22** | +7 pp |
+| Mac1 | 0.28 | **0.32** | +4 pp |
+| B_Cells | 0.47 | **0.53** | +6 pp |
+| CD8+ | 0.44 | **0.48** | +4 pp |
+
+So 1.3× sampler boost is **directionally correct** at the lineage layer. The failure was at the subtype layer.
+
+### Root cause — compound gradient amplification on Prolif
+
+| Source | Multiplier on Prolif gradient |
+|---|:---:|
+| Manual loss weight | × 7.0 |
+| Sampler boost | × 1.3 |
+| **Effective** | **× 9.1** |
+
+In v2_b64_defer, Prolif weight was 7.0 with no sampler — Invasive_Tumor F1 = 0.746 (sustainable). Adding 1.3× sampler pushed effective multiplier to 9.1× — Invasive_Tumor recall crashed from 0.80 → 0.34. The Tumour subtype head over-predicts Prolif/DCIS at InvT's expense.
+
+### Why Periv-Like collapsed despite 1.5× boost
+
+Periv has only 151 samples. Even at 1.5× sampler + 2.5 loss weight, it's still ~0.4/batch at b64 — below the gradient-stability threshold. The lineage_recall=0.52 also tells us **half the Periv samples don't even reach the Stromal subtype head**. Sampler is the wrong tool for sub-200-sample classes; the lineage fix (aux head) is needed first.
+
+### Implications for Experiment E
+
+1. **Drop Prolif sampler boost** (1.3 → 1.0). Compound with weight=7.0 is the failure mode.
+2. **Drop boosts on classes that didn't recover in D** (Periv 1.5→1.0, B_Cells/Endo/Mac1 1.2→1.0). These either didn't help or hurt.
+3. **Keep Mac2 boost** but reduce (1.3 → 1.2). Effective compound = 6.6× vs the 9.1× threshold.
+4. **Delegate the lineage fix to the aux head**, not the sampler. D proved the sampler can move the lineage head, but at unacceptable subtype cost. Aux head is independent supervision and won't compound with subtype weights.
+5. **At b128 the Mac2 frequency problem is partially resolved by batch size alone** (Mac2 ≈ 2.52/batch even with mild boost), reducing the need for aggressive sampling.
+
+The Experiment E command in Section 43 has been updated accordingly (Section 43, "Sampler parameters revised after Experiment D failure").
+
+---
+
+## Section 46. [SUPERSEDED] Original Experiment F — Naïve add of morphology features
+
+**Superseded by Sections 47–49.** When this section was written we expected E to pass the gate cleanly and F to be a strict additive ablation. E's actual result (Section 47) showed a major subtype-level regression (InvT −25 pp) that must be addressed before any further architectural addition makes sense. The revised plan is in Sections 48–50: first fix the subtype regression (F1), then add shape features (F2), then foundation backbone (G).
+
+The original command preserved here only as a historical reference; **do not run it**.
+
+### Motivation
+
+Section 44 confirmed the failure mode is "Immune cells whose nuclei look elongated like Stromal cells get routed to the Stromal head". The aux Immune-vs-Stromal head (Step 3) handles this via a parallel decision pathway, but it has to learn the visual distinction from scratch using the same image features as the main lineage head — features that already conflate the two classes.
+
+`cbr.csv` already contains **13 boundary vertices per cell** that we were previously only using to compute centroids for kNN. Those vertices encode the **exact polygon shape** of each cell. We can extract direct morphological features (area, perimeter, circularity, eccentricity, major/minor axis, aspect ratio) — the very features pathologists use to distinguish round Immune nuclei from elongated Stromal nuclei.
+
+### Why this is independent supervision
+
+These 7 features are computed from the boundary geometry, not from the H&E image pixels. They give the model a parallel "channel" of information that:
+
+1. Cannot be confused by H&E staining variability (pure shape, no color)
+2. Cannot be destroyed by augmentation (computed once, not per-augmentation)
+3. Directly encodes the eccentricity / circularity signal that separates the two lineages
+
+This complements the spatial-neighbor features (Step 2): spatial = "what's around the cell"; shape = "what is the cell".
+
+### Code change
+
+`spatial_features.py` now exposes `build_shape_feature_lookup()` and `SHAPE_FEATURE_DIM=7`. When `--use-shape-features` is set:
+- Dataset returns concatenated `[neighbor (5) + shape (7)] = 12-dim` per-sample feature
+- Model's `spatial_dim=12`, spatial_encoder maps `12 → 32`
+- Other architecture unchanged
+
+`run_evaluation.py` auto-detects the encoder's input dim (5/7/12) from any saved checkpoint, so old E checkpoints (spatial_dim=5) still load and evaluate correctly.
+
+### Experiment F command — only difference vs E is `--use-shape-features`
+
+Run F **after Experiment E completes**, on top of the same configuration so the only changing variable is the addition of morphology features.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 128 \
+  --lr 2.83e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_b128_F \
+  --output saved_models/e2e/vit_b128_F/final_model.pt \
+  --best-criterion minority_f1 --best-minority-weight 0.5 \
+  --weight-prolif-invasive-tumor 7.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --immune-weight 1.3 \
+  --deferred-reweight-start 3 --deferred-reweight-ramp-epochs 3 \
+  --use-spatial-features \
+  --use-shape-features \
+  --aux-immune-stromal-weight 0.5 \
+  --aux-focal-gamma 2.0 \
+  --aux-fusion-threshold 0.20 \
+  --stain-aug \
+  --no-elastic-transform \
+  --subtype-balanced-sampling targeted \
+  --sampler-boost-mac2 1.2 \
+  --sampler-boost-prolif 1.0 \
+  --sampler-boost-periv 1.0 \
+  --sampler-boost-b-cells 1.0 \
+  --sampler-boost-endothelial 1.0 \
+  --sampler-boost-macrophages1 1.0
+```
+
+### Acceptance gate
+
+The shape features are a **direct attack on the eccentricity confusion**, so the gate is more aggressive on Mac2:
+
+| Condition | Target | Rationale |
+|---|---|---|
+| Mac2 lineage_recall | > 0.65 | Strong target — shape directly distinguishes round vs elongated |
+| Mac2 F1 | > 0.10 | 3× v2_b64_defer (0.033) |
+| Mac1 lineage_recall | > 0.55 | Mac1 morphology is also predominantly round |
+| B_Cells F1 | > 0.15 | B_Cells are highly circular — should benefit most |
+| Lineage macro F1 | >= 0.715 | Improve on v2_b64_defer (0.7024) |
+| Subtype macro F1 | >= 0.32 | Improve on v2_b64_defer (0.306) |
+| Hierarchical accuracy | >= 0.555 | Improve on v2_b64_defer (0.5447) |
+
+### Run order (updated)
+
+| Step | What | When to run |
+|---|---|---|
+| 1 | Pre-flight diagnostic on v2_b64_defer | Done (Section 44) |
+| 2 | Experiment E (spatial neighbors only) | **Currently running** |
+| 3 | **Experiment F (E + shape features)** | After E completes; F is strictly additive — same hyperparameters, just adds `--use-shape-features` |
+| 4 | F vs E comparison: which one passes the gate? | Tells us whether the morphology signal is what the aux head needed |
+| 5 | If both fail → Plan B (UNI foundation) | Bottom card |
+
+### Why F should be expected to outperform E
+
+The aux Immune-vs-Stromal head in E learns to distinguish Immune from Stromal **only from the same backbone features the main lineage head already uses** — features that have failed to separate Mac2 from Stromal in every prior experiment. F gives the aux head a **fundamentally different signal** (cell geometry) that directly encodes the discriminative axis. The eccentricity feature alone should make Mac2 → Stromal misclassification much harder, because Mac2 nuclei are nearly circular (eccentricity ≈ 0.2-0.4) while Stromal nuclei are elongated (eccentricity ≈ 0.7-0.9).
+
+---
+
+## Section 47. Experiment E Results — Architecture Validated, Subtype Loss Mis-calibrated
+
+E ran to completion at b128 with the full Step 0-5 stack from Section 43. The result is split: **lineage-level metrics improved meaningfully, but Invasive_Tumor crashed −25 pp at the subtype layer, dragging hierarchical accuracy below baseline.**
+
+### Aggregate metrics
+
+| Metric | v2_b64_defer (ref) | **vit_b128_E** | Δ |
+|---|---:|---:|---:|
+| Lineage macro F1 | 0.7024 | **0.7107** | **+0.83 pp** ✓ |
+| Lineage balanced acc | 0.6960 | **0.7165** | **+2.05 pp** ✓ |
+| Lineage top-2 acc | 0.9470 | 0.9444 | −0.26 pp |
+| Subtype macro F1 | 0.3057 | 0.2947 | −1.10 pp |
+| lineage_acc | 0.7303 | 0.7327 | +0.24 pp |
+| **subtype_acc** | 0.5867 | **0.5108** | **−7.59 pp** ✗ |
+| **hierarchical_accuracy** | **0.5447** | **0.4670** | **−7.77 pp** ✗ |
+
+### Lineage-level recall (E vs Section 44 diagnostic) — **the architecture's primary win**
+
+| GT Subtype | Section 44 Immune recall | **vit_b128_E** Immune recall | Δ |
+|---|---:|---:|---:|
+| CD4+_T_Cells | 0.65 | **0.87** | **+22 pp** |
+| CD8+_T_Cells | 0.44 | **0.66** | **+22 pp** |
+| B_Cells | 0.47 | **0.69** | **+22 pp** |
+| Macrophages_1 | 0.28 | **0.45** | **+17 pp** |
+| **Macrophages_2** | **0.15** | **0.37** | **+22 pp** |
+
+All five Immune subtypes gained +17 to +22 pp lineage recall. **Mac2 → Stromal misclassification dropped from 81% to 59%.** This validates the aux Immune-vs-Stromal head + spatial neighbor features as the correct architectural intervention for the Section 44 hypothesis.
+
+### Per-class subtype F1
+
+| Class | v2_b64_defer | **vit_b128_E** | Δ |
+|---|---:|---:|---:|
+| **Invasive_Tumor** | **0.7457** | **0.4942** | **−25.15 pp** (catastrophic) |
+| Prolif_Invasive_Tumor | 0.1280 | 0.1810 | +5.30 pp |
+| DCIS_1 | 0.6150 | 0.6338 | +1.88 pp |
+| DCIS_2 | 0.7222 | 0.7070 | −1.52 pp |
+| CD4+_T_Cells | 0.3866 | 0.4066 | +2.00 pp |
+| CD8+_T_Cells | 0.1446 | 0.1515 | +0.69 pp |
+| B_Cells | 0.0764 | 0.0591 | −1.73 pp |
+| Macrophages_1 | 0.0878 | 0.1279 | +4.01 pp |
+| Macrophages_2 | 0.0330 | 0.0393 | +0.63 pp |
+| Endothelial | 0.1020 | 0.0463 | −5.57 pp |
+| Myoepi_ACTA2+ | 0.3125 | 0.2367 | −7.58 pp |
+| Myoepi_KRT15+ | 0.2602 | **0.3314** | +7.12 pp |
+| Perivascular-Like | 0.0240 | 0.0588 | +3.48 pp |
+| Stromal | 0.6417 | 0.6529 | +1.12 pp |
+
+### Two failure modes identified
+
+#### Failure mode 1 — Invasive_Tumor crash inside the Tumour subtype head (same as Experiment D)
+
+InvT lineage_recall = 0.92 (healthy), so the regression is purely **inside the Tumour head**. Tumour subtype recalls:
+
+| Tumour subtype | Recall in Tumour head |
+|---|---:|
+| Invasive_Tumor | **0.39** (crashed from ~0.80) |
+| Prolif | 0.61 (over-firing) |
+| DCIS_1 | 0.72 |
+| DCIS_2 | 0.71 |
+
+Same compound-pressure mechanism as D. Difference vs v2_b64_defer:
+- b128 instead of b64 → 2× samples per epoch → 2× gradient updates per epoch
+- `deferred_reweight_start=3` instead of `5` → 2 extra epochs of weighted training (28 epochs vs 26)
+- Combined effective Prolif gradient ≈ 2.15× v2_b64_defer's, even with the same `--weight-prolif-invasive-tumor 7.0`
+
+#### Failure mode 2 — Aux fusion over-routes some Stromal classes to Immune
+
+| Class | calibrated → Immune fraction | **vit_b128_E** → Immune fraction | Δ |
+|---|---:|---:|---:|
+| Endothelial | 0.12 | **0.27** | +15 pp (wrong direction) |
+| Perivascular-Like | 0.20 | **0.44** | +24 pp (wrong direction) |
+
+`--aux-fusion-threshold 0.20` is too generous. When the main head is uncertain between Immune and Stromal (∣P_imm − P_str∣ < 0.20), the aux head decides — but for borderline Endothelial and Perivascular cells, the aux head incorrectly routes them to Immune. Once routed there, the Immune subtype head has no Endothelial/Perivascular class and they must be misclassified.
+
+### Acceptance gate result
+
+| Condition | Target | E | Pass? |
+|---|---|---:|:---:|
+| Mac2 lineage_recall | > 0.50 | 0.37 | ✗ |
+| Mac2 F1 | > 0.05 | 0.039 | ✗ |
+| Prolif F1 | > 0.15 | **0.181** | ✓ |
+| Periv F1 | > 0.04 | **0.059** | ✓ |
+| Lineage macro F1 | ≥ 0.700 | **0.711** | ✓ |
+| Subtype macro F1 | ≥ 0.310 | 0.295 | ✗ |
+| Hierarchical accuracy | ≥ 0.545 | 0.467 | ✗ |
+| Invasive_Tumor F1 | ≥ 0.720 | 0.494 | ✗✗ |
+
+**3/8 gates passed.** All passed gates are at the lineage layer. All failed gates are at the subtype layer, driven by the InvT crash.
+
+### Interpretation
+
+E is a **partial success**: the design hypothesis (aux head + spatial features fix lineage-level Immune/Stromal confusion) is **fully validated**. But the b128 + early deferred + 7.0 Prolif weight combination is mis-calibrated for the new architecture's gradient dynamics, and the aux fusion threshold is too aggressive.
+
+The next experiment must isolate the loss-config fix from any further architectural addition; otherwise we cannot distinguish "loss config helped" from "shape features helped" if F's outcome is mixed.
+
+---
+
+## Section 48. Experiment F1 — Fix the subtype regression in isolation
+
+### Single variable cluster: subtype loss + aux fusion calibration
+
+F1 keeps **everything in E identical** except three parameters that target only the two failure modes from Section 47:
+
+| Parameter | E | **F1** | Why |
+|---|---|---|---|
+| `--weight-prolif-invasive-tumor` | 7.0 | **5.0** | The Tumour head's InvT recall=0.39 vs Prolif recall=0.61 in E is direct evidence of over-pressure on Prolif. Reducing to 5.0 brings effective compound (5.0 × 2.15) ≈ 10.75 down to roughly 1.5× v2_b64_defer's 7.0×1.0=7.0 — still pushing Prolif harder than the deployable baseline, but no longer pushing it past InvT. |
+| `--deferred-reweight-start` | 3 | **5** | Restore the v2_b64_defer setting. Two extra epochs at uniform weights stabilises the Tumour backbone before the 5.0 Prolif weight kicks in. |
+| `--aux-fusion-threshold` | 0.20 | **0.15** | E shows 0.20 redirects 44% of Periv and 27% of Endothelial to Immune (both wrong direction). 0.15 should only fire fusion on truly tied cases (∣P_imm − P_str∣ < 0.15), preserving the Mac2 benefit while reducing collateral. |
+
+**No shape features in F1.** This is critical — F1 must isolate whether the InvT regression is fixable by loss config alone, before we evaluate any further architectural addition.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 128 \
+  --lr 2.83e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_b128_F1 \
+  --output saved_models/e2e/vit_b128_F1/final_model.pt \
+  --best-criterion minority_f1 --best-minority-weight 0.5 \
+  --weight-prolif-invasive-tumor 5.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --immune-weight 1.3 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
+  --use-spatial-features \
+  --aux-immune-stromal-weight 0.5 \
+  --aux-focal-gamma 2.0 \
+  --aux-fusion-threshold 0.15 \
+  --stain-aug \
+  --no-elastic-transform \
+  --subtype-balanced-sampling targeted \
+  --sampler-boost-mac2 1.2 \
+  --sampler-boost-prolif 1.0 \
+  --sampler-boost-periv 1.0 \
+  --sampler-boost-b-cells 1.0 \
+  --sampler-boost-endothelial 1.0 \
+  --sampler-boost-macrophages1 1.0
+```
+
+### Predictions for F1
+
+| Metric | E observed | **F1 expected** | Reasoning |
+|---|---:|---:|---|
+| Invasive_Tumor F1 | 0.494 | **≥ 0.700** | Reduced Prolif compound pressure should let InvT recover most of its v2_b64_defer level (0.746) |
+| Prolif F1 | 0.181 | 0.13–0.17 | Slight regression vs E (since weight reduced), but should still improve over v2_b64_defer's 0.128 |
+| Mac2 lineage_recall | 0.37 | **0.32–0.40** | Roughly preserved (no shape boost, but aux threshold change is small) |
+| Mac2 F1 | 0.039 | 0.030–0.050 | Roughly preserved |
+| Endothelial F1 | 0.046 | **≥ 0.10** | Less aux-fusion over-routing should restore most of v2_b64_defer's 0.10 |
+| Periv F1 | 0.059 | 0.04–0.07 | Roughly preserved |
+| Subtype macro F1 | 0.295 | **≥ 0.305** | InvT and Endothelial recovery alone adds ~+1.5 pp |
+| Hierarchical accuracy | 0.467 | **≥ 0.540** | Driven by InvT recovery |
+| Lineage macro F1 | 0.711 | ≥ 0.705 | Should hold; aux head still active |
+
+### Decision rule
+
+F1 must satisfy **all three** of these to advance to F2:
+
+| Hard gate | Target |
+|---|---|
+| Invasive_Tumor F1 | ≥ 0.65 |
+| Hierarchical accuracy | ≥ 0.530 |
+| Lineage macro F1 | ≥ 0.700 |
+
+If **any of these fails**, the issue is not Prolif weight calibration alone, and a deeper investigation is required before adding shape features.
+
+If all three pass → proceed to F2 (Section 49).
+
+---
+
+## Section 49. Experiment F2 — Add Shape Features on Top of F1
+
+**Run only if F1 passes Section 48's decision gate.**
+
+### Single variable: add `--use-shape-features`
+
+Identical to F1 command except one added line. Everything else (Prolif weight 5.0, deferred 5, aux fusion 0.15, sampler, criterion, b128, lr, …) **must remain unchanged** so the comparison F2 vs F1 attributes any change cleanly to the morphology channel.
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 128 \
+  --lr 2.83e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_b128_F2 \
+  --output saved_models/e2e/vit_b128_F2/final_model.pt \
+  --best-criterion minority_f1 --best-minority-weight 0.5 \
+  --weight-prolif-invasive-tumor 5.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --immune-weight 1.3 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
+  --use-spatial-features \
+  --use-shape-features \
+  --aux-immune-stromal-weight 0.5 \
+  --aux-focal-gamma 2.0 \
+  --aux-fusion-threshold 0.15 \
+  --stain-aug \
+  --no-elastic-transform \
+  --subtype-balanced-sampling targeted \
+  --sampler-boost-mac2 1.2 \
+  --sampler-boost-prolif 1.0 \
+  --sampler-boost-periv 1.0 \
+  --sampler-boost-b-cells 1.0 \
+  --sampler-boost-endothelial 1.0 \
+  --sampler-boost-macrophages1 1.0
+```
+
+The model's `spatial_dim` automatically becomes 12 (5 neighbor + 7 shape). The spatial encoder maps 12 → 32. No other code change required.
+
+### Predictions for F2
+
+| Metric | F1 expected | **F2 expected** | Reasoning |
+|---|---:|---:|---|
+| Mac2 lineage_recall | 0.32–0.40 | **≥ 0.55** | Shape's eccentricity feature directly encodes Mac2's roundness vs Stromal's elongation |
+| Mac2 F1 | 0.03–0.05 | **≥ 0.10** | Lineage gain × Immune subtype head accuracy |
+| Mac1 F1 | 0.10–0.15 | **≥ 0.18** | Mac1 also has round nuclei; receives same shape benefit |
+| B_Cells F1 | 0.08–0.13 | **≥ 0.18** | B_Cells are highly circular — should benefit most from shape signal |
+| Subtype macro F1 | ≥ 0.305 | **≥ 0.32** | Multiple Immune classes improve simultaneously |
+| Hierarchical accuracy | ≥ 0.540 | **≥ 0.555** | Subtype-level gains compound with preserved InvT |
+| Invasive_Tumor F1 | ≥ 0.65 | ≥ 0.65 | Should not change — F1's loss-config fix carries over |
+
+### Decision rule
+
+F2 vs F1 attribution:
+
+| F2 vs F1 outcome | Interpretation |
+|---|---|
+| All minority lineage_recalls improve, no subtype regression | ✅ Shape features add real value. **F2 is the deployment candidate.** |
+| Mac2 doesn't move, other minorities do | Shape signal didn't propagate to Mac2 specifically — investigate spatial_emb_dim too small (currently 32) |
+| InvT regresses again | Unexpected — would mean shape features compete with image features for backbone capacity. Ablate spatial_emb_dim. |
+| Nothing changes | Shape signal drowned out by other features. **Time to consider Plan G.** |
+
+---
+
+## Section 50. Plan G — Foundation Model Backbone Fallback
+
+**Run only if F2 fails to push Mac2 lineage_recall above 0.55 OR Mac2 F1 above 0.08.**
+
+The interpretation in that case: ImageNet-pretrained ViT-B does not produce a feature space that separates Mac2 from Stromal cells, regardless of spatial / shape / aux additions. We need a backbone trained on H&E.
+
+### Setup (autodl server, RTX PRO 6000)
+
+```bash
+# Pre-flight: install + auth
+pip install -U timm
+hf auth login   # paste token from https://huggingface.co/settings/tokens
+
+# If HF endpoint is unreachable from server:
+#   export HF_ENDPOINT=https://hf-mirror.com
+#   # or:  source /etc/network_turbo
+
+# UNI requires gated access approval via browser:
+#   https://huggingface.co/MahmoodLab/UNI → Agree and access repository
+hf download MahmoodLab/UNI --local-dir ./pretrained/uni
+
+# Phikon (open access) is the alternative if UNI access is denied:
+hf download owkin/phikon --local-dir ./pretrained/phikon
+```
+
+### Command — frozen UNI backbone, F2's full configuration on top
+
+```bash
+python3 baseline/run_train.py \
+  --model foundation --foundation-name uni \
+  --foundation-checkpoint ./pretrained/uni/pytorch_model.bin \
+  --epochs 30 --batch-size 128 \
+  --lr 2e-3 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_uni_G \
+  --output saved_models/e2e/vit_uni_G/final_model.pt \
+  --best-criterion minority_f1 --best-minority-weight 0.5 \
+  --weight-prolif-invasive-tumor 5.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --immune-weight 1.3 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
+  --use-spatial-features --use-shape-features \
+  --aux-immune-stromal-weight 0.5 --aux-focal-gamma 2.0 --aux-fusion-threshold 0.15 \
+  --stain-aug --no-elastic-transform \
+  --subtype-balanced-sampling targeted \
+  --sampler-boost-mac2 1.2
+```
+
+Note `lr=2e-3` (10× higher) because the backbone is frozen — only projection + heads + spatial encoder train. With UNI's 1024-dim CLS embedding, the head input is 1024 + 32 = 1056 dim.
+
+### Decision rule for G
+
+If G achieves **Mac2 F1 ≥ 0.10** AND **hierarchical_accuracy ≥ 0.55**: G is the deployment model.
+
+If G also fails: the project's structural limit on Mac2 has been reached. Falls back to **inference-time threshold calibration** on the best of {F2, G} as the final mitigation.
+
+---
+
+## Run order summary (revised after Experiment E)
+
+| Order | Experiment | Variable cluster | Decision rule | If passes → | If fails → |
+|---|---|---|---|---|---|
+| 1 | **F1** (now) | Loss config + aux fusion calibration | InvT F1 ≥ 0.65, hierarchical ≥ 0.530, lineage F1 ≥ 0.700 | F2 | Investigate b128 itself; consider F1' at b64 |
+| 2 | **F2** | Add shape features to F1 | Mac2 F1 ≥ 0.08 with no subtype regression | Deployment candidate | G (foundation backbone) |
+| 3 | **G** | Replace ViT backbone with UNI/Phikon | Mac2 F1 ≥ 0.10 AND hierarchical ≥ 0.55 | Deployment candidate | Inference-time threshold calibration on best of {F2, G} |
+
+Each step changes ONE variable cluster and is interpretable in isolation. Failures attribute precisely.

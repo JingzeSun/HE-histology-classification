@@ -13,7 +13,11 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
 
 import config
-from spatial_features import SPATIAL_FEATURE_DIM, build_spatial_feature_lookup, zero_features
+from spatial_features import (
+    SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM,
+    build_spatial_feature_lookup, build_shape_feature_lookup,
+    zero_features, zero_shape_features,
+)
 from stain_aug import HEDStainAugment
 
 VALID_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
@@ -190,13 +194,15 @@ class HierarchicalCellDataset(Dataset):
         elastic_transform: bool = True,
         stain_aug: bool = False,
         spatial_lookup: dict = None,
+        shape_lookup: dict = None,
     ):
         self.samples = samples
         self.image_size = image_size
         self.augment = augment
         self.multiscale_train = multiscale_train
         self.multiscale_sizes = multiscale_sizes or [192, 224, 256]
-        self.spatial_lookup = spatial_lookup  # None → return zero spatial features
+        self.spatial_lookup = spatial_lookup  # None → no neighbor features
+        self.shape_lookup = shape_lookup      # None → no morphology features
         if augment:
             aug_ops = []
             # Stain augmentation goes BEFORE geometric/color augmentations because
@@ -255,15 +261,28 @@ class HierarchicalCellDataset(Dataset):
         image = Image.open(image_path).convert("RGB")
         image = self.transform(image)
 
-        # Spatial neighborhood features (label-free, computed once at startup)
-        if self.spatial_lookup is None:
-            spatial_feat = torch.zeros(SPATIAL_FEATURE_DIM, dtype=torch.float32)
-        else:
-            cell_id = _extract_cell_id(image_path)
+        # Build the auxiliary feature vector by concatenating whichever lookups are
+        # configured (label-free, computed once at startup). The model's spatial_dim
+        # must match the total assembled length here.
+        cell_id = _extract_cell_id(image_path)
+        feat_chunks = []
+
+        if self.spatial_lookup is not None:
             vec = self.spatial_lookup.get(cell_id) if cell_id is not None else None
-            if vec is None:
-                vec = zero_features()
-            spatial_feat = torch.from_numpy(np.asarray(vec, dtype=np.float32))
+            feat_chunks.append(np.asarray(vec if vec is not None else zero_features(),
+                                          dtype=np.float32))
+
+        if self.shape_lookup is not None:
+            vec = self.shape_lookup.get(cell_id) if cell_id is not None else None
+            feat_chunks.append(np.asarray(vec if vec is not None else zero_shape_features(),
+                                          dtype=np.float32))
+
+        if feat_chunks:
+            spatial_feat = torch.from_numpy(np.concatenate(feat_chunks).astype(np.float32))
+        else:
+            # Backward-compat: emit a zero 5-dim tensor so downstream training/eval code
+            # that always unpacks 4 values still works when both lookups are off.
+            spatial_feat = torch.zeros(SPATIAL_FEATURE_DIM, dtype=torch.float32)
 
         return image, spatial_feat, lineage_label, subtype_label
 
@@ -347,7 +366,7 @@ def _make_train_loader(
     multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
     subtype_balanced, extra_aug=True, target_boosts=None,
     gaussian_blur=True, elastic_transform=True, stain_aug=False,
-    spatial_lookup=None,
+    spatial_lookup=None, shape_lookup=None,
 ) -> DataLoader:
     dataset = HierarchicalCellDataset(
         train_samples,
@@ -362,6 +381,7 @@ def _make_train_loader(
         elastic_transform=elastic_transform,
         stain_aug=stain_aug,
         spatial_lookup=spatial_lookup,
+        shape_lookup=shape_lookup,
     )
     if subtype_balanced in ("global", "within-lineage", "targeted"):
         sampler = _make_subtype_balanced_sampler(train_samples, mode=subtype_balanced,
@@ -404,6 +424,7 @@ def build_loaders(
     multiscale: dict = None,
     sampler_options: dict = None,
     use_spatial_features: bool = False,
+    use_shape_features: bool = False,
 ):
     """Build train and val dataloaders.
 
@@ -493,19 +514,24 @@ def build_loaders(
         train_samples = [train_samples[i] for i in keep_idx]
         print(f"Subset mode: using {len(train_samples)} training samples ({subset_fraction*100:.0f}%)", flush=True)
 
-    # Pre-compute spatial neighbor features once for all cells (label-free, train+val share)
+    # Pre-compute spatial neighbor features (label-free, train+val share lookup)
     spatial_lookup = None
-    if use_spatial_features:
+    shape_lookup = None
+    if use_spatial_features or use_shape_features:
         metadata_root = Path(metadata_dir) if metadata_dir else (config.DATA_ROOT / "metadata_code")
         cbr_path = metadata_root / "cbr.csv"
         if cbr_path.exists():
-            spatial_lookup = build_spatial_feature_lookup(cbr_path)
+            if use_spatial_features:
+                spatial_lookup = build_spatial_feature_lookup(cbr_path)
+            if use_shape_features:
+                shape_lookup = build_shape_feature_lookup(cbr_path)
         else:
-            print(f"WARNING: --use-spatial-features set but {cbr_path} not found. "
-                  f"Falling back to zero spatial features.", flush=True)
+            print(f"WARNING: spatial/shape features requested but {cbr_path} not found. "
+                  f"Falling back to zero features.", flush=True)
 
     val_dataset = HierarchicalCellDataset(
-        val_samples, image_size=image_size, augment=False, spatial_lookup=spatial_lookup,
+        val_samples, image_size=image_size, augment=False,
+        spatial_lookup=spatial_lookup, shape_lookup=shape_lookup,
     )
 
     train_loader = _make_train_loader(
@@ -514,7 +540,7 @@ def build_loaders(
         subtype_balanced, extra_aug=extra_aug, target_boosts=target_boosts,
         gaussian_blur=gaussian_blur, elastic_transform=elastic_transform,
         stain_aug=stain_aug_enabled,
-        spatial_lookup=spatial_lookup,
+        spatial_lookup=spatial_lookup, shape_lookup=shape_lookup,
     ) if build_train_loader else None
 
     val_loader = DataLoader(
