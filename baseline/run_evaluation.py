@@ -41,7 +41,20 @@ def parse_args():
     parser.add_argument("--cam-count", type=int, default=6, help="Number of Grad-CAM samples to save.")
     parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on validation sample count for faster evaluation.")
     parser.add_argument("--hybrid", action="store_true", help="Evaluate including hybrid classes.")
+    parser.add_argument("--use-spatial-features", action="store_true",
+                        help="Enable spatial neighbor features (must match training-time setting). "
+                             "Auto-detected from checkpoint state_dict if --use-spatial-features is omitted.")
+    parser.add_argument("--aux-fusion-threshold", type=float, default=0.0,
+                        help="If >0 and the checkpoint has an aux Immune-vs-Stromal head, fuse predictions: "
+                             "when |P(Immune)-P(Stromal)| < threshold, defer to aux head. Default 0 = main head only.")
     return parser.parse_args()
+
+
+def _checkpoint_uses_spatial_features(state_dict) -> bool:
+    """Detect from state_dict whether training used spatial features."""
+    if not isinstance(state_dict, dict):
+        return False
+    return any(k.startswith("spatial_encoder.") for k in state_dict)
 
 
 def _extract_state_dict(payload):
@@ -87,6 +100,83 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
             "If this checkpoint was trained with an older model implementation, retrain or export a compatible state_dict."
         )
         raise RuntimeError(msg) from exc
+
+
+def _compute_subtype_lineage_breakdown(
+    lineage_targets, lineage_preds,
+    subtype_targets, lineages,
+):
+    """For each (gt_lineage, gt_subtype), compute predicted lineage distribution.
+
+    Returns: dict mapping (lin_idx, sub_idx) → {
+        "name": str (e.g. 'Macrophages_2'),
+        "support": int,
+        "lineage_recall": float,           # fraction predicted as correct lineage
+        "predicted_dist": list[float],     # P(predicted_lineage | gt_subtype)
+    }
+    """
+    breakdown = {}
+    for lin_idx, lin_name in enumerate(lineages):
+        if lin_name not in config.SUBTYPE_MAP:
+            continue
+        subtypes = config.SUBTYPE_MAP[lin_name]
+        for sub_idx, sub_name in enumerate(subtypes):
+            mask = (lineage_targets == lin_idx) & (subtype_targets == sub_idx)
+            n = int(mask.sum())
+            if n == 0:
+                continue
+            preds = lineage_preds[mask]
+            dist = [float((preds == k).sum()) / n for k in range(len(lineages))]
+            breakdown[(lin_idx, sub_idx)] = {
+                "name": sub_name,
+                "support": n,
+                "lineage_recall": dist[lin_idx],
+                "predicted_dist": dist,
+            }
+    return breakdown
+
+
+def _plot_subtype_lineage_breakdown(breakdown, lineages, output_dir):
+    """One stacked-bar figure per lineage: x-axis = subtypes within lineage, bars stacked by predicted lineage."""
+    saved = []
+    palette = ["#E53935", "#1E88E5", "#43A047"]  # Tumour, Immune, Stromal
+    for lin_idx, lin_name in enumerate(lineages):
+        rows = [(k, v) for k, v in breakdown.items() if k[0] == lin_idx]
+        if not rows:
+            continue
+        rows.sort(key=lambda kv: kv[0][1])
+        names = [v["name"] for _, v in rows]
+        supports = [v["support"] for _, v in rows]
+        dist = np.array([v["predicted_dist"] for _, v in rows])  # (n_sub, n_lineage)
+
+        fig, ax = plt.subplots(figsize=(max(7, len(names) * 1.1), 5))
+        x = np.arange(len(names))
+        bottom = np.zeros(len(names))
+        for k in range(len(lineages)):
+            color = palette[k] if k < len(palette) else "#888888"
+            label = f"Predicted {lineages[k]}"
+            ax.bar(x, dist[:, k], bottom=bottom, color=color, alpha=0.85, label=label, edgecolor="white")
+            bottom += dist[:, k]
+
+        for i, sup in enumerate(supports):
+            ax.text(i, 1.02, f"n={sup}", ha="center", va="bottom", fontsize=8, color="black")
+            recall = dist[i, lin_idx]
+            ax.text(i, recall / 2, f"{recall:.2f}", ha="center", va="center", fontsize=9,
+                    color="white", fontweight="bold")
+
+        ax.set_xticks(x)
+        ax.set_xticklabels([n.replace("_", "\n") for n in names], fontsize=9)
+        ax.set_ylim(0, 1.18)
+        ax.set_ylabel("Predicted lineage fraction (per GT subtype)")
+        ax.set_title(f"Lineage prediction breakdown for GT {lin_name} subtypes")
+        ax.legend(loc="upper right", fontsize=8)
+        ax.grid(axis="y", alpha=0.3)
+        plt.tight_layout()
+        fname = f"lineage_breakdown_{lin_name.lower()}.png"
+        fig.savefig(output_dir / fname, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        saved.append(fname)
+    return saved
 
 
 def _plot_lineage_subtype_breakdown(
@@ -171,6 +261,7 @@ def main():
 
     inferred_model = _infer_model_from_state_dict(state_dict)
     inferred_head = _infer_head_from_state_dict(state_dict)
+    use_spatial = args.use_spatial_features or _checkpoint_uses_spatial_features(state_dict)
 
     resolved_model = inferred_model if args.model == "auto" else args.model
     resolved_head = inferred_head if args.head == "auto" else args.head
@@ -195,6 +286,7 @@ def main():
     )
 
     # End-to-end evaluation
+    print(f"Spatial features: {'ENABLED' if use_spatial else 'disabled'}", flush=True)
     print("Building validation loader...", flush=True)
     _, val_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
@@ -205,6 +297,7 @@ def main():
             "tile_size":    args.spatial_tile_size,
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
+        use_spatial_features=use_spatial,
     )
     val_dataset = val_loader.dataset
 
@@ -223,11 +316,14 @@ def main():
 
     print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
+    from spatial_features import SPATIAL_FEATURE_DIM
+    spatial_dim_for_model = SPATIAL_FEATURE_DIM if use_spatial else 0
     model = create_model(
         resolved_model,
         num_lineages=len(lineages),
         subtype_counts=subtype_counts,
         mlp_head=(resolved_head == "mlp"),
+        spatial_dim=spatial_dim_for_model,
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
@@ -242,11 +338,16 @@ def main():
     images_for_cam = []
     sample_paths = []
 
+    aux_logits_all = []
     with torch.no_grad():
-        for batch_idx, (images, lineage_label_batch, subtype_label_batch) in enumerate(val_loader, 1):
+        for batch_idx, batch in enumerate(val_loader, 1):
+            images, spatial, lineage_label_batch, subtype_label_batch = batch
             images = images.to(config.DEVICE)
-            outputs = model(images)
+            spatial = spatial.to(config.DEVICE)
+            outputs = model(images, spatial=spatial)
             lineage_logits.append(outputs["lineage"].cpu())
+            if "aux_immune_stromal" in outputs:
+                aux_logits_all.append(outputs["aux_immune_stromal"].cpu())
             lineage_targets.append(lineage_label_batch.cpu())
             subtype_targets.append(subtype_label_batch.cpu())
             start_idx = (batch_idx - 1) * args.batch_size
@@ -275,6 +376,29 @@ def main():
     lineage_logits = torch.cat(lineage_logits, dim=0)
     lineage_targets = torch.cat(lineage_targets, dim=0).numpy()
     subtype_targets = torch.cat(subtype_targets, dim=0).numpy()
+
+    # Apply auxiliary Immune-vs-Stromal fusion if requested AND model has the aux head.
+    if args.aux_fusion_threshold > 0.0 and len(aux_logits_all) > 0:
+        aux_logits_cat = torch.cat(aux_logits_all, dim=0).numpy()
+        main_probs = torch.softmax(lineage_logits, dim=1).numpy()
+        immune_idx = config.LINEAGES.index("Immune")
+        stromal_idx = config.LINEAGES.index("Stromal")
+        main_preds = lineage_logits.numpy().argmax(axis=1)
+        is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
+        uncertain = is_imm_or_str & (np.abs(main_probs[:, immune_idx] - main_probs[:, stromal_idx]) < args.aux_fusion_threshold)
+        n_fused = int(uncertain.sum())
+        print(f"Aux fusion: replacing {n_fused}/{len(main_preds)} uncertain Immune/Stromal predictions "
+              f"(threshold={args.aux_fusion_threshold}).", flush=True)
+        if n_fused > 0:
+            aux_pred = aux_logits_cat.argmax(axis=1)  # 0=Immune, 1=Stromal
+            new_lineage = np.where(aux_pred == 0, immune_idx, stromal_idx).astype(np.int64)
+            # Build a fused lineage logits: keep original logits but force the predicted class
+            # to match the fused decision by setting that class's logit to a high value.
+            fused = lineage_logits.numpy().copy()
+            for i in np.where(uncertain)[0]:
+                fused[i] = lineage_logits.numpy()[i].copy()
+                fused[i, new_lineage[i]] = fused[i].max() + 5.0  # ensure argmax flips
+            lineage_logits = torch.from_numpy(fused)
 
     lineage_metrics = compute_lineage_metrics(lineage_logits.numpy(), lineage_targets)
     subtype_metrics = compute_subtype_metrics(
@@ -390,6 +514,31 @@ def main():
     for fname in saved_breakdowns:
         print(f"Saved {fname}", flush=True)
 
+    # --- Lineage-level diagnosis: for each GT subtype, what fraction goes to each predicted lineage? ---
+    # This directly tests "Mac2 is misclassified as Stromal at the lineage head" hypothesis.
+    subtype_lineage_breakdown = _compute_subtype_lineage_breakdown(
+        lineage_targets,
+        lineage_metrics["predictions"],
+        subtype_targets,
+        config.LINEAGES,
+    )
+    saved_breakdown_pngs = _plot_subtype_lineage_breakdown(
+        subtype_lineage_breakdown, config.LINEAGES, output_dir,
+    )
+    for fname in saved_breakdown_pngs:
+        print(f"Saved {fname}", flush=True)
+
+    print("\nLineage-level recall per subtype (target lineage fraction):")
+    breakdown_lines = []
+    for (lin_idx, _), info in sorted(subtype_lineage_breakdown.items()):
+        lin_name = config.LINEAGES[lin_idx]
+        dist_str = ", ".join(f"{config.LINEAGES[k]}={info['predicted_dist'][k]:.2f}"
+                             for k in range(len(config.LINEAGES)))
+        line = (f"  {lin_name}/{info['name']:<25s} (n={info['support']:>5d}) "
+                f"-> recall={info['lineage_recall']:.3f}  [{dist_str}]")
+        print(line)
+        breakdown_lines.append(line)
+
     # --- Subtype per-class bar chart ---
     n_cls = len(subtype_metrics["f1_per_class"])
     # Try to get real subtype names; fall back to indices
@@ -460,6 +609,9 @@ def main():
         fp.write("\nHierarchical metrics:\n")
         for key, value in hierarchical.items():
             fp.write(f"{key}: {value}\n")
+        fp.write("\nLineage-level recall per subtype:\n")
+        for line in breakdown_lines:
+            fp.write(line + "\n")
 
     total_elapsed = time.time() - start_time
     print(f"Saved results to {output_dir}")
