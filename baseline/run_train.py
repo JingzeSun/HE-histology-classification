@@ -107,6 +107,18 @@ def parse_args():
                         help="At inference, when main lineage head's |P(Immune) - P(Stromal)| < this threshold, "
                              "defer to the aux head. 0 disables fusion (aux head is auxiliary supervision only). "
                              "Recommended: 0.15-0.25 once aux head is trained.")
+    # Plan H: parallel Tumour-vs-Stromal aux head — addresses Myoepi → Tumour misrouting
+    parser.add_argument("--aux-tumour-stromal-weight", type=float, default=0.0,
+                        help="Weight for the Plan H Tumour-vs-Stromal binary aux head loss. "
+                             "0 disables this head entirely. Recommended: 0.3 (lower than Imm-Str's 0.5 — "
+                             "Myoepi misrouting is less catastrophic than Mac2's). "
+                             "Trained with focal loss on samples where GT lineage in {Tumour, Stromal}.")
+    parser.add_argument("--aux-tumour-stromal-focal-gamma", type=float, default=2.0,
+                        help="Focal-loss gamma for the Tumour-vs-Stromal aux head. "
+                             "Higher = focus more on Myoepi-like cells that get confused with Tumour.")
+    parser.add_argument("--aux-tumour-stromal-fusion-threshold", type=float, default=0.0,
+                        help="At inference, when main head's |P(Tumour) - P(Stromal)| < this threshold, "
+                             "defer to the Tumour-vs-Stromal aux head. Recommended: 0.20.")
     parser.add_argument("--no-extra-aug", action="store_true", help="Disable BOTH GaussianBlur AND ElasticTransform (legacy compatibility flag).")
     parser.add_argument("--no-gaussian-blur", action="store_true", help="Disable GaussianBlur only (keeps ElasticTransform if --no-extra-aug is also off).")
     parser.add_argument("--no-elastic-transform", action="store_true", help="Disable ElasticTransform only. Recommended: elastic deformation destroys nuclear shape (eccentricity, elongation) which is critical for distinguishing Stromal vs Immune cells.")
@@ -326,6 +338,9 @@ def main():
         aux_immune_stromal_weight=args.aux_immune_stromal_weight,
         aux_focal_gamma=args.aux_focal_gamma,
         aux_fusion_threshold=args.aux_fusion_threshold,
+        aux_tumour_stromal_weight=args.aux_tumour_stromal_weight,
+        aux_tumour_stromal_focal_gamma=args.aux_tumour_stromal_focal_gamma,
+        aux_tumour_stromal_fusion_threshold=args.aux_tumour_stromal_fusion_threshold,
     )
 
     print("Training completed. Saving final weights...", flush=True)

@@ -1446,11 +1446,301 @@ If F2 succeeds it becomes the deployment candidate. If F2 fails to push Mac2 abo
 
 ---
 
-## Run order summary (after F1 success)
+## Run order summary (final, after G)
 
 | Order | Experiment | Status | Outcome |
 |---|---|---|---|
 | 1 | F1 (loss config + fusion calibration) | **DONE** | ✓ All 3 hard gates passed; InvT recovered; Mac2 F1 = 0.060 |
-| 2 | **F2 (F1 + shape features)** | **NEXT** | Expected: Mac2 lineage_recall ≥ 0.55, F1 ≥ 0.10 |
-| 3 | G (foundation backbone) | conditional | Run only if F2's Mac2 F1 < 0.08 |
-| 4 | H (Tumour-vs-Stromal aux head) | conditional | Run only if Myoepi → Tumour misrouting persists in F2 |
+| 2 | F2 (F1 + shape features) | **DONE** | ✗ Failed gate; shape features biased ImageNet ViT toward "elongated → Stromal" (Section 52) |
+| 3 | G (Phikon foundation backbone, frozen) | **DONE** | ✗ Failed gate; Phikon's H&E features grouped Mac2 ≈ Stromal (Section 53) |
+| 4 | H (Tumour-vs-Stromal aux head) | **SKIPPED** | G's backbone change already partially addressed Myoepi without H |
+
+---
+
+## Section 52. Experiment F2 Result — Shape Features Biased the Model Toward Stromal
+
+F2 = F1 + `--use-shape-features`. Hypothesis: 7 morphology features (area, circularity, eccentricity, etc.) computed from cbr.csv vertices would directly encode the round-Immune vs elongated-Stromal distinction. **The hypothesis was wrong.**
+
+### Aggregate metrics
+
+| Metric | F1 | **F2** | Δ |
+|---|---:|---:|---:|
+| Lineage macro F1 | 0.7064 | 0.6974 | **−0.91 pp** |
+| Subtype macro F1 | 0.3065 | 0.3140 | +0.75 pp (only metric that improved) |
+| subtype_acc | 0.5900 | 0.5780 | −1.20 pp |
+| **hierarchical_accuracy** | **0.5440** | **0.5333** | **−1.07 pp** |
+| InvT F1 | 0.7449 | 0.7062 | −3.87 pp |
+| **Mac2 F1** | **0.0603** | 0.0524 | −0.79 pp |
+
+### Lineage-level: shape features systematically push Immune → Stromal
+
+| Subtype | F1 Immune recall | **F2 Immune recall** | Δ |
+|---|---:|---:|---:|
+| Mac2 | 0.34 | **0.20** | **−14 pp** ⚠️ |
+| Mac1 | 0.39 | 0.30 | −9 pp |
+| B_Cells | 0.61 | 0.51 | −10 pp |
+| CD8+ | 0.61 | 0.49 | −12 pp |
+| CD4+ | 0.81 | 0.70 | −11 pp |
+
+| Subtype | F1 → Stromal | **F2 → Stromal** | Δ |
+|---|---:|---:|---:|
+| Myoepi_ACTA2+ | 0.35 | **0.56** | +21 pp ✓ |
+| Myoepi_KRT15+ | 0.23 | **0.43** | +20 pp ✓ |
+| Periv | 0.36 | 0.53 | +17 pp |
+| Endothelial | 0.52 | 0.65 | +13 pp |
+
+### Failure mechanism
+
+The model learned **"any elongation → Stromal"** as a shortcut. Mac1/Mac2 nuclei are NOT always round in tissue (activated macrophages can be spindle-shaped), so any Mac with even moderate eccentricity got swept toward Stromal. The win for Myoepi (legitimately elongated) came at the cost of Mac2/Mac1/B_Cells.
+
+### Decision
+
+F2 fails Section 49's gate (Mac2 F1 ≥ 0.10 with no subtype regression: got 0.052 with Immune-class regression). **F1 remains the best deployment candidate.** Plan G (foundation backbone) was triggered to test if the issue is ImageNet-pretrained ViT's feature space.
+
+---
+
+## Section 53. Experiment G Result — Phikon Foundation Model Did Not Fix Mac2
+
+G = F1's configuration + frozen Phikon backbone (lr×10 since backbone frozen). UNI gated access pending — Phikon used as the open-access alternative. Hypothesis: a pathology-pretrained encoder would separate Mac2 from Stromal in feature space where ImageNet ViT could not. **Did not happen.**
+
+### Aggregate metrics
+
+| Metric | F1 | **G (Phikon)** | Δ vs F1 |
+|---|---:|---:|---:|
+| Lineage macro F1 | **0.7064** | 0.7054 | −0.10 pp |
+| Subtype macro F1 | 0.3065 | **0.3085** | +0.20 pp |
+| subtype_acc | **0.5900** | 0.5797 | −1.03 pp |
+| **hierarchical_accuracy** | **0.5440** | 0.5360 | **−0.80 pp** |
+
+### Lineage-level — Mac2 progress LOST
+
+| Subtype | Section 44 (calibrated) | F1 | **G** |
+|---|---:|---:|---:|
+| **Mac2 → Immune** (correct) | **0.15** | **0.34** | **0.19** ⚠️ |
+| **Mac2 → Stromal** (wrong) | 0.81 | 0.61 | 0.78 ⚠️ |
+| Mac1 → Immune | 0.28 | 0.39 | 0.34 |
+| B_Cells → Immune | 0.47 | 0.61 | 0.50 |
+| CD8+ → Immune | 0.44 | 0.61 | 0.54 |
+| CD4+ → Immune | 0.65 | 0.81 | 0.77 |
+
+Phikon **regressed F1's lineage-level wins**. Mac2 lineage_recall fell back from 0.34 to 0.19, almost back to v2_b64_defer's 0.15. The aux Immune-vs-Stromal head trained on FROZEN Phikon features could not learn the discrimination as well as on TRAINABLE ImageNet ViT features.
+
+### Per-class F1 — mixed
+
+| Class | F1 | **G** | Δ |
+|---|---:|---:|---:|
+| Invasive_Tumor | **0.7449** | 0.7040 | −4.09 pp |
+| Prolif | 0.1381 | **0.1731** | +3.50 pp |
+| **CD8+** | **0.2176** | **0.0711** | **−14.65 pp** (catastrophic) |
+| **Mac2** | **0.0603** | 0.0473 | −1.30 pp |
+| Mac1 | 0.0800 | **0.1350** | +5.50 pp |
+| B_Cells | 0.0534 | **0.0798** | +2.64 pp |
+| Endothelial | **0.1234** | 0.0904 | −3.30 pp |
+| **Myoepi_ACTA2+** | 0.1815 | **0.2404** | +5.89 pp |
+| Myoepi_KRT15+ | 0.2142 | 0.2260 | +1.18 pp |
+| **Periv** | 0.0622 | **0.1256** | +6.34 pp (best in series) |
+
+### Plan G decision rule check
+
+From Section 50:
+- Mac2 F1 ≥ 0.10 AND hierarchical ≥ 0.55: ✗ ✗ (got 0.047 and 0.536)
+- **Mac2 F1 < 0.05**: ✓ — "structural limit reached. Final fallback: inference-time threshold calibration on F1"
+
+**G failed.** The structural limit on Mac2 with this dataset / split / architecture has been reached.
+
+### Bonus finding: Phikon partially fixed Myoepi without Plan H
+
+| Class → Tumour fraction | calibrated | F1 | **G** |
+|---|---:|---:|---:|
+| Myoepi_ACTA2+ | 0.42 | 0.63 (worsened) | **0.38** (recovered) |
+| Myoepi_KRT15+ | 0.57 | 0.77 (worsened) | **0.60** (recovered to baseline) |
+
+Phikon's H&E features have a cleaner Tumour-vs-Stromal boundary than ImageNet ViT — F1 had degraded this boundary while pushing Immune-vs-Stromal, but Phikon kept it. **Plan H is no longer the most valuable next step.**
+
+### Hypotheses for why Phikon didn't help Mac2
+
+1. **Frozen backbone limits adaptation**: aux head is just one Linear(800→2). With Phikon features fixed, the aux head can only learn a hyperplane in Phikon's existing feature space. If Mac2 and Stromal cluster together in Phikon's pretrained embedding (plausible — both are "non-tumor stromal-region cells" in DINO-style SSL), no linear classifier can separate them.
+2. **SSL objective doesn't know cell types**: Phikon was pretrained on ~6000 H&E WSIs without labels. Macrophages and stromal cells co-locate in tissue, so the SSL objective likely grouped them.
+3. **Linear-probe lr might be sub-optimal**: 2e-3 is conventional but not tuned.
+
+### Hypothetical further moves (NOT recommended given project timeline)
+
+- `--foundation-no-freeze` (unfreeze Phikon) — risk of catastrophic forgetting; ~10× compute
+- Try UNI (1024-dim ViT-L) when gated access approves
+- Try CTransPath / Virchow / H-optimus-0
+
+Bottom-card moves with diminishing returns.
+
+---
+
+## Section 54. Final Decision — F1 is the Deployment Model
+
+### All serious candidates compared
+
+| Model | Lineage F1 | Subtype F1 | Hier acc | Mac2 F1 | InvT F1 | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| v2_b64_defer (legacy baseline) | 0.7024 | 0.3057 | 0.5447 | 0.0330 | 0.7457 | Pre-Week-10 best |
+| E (full stack, miscalibrated) | 0.7107 | 0.2947 | 0.4670 | 0.0393 | 0.4942 | InvT crashed |
+| **F1 (calibrated full stack, no shape)** | **0.7064** | **0.3065** | **0.5440** | **0.0603** | **0.7449** | **DEPLOYMENT** |
+| F2 (F1 + shape) | 0.6974 | 0.3140 | 0.5333 | 0.0524 | 0.7062 | shape biased Immune→Stromal |
+| G (Phikon, frozen) | 0.7054 | 0.3085 | 0.5360 | 0.0473 | 0.7040 | Mac2 progress lost |
+
+### Why F1 wins
+
+F1 is the only model that:
+- **Recovers v2_b64_defer's hierarchical accuracy** (0.5440 vs 0.5447, within 0.07 pp)
+- **Almost doubles Mac2 F1** vs baseline (0.060 vs 0.033, +83% relative)
+- **Doubles Mac2 lineage_recall** vs baseline (0.34 vs 0.15)
+- Maintains InvT (0.7449 vs 0.7457)
+- Has the highest CD8+ F1 in the series (0.218)
+
+### Known limitations (reportable negative findings)
+
+1. **Mac2 lineage_recall = 0.34** — better than 0.15 baseline but far from the 0.50 target. Three independent attempts (F2 shape, G foundation, D sampler) all failed or net-negative — defines the project's structural limit.
+2. **Myoepi → Tumour misrouting worsened in F1** (0.42 → 0.63 for ACTA2+; 0.57 → 0.77 for KRT15+). Phikon partially fixes; Plan H would target directly but is no longer top-priority.
+3. **Periv F1 = 0.062** — non-zero but marginal at the 151-sample data-availability limit.
+
+### Recommended final actions
+
+1. **Deploy F1's `best_checkpoint.pt`** as the final model.
+2. **Optional inference-time threshold calibration** for Mac2/Periv/Mac1 — tune per-class decision threshold on val set; trades precision for recall without retraining. Could push Mac2 F1 to ~0.08–0.10.
+3. **Document the negative findings** clearly in the final report. The experiments rule out: aggressive sampler boosts (D), shape features at ImageNet ViT (F2), frozen pathology backbone (G). These define the project's structural limits and are reportable scientific results, not failures.
+
+### Optional Plan H (skipped, documented for completeness)
+
+Plan H would add a parallel Tumour-vs-Stromal aux head to fix F1's Myoepi → Tumour regression. Phikon (G) partially achieves this without H, suggesting the issue is feature-space rather than architectural. **Skip H unless Myoepi performance becomes a critical reporting requirement.** Estimated effort if needed: ~150 lines, 1 training run, ~2 hours.
+
+---
+
+## Project status: deployment model selected. F1 is final.
+
+---
+
+## Section 55. Plan H — Tumour-vs-Stromal Auxiliary Head (Implementation + Run Command)
+
+**Motivation revisited.** Section 54 listed F1's Myoepi → Tumour misrouting as a reportable limitation:
+- Myoepi_ACTA2+ → Tumour: baseline 0.42 → F1's **0.63** (+21 pp wrong direction)
+- Myoepi_KRT15+ → Tumour: baseline 0.57 → F1's **0.77** (+20 pp wrong direction)
+- Myoepi_ACTA2+ F1: baseline 0.31 → F1's **0.18** (−13 pp)
+
+This is collateral damage from F1's loss-config change (Prolif weight 7.0 → 5.0) — the Tumour head became more "tolerant" of cells that look epithelial, so the lineage head learned to route ambiguous Stromal-epithelial cells toward Tumour. The aux Immune-vs-Stromal head doesn't address this — it only covers the Immune-vs-Stromal boundary.
+
+Plan H adds a **parallel Tumour-vs-Stromal binary aux head** with the same architectural pattern as the existing Immune-vs-Stromal one. It's expected to fix the Myoepi regression **without affecting Mac2** (since the Tum-Str aux head's training data deliberately excludes Immune samples).
+
+### Architecture (mirrors the existing Imm-Str aux head)
+
+```
+backbone → projection → features (768 + 32 spatial = 800-dim)
+                                    │
+              ┌─────────────────────┼─────────────────────┐
+              ↓                     ↓                     ↓
+        lineage_head         3 subtype_heads         aux heads (parallel):
+        (3-class)            (per lineage)        ┌──────────────────────┐
+                                                  │ aux_immune_stromal   ← existing
+                                                  │   trained on Imm∪Str │
+                                                  │ aux_tumour_stromal   ← Plan H
+                                                  │   trained on Tum∪Str │
+                                                  └──────────────────────┘
+```
+
+Total loss with both aux heads active:
+```
+total = lineage_loss + 2.0 × subtype_loss
+      + 0.5 × focal(aux_imm_str | Imm∪Str samples)   [existing F1]
+      + 0.3 × focal(aux_tum_str | Tum∪Str samples)   [Plan H added]
+```
+
+### Inference fusion (two-stage, independent)
+
+| Stage | Trigger condition | Action |
+|---|---|---|
+| 1 (Imm-Str, existing) | argmax∈{Imm,Str} AND ∣P_imm − P_str∣ < `aux_fusion_threshold` | defer to aux_imm_str |
+| 2 (Tum-Str, Plan H) | argmax∈{Tum,Str} AND ∣P_tum − P_str∣ < `aux_tumour_stromal_fusion_threshold` | defer to aux_tum_str |
+
+The two stages are independent — a sample on the Imm-Str border won't be touched by Stage 2 and vice versa. Stromal samples are seen by both aux heads during training (correctly — Stromal is the shared "middle" class between both confusion boundaries).
+
+### Code changes summary
+
+| File | Change |
+|---|---|
+| `models/{vit,resnet,mobilenet,foundation}_hierarchy.py` | Add `self.aux_tumour_stromal_head = nn.Linear(head_in, 2)`; forward returns extra key `aux_tumour_stromal` |
+| `train/train_end_to_end.py` | `_compute_hierarchical_loss` adds Tum-Str focal-loss term; `_fuse_lineage_with_aux` extended to two-stage; `train_epoch`/`train_model` plumb three new params (`aux_tumour_stromal_weight`, `aux_tumour_stromal_focal_gamma`, `aux_tumour_stromal_fusion_threshold`) |
+| `run_train.py` | 3 new CLI flags; passed through to `train_end_to_end()` |
+| `run_evaluation.py` | `BACKWARD_COMPAT_OPTIONAL_PREFIXES` extended with `aux_tumour_stromal_head.`; new `--aux-tumour-stromal-fusion-threshold` flag; second fusion block at evaluation time |
+
+**Backward compatibility verified**: F1/F2/G/E checkpoints can still be loaded via `run_evaluation.py` — the missing `aux_tumour_stromal_head.*` keys get random init and are ignored at inference (default `--aux-tumour-stromal-fusion-threshold=0`).
+
+### Experiment H — only changes vs F1: enable the new aux head
+
+```bash
+python3 baseline/run_train.py \
+  --model vit --head linear \
+  --epochs 30 --batch-size 128 \
+  --lr 2.83e-4 --subtype-weight 2.0 --grad-clip-norm 1.0 --warmup-ratio 0.1 \
+  --split-mode spatial --metadata-dir Data/metadata_code \
+  --checkpoint-dir saved_models/e2e/vit_b128_H \
+  --output saved_models/e2e/vit_b128_H/final_model.pt \
+  --best-criterion minority_f1 --best-minority-weight 0.5 \
+  --weight-prolif-invasive-tumor 5.0 \
+  --weight-macrophages-2 5.5 \
+  --weight-perivascular-like 2.5 \
+  --immune-weight 1.3 \
+  --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
+  --use-spatial-features \
+  --aux-immune-stromal-weight 0.5 \
+  --aux-focal-gamma 2.0 \
+  --aux-fusion-threshold 0.15 \
+  --aux-tumour-stromal-weight 0.3 \
+  --aux-tumour-stromal-focal-gamma 2.0 \
+  --aux-tumour-stromal-fusion-threshold 0.20 \
+  --stain-aug \
+  --no-elastic-transform \
+  --subtype-balanced-sampling targeted \
+  --sampler-boost-mac2 1.2 \
+  --sampler-boost-prolif 1.0 \
+  --sampler-boost-periv 1.0 \
+  --sampler-boost-b-cells 1.0 \
+  --sampler-boost-endothelial 1.0 \
+  --sampler-boost-macrophages1 1.0
+```
+
+**Diff vs F1**: only 3 lines added:
+```
+--aux-tumour-stromal-weight 0.3
+--aux-tumour-stromal-focal-gamma 2.0
+--aux-tumour-stromal-fusion-threshold 0.20
+```
+
+Note `weight=0.3` (lower than Imm-Str's 0.5) because Myoepi misrouting is less severe than Mac2 collapse — don't want to push backbone too hard on the Tum-Str distinction at the expense of the Immune subtype heads.
+
+### Predictions for H
+
+| Metric | F1 | **H expected** | Reasoning |
+|---|---:|---:|---|
+| Myoepi_ACTA2+ → Tumour | 0.63 | **≤ 0.45** | Aux head directly supervises this boundary |
+| Myoepi_KRT15+ → Tumour | 0.77 | **≤ 0.60** | Same |
+| Myoepi_ACTA2+ F1 | 0.18 | **≥ 0.27** | Tumour misrouting reduced |
+| Myoepi_KRT15+ F1 | 0.21 | **≥ 0.27** | Same |
+| Mac2 lineage_recall | 0.34 | 0.32–0.36 | Aux Tum-Str doesn't see Immune samples; Mac2 should be unaffected |
+| Mac2 F1 | 0.060 | 0.05–0.07 | Should not regress |
+| InvT F1 | 0.745 | 0.72–0.75 | Slight risk — backbone gradient now has 3rd loss term, but 0.3 weight should be small enough |
+| Lineage macro F1 | 0.706 | ≥ 0.71 | Improved overall (Stromal subtypes recover) |
+| Subtype macro F1 | 0.307 | **≥ 0.32** | Myoepi gains compound |
+| Hierarchical accuracy | 0.544 | **≥ 0.55** | Net positive expected |
+
+### Decision rule for H
+
+| H outcome | Interpretation | Action |
+|---|---|---|
+| Mac2 F1 ≥ 0.05 AND Myoepi F1s ≥ 0.25 AND InvT F1 ≥ 0.72 | Plan H succeeds — fixes F1's main weakness without breaking it | **H is the new deployment model** |
+| Myoepi recovers but Mac2 regresses below 0.05 | Tum-Str aux head competes with Imm-Str through shared backbone | reduce `--aux-tumour-stromal-weight` to 0.15 and rerun |
+| Myoepi recovers but InvT regresses below 0.70 | Tum-Str aux loss is destabilising the Tumour head | drop `--aux-tumour-stromal-weight` to 0.15 and lengthen deferred ramp |
+| Nothing changes | Tum-Str aux head doesn't learn discriminative features | unblock `--aux-fusion-threshold` to 0.25 and re-evaluate; if still no change, accept F1 as final |
+
+### Compute estimate
+
+Same as F1: ~6 hours on RTX PRO 6000 at b128. Adding one extra Linear(800→2) head and one extra loss term has negligible compute overhead.
+
+---
+
+## Project status: F1 is current best; Plan H to be tested as final candidate.
