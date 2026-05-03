@@ -278,36 +278,72 @@ python run_evaluation.py \
 
 ## Hierarchical (stagewise)
 
-**Folder:** `hierarchical/`  
-Two-step stagewise pipeline. Trains separate models for each level of the hierarchy, supporting both ResNet-18 and ViT-B/16 backbones.
+**Folder:** `hierarchical/`
+Three-step stagewise pipeline that mirrors baseline's CLI style. Five flat
+classifiers are trained independently and chained at inference (L1 → L2). All
+three backbones (`resnet`, `vit`, `mobilenet`) are supported, the same as
+baseline.
 
-### Step 1 — Split data
+### Step 1 — Pre-split data
 ```bash
 cd hierarchical
-python step1_split.py --data-dir ../Data --output-dir h_data_splits
+python prepare_splits.py --split-mode spatial --metadata-dir ../Data/metadata_code
 ```
 
-Generates `h_data_splits/` with train/val/test CSVs, label maps, and class weights for every model variant.
+Generates `splits/` with train/val/test CSVs, label maps, and class weights for
+every model variant. Use `--split-mode random` to fall back to plain stratified
+shuffle (only for ablations — leakage-prone).
 
-### Step 2 — Train models
+### Step 2 — Train all five models
 ```bash
-cd hierarchical
-python step2_train.py
+python run_train.py --backbone vit --models all --epochs 30 --batch-size 32 \
+    --checkpoint-dir ../saved_models/stagewise
 ```
 
-You will be prompted to:
-1. Choose a **backbone**: `resnet18` or `vit_b16`
-2. Choose **which models** to train: `1 2 3`, `all`, etc.
+| `--models` token | Classes |
+|---|---:|
+| `flat`        | 14 |
+| `l1` / `l1_lineage` | 3 |
+| `l2-tumour`   | 4 |
+| `l2-immune`   | 5 |
+| `l2-stromal`  | 5 |
+| `all`         | trains all five |
 
-| # | Model | Classes |
-|---|---|---|
-| 1 | Flat | 14 |
-| 2 | Level 1 — Lineage | 3 |
-| 3 | Level 2 — Immune | 5 |
-| 4 | Level 2 — Stromal | 5 |
-| 5 | Level 2 — Tumor | 4 |
+Each task writes `best_checkpoint.pt`, `training_curves.png`, classification
+report, confusion matrix, and `train_summary.json` to
+`<checkpoint-dir>/<task>_<backbone>/`.
 
-Each run saves checkpoints, training curves, confusion matrices, and a classification report to `h_model_outputs/<model>_<backbone>/`.
+### Step 3 — Chained inference + evaluation
+```bash
+python run_evaluation.py --backbone vit \
+    --checkpoint-dir ../saved_models/stagewise \
+    --save-dir ../results/stagewise_eval_vit
+```
+
+Produces the same outputs as `baseline/run_evaluation.py`:
+`confusion_lineage.png`, `confusion_subtype_<lineage>.png` (×3),
+`subtype_per_class.png`, `metrics_summary.png`, `reliability_diagram.png`,
+`evaluation_summary.txt`, and Score-CAM overlays under `cams/`.
+
+See [hierarchical/README.md](hierarchical/README.md) for the full CLI reference.
+
+---
+
+## Compare the two pipelines
+
+Once both `baseline/run_evaluation.py` and `hierarchical/run_evaluation.py` have
+written their summaries on the same test split, generate a side-by-side report:
+
+```bash
+python scripts/compare_pipelines.py \
+    --baseline-eval results/eval_vit \
+    --stagewise-eval results/stagewise_eval_vit \
+    --output results/comparison/vit_compare.md
+```
+
+This produces a Markdown table + CSV listing every shared metric, the delta, and
+which pipeline wins; it also stitches the two `confusion_lineage.png` images
+side-by-side for quick visual diff.
 
 ---
 

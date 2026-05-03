@@ -9,6 +9,10 @@ from pathlib import Path
 import config
 
 
+# ------------------------------------------------------------
+# Summary / PCA Overlap
+# ------------------------------------------------------------
+
 def parse_summary(summary_path: Path):
     metrics = {}
     with summary_path.open("r", encoding="utf-8") as f:
@@ -56,9 +60,24 @@ def load_pca_overlap(path: Path):
     return overlap
 
 
+# ------------------------------------------------------------
+# Utility Functions
+# ------------------------------------------------------------
+
 def clip(x, lo, hi):
     return max(lo, min(hi, x))
 
+
+def canonical_to_flag_name(subtype_name: str):
+    s = subtype_name.lower()
+    s = s.replace("+", "")
+    s = s.replace("_", "-")
+    return s
+
+
+# ------------------------------------------------------------
+# Suggest Weights
+# ------------------------------------------------------------
 
 def suggest_weights(class_names, f1_per_class, support_per_class, pca_overlap, target_f1=0.7):
     supports = [max(1.0, float(s)) for s in support_per_class]
@@ -78,12 +97,9 @@ def suggest_weights(class_names, f1_per_class, support_per_class, pca_overlap, t
     return normalized
 
 
-def canonical_to_flag_name(subtype_name: str):
-    s = subtype_name.lower()
-    s = s.replace("+", "")
-    s = s.replace("_", "-")
-    return s
-
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description="Suggest --weight-* flags from evaluation summary.")
