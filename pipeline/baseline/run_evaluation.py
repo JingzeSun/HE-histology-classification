@@ -34,7 +34,11 @@ from .models import create_model
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
-    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint.")
+    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet", "foundation"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint. Pass 'foundation' explicitly together with --foundation-name and --foundation-checkpoint.")
+    parser.add_argument("--foundation-name", choices=["uni", "phikon"], default=None,
+                        help="Required when --model foundation. Which pathology SSL encoder was used.")
+    parser.add_argument("--foundation-checkpoint", type=str, default=None,
+                        help="Required when --model foundation. Path to encoder weights (file for UNI, directory for Phikon).")
     parser.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
@@ -45,12 +49,48 @@ def parse_args():
     parser.add_argument("--cam-count", type=int, default=6, help="Number of Grad-CAM samples to save.")
     parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on validation sample count for faster evaluation.")
     parser.add_argument("--hybrid", action="store_true", help="Evaluate including hybrid classes.")
+    parser.add_argument("--use-spatial-features", action="store_true",
+                        help="Enable spatial neighbor features (must match training-time setting). "
+                             "Auto-detected from checkpoint state_dict if --use-spatial-features is omitted.")
+    parser.add_argument("--use-shape-features", action="store_true",
+                        help="Enable per-cell morphology features (must match training-time setting). "
+                             "Auto-detected jointly with --use-spatial-features by inspecting the trained "
+                             "spatial_encoder's input dimension.")
+    parser.add_argument("--aux-fusion-threshold", type=float, default=0.0,
+                        help="If >0 and the checkpoint has an aux Immune-vs-Stromal head, fuse predictions: "
+                             "when |P(Immune)-P(Stromal)| < threshold, defer to aux head. Default 0 = main head only.")
+    parser.add_argument("--aux-tumour-stromal-fusion-threshold", type=float, default=0.0,
+                        help="Plan H. If >0 and the checkpoint has an aux Tumour-vs-Stromal head, fuse: "
+                             "when |P(Tumour)-P(Stromal)| < threshold, defer to that aux head. Default 0 = no fusion.")
     return parser.parse_args()
 
 
+<<<<<<< HEAD:pipeline/baseline/run_evaluation.py
 # ------------------------------------------------------------
 # Checkpoint Loading & Inference
 # ------------------------------------------------------------
+=======
+def _checkpoint_uses_spatial_features(state_dict) -> bool:
+    """Detect from state_dict whether training used spatial features."""
+    if not isinstance(state_dict, dict):
+        return False
+    return any(k.startswith("spatial_encoder.") for k in state_dict)
+
+
+def _detect_spatial_dim_from_checkpoint(state_dict):
+    """Read the spatial_encoder's first Linear input dim to recover total spatial_dim.
+
+    Returns None if the checkpoint has no spatial encoder.
+    """
+    if not isinstance(state_dict, dict):
+        return None
+    for k, v in state_dict.items():
+        if k.startswith("spatial_encoder.") and k.endswith(".weight") and v.ndim == 2:
+            # The first Linear of the encoder maps spatial_dim → 32
+            return int(v.shape[1])
+    return None
+
+>>>>>>> main:baseline/run_evaluation.py
 
 def _extract_state_dict(payload):
     if isinstance(payload, dict):
@@ -64,11 +104,30 @@ def _infer_model_from_state_dict(state_dict):
     if not isinstance(state_dict, dict):
         return "resnet"
     keys = state_dict.keys()
+    # Phikon (HuggingFace AutoModel wrapped via _PhikonWrap.self.hf)
+    if any(k.startswith("backbone.hf.") for k in keys):
+        return "foundation"
+    # UNI / other timm-based foundation backbones — they use cls_token (no underscore variant differs)
+    if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
+        return "foundation"
+    # torchvision vit_b_16
     if any(k.startswith("backbone.class_token") or k.startswith("backbone.encoder") for k in keys):
         return "vit"
     if any(k.startswith("backbone.features.") for k in keys):
         return "mobilenet"
     return "resnet"
+
+
+def _infer_foundation_name_from_state_dict(state_dict):
+    """Heuristic: foundation/Phikon has 'backbone.hf.' prefix; UNI uses raw timm keys."""
+    if not isinstance(state_dict, dict):
+        return None
+    keys = state_dict.keys()
+    if any(k.startswith("backbone.hf.") for k in keys):
+        return "phikon"
+    if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
+        return "uni"
+    return None
 
 
 def _infer_head_from_state_dict(state_dict):
@@ -84,17 +143,118 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
     if not isinstance(state_dict, dict):
         raise RuntimeError(f"Unsupported weights format in {weights_path}")
 
+    # Architecture additions (Step 3 / Step 2) are not present in older checkpoints.
+    # These keys can be safely re-initialised — the model still works, but features
+    # using these heads (aux fusion, spatial features) will be no-ops or use random init.
+    BACKWARD_COMPAT_OPTIONAL_PREFIXES = (
+        "aux_immune_stromal_head.",   # added in Step 3
+        "aux_tumour_stromal_head.",   # added in Plan H (Section 55)
+        "spatial_encoder.",           # added in Step 2
+    )
+
     try:
-        model.load_state_dict(state_dict)
+        model.load_state_dict(state_dict, strict=True)
         return
-    except RuntimeError as exc:
+    except RuntimeError:
+        pass  # Try the lenient path below.
+
+    # Lenient retry: only allow the well-known optional architecture additions to be missing.
+    # Any unexpected missing/extra key still raises.
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    bad_missing = [k for k in missing if not k.startswith(BACKWARD_COMPAT_OPTIONAL_PREFIXES)]
+    if bad_missing or unexpected:
         msg = (
-            f"Failed to load weights from {weights_path}. "
-            "If this file is a training checkpoint container, pass --weights to best_checkpoint.pt or last_checkpoint.pt; "
-            "if model head differs, set --head mlp/linear to match training. "
+            f"Failed to load weights from {weights_path}.\n"
+            f"  unexpected keys: {unexpected}\n"
+            f"  unexpected-missing keys: {bad_missing}\n"
+            "If model head differs, set --head mlp/linear to match training. "
             "If this checkpoint was trained with an older model implementation, retrain or export a compatible state_dict."
         )
-        raise RuntimeError(msg) from exc
+        raise RuntimeError(msg)
+    # Only optional architecture additions are missing — accept with a warning.
+    print(
+        f"NOTE: checkpoint does not contain optional newer architecture parts {missing}. "
+        f"They were initialised randomly; aux fusion / spatial features will be no-ops "
+        f"or untrained. This is normal when re-evaluating older checkpoints.",
+        flush=True,
+    )
+
+
+def _compute_subtype_lineage_breakdown(
+    lineage_targets, lineage_preds,
+    subtype_targets, lineages,
+):
+    """For each (gt_lineage, gt_subtype), compute predicted lineage distribution.
+
+    Returns: dict mapping (lin_idx, sub_idx) → {
+        "name": str (e.g. 'Macrophages_2'),
+        "support": int,
+        "lineage_recall": float,           # fraction predicted as correct lineage
+        "predicted_dist": list[float],     # P(predicted_lineage | gt_subtype)
+    }
+    """
+    breakdown = {}
+    for lin_idx, lin_name in enumerate(lineages):
+        if lin_name not in config.SUBTYPE_MAP:
+            continue
+        subtypes = config.SUBTYPE_MAP[lin_name]
+        for sub_idx, sub_name in enumerate(subtypes):
+            mask = (lineage_targets == lin_idx) & (subtype_targets == sub_idx)
+            n = int(mask.sum())
+            if n == 0:
+                continue
+            preds = lineage_preds[mask]
+            dist = [float((preds == k).sum()) / n for k in range(len(lineages))]
+            breakdown[(lin_idx, sub_idx)] = {
+                "name": sub_name,
+                "support": n,
+                "lineage_recall": dist[lin_idx],
+                "predicted_dist": dist,
+            }
+    return breakdown
+
+
+def _plot_subtype_lineage_breakdown(breakdown, lineages, output_dir):
+    """One stacked-bar figure per lineage: x-axis = subtypes within lineage, bars stacked by predicted lineage."""
+    saved = []
+    palette = ["#E53935", "#1E88E5", "#43A047"]  # Tumour, Immune, Stromal
+    for lin_idx, lin_name in enumerate(lineages):
+        rows = [(k, v) for k, v in breakdown.items() if k[0] == lin_idx]
+        if not rows:
+            continue
+        rows.sort(key=lambda kv: kv[0][1])
+        names = [v["name"] for _, v in rows]
+        supports = [v["support"] for _, v in rows]
+        dist = np.array([v["predicted_dist"] for _, v in rows])  # (n_sub, n_lineage)
+
+        fig, ax = plt.subplots(figsize=(max(7, len(names) * 1.1), 5))
+        x = np.arange(len(names))
+        bottom = np.zeros(len(names))
+        for k in range(len(lineages)):
+            color = palette[k] if k < len(palette) else "#888888"
+            label = f"Predicted {lineages[k]}"
+            ax.bar(x, dist[:, k], bottom=bottom, color=color, alpha=0.85, label=label, edgecolor="white")
+            bottom += dist[:, k]
+
+        for i, sup in enumerate(supports):
+            ax.text(i, 1.02, f"n={sup}", ha="center", va="bottom", fontsize=8, color="black")
+            recall = dist[i, lin_idx]
+            ax.text(i, recall / 2, f"{recall:.2f}", ha="center", va="center", fontsize=9,
+                    color="white", fontweight="bold")
+
+        ax.set_xticks(x)
+        ax.set_xticklabels([n.replace("_", "\n") for n in names], fontsize=9)
+        ax.set_ylim(0, 1.18)
+        ax.set_ylabel("Predicted lineage fraction (per GT subtype)")
+        ax.set_title(f"Lineage prediction breakdown for GT {lin_name} subtypes")
+        ax.legend(loc="upper right", fontsize=8)
+        ax.grid(axis="y", alpha=0.3)
+        plt.tight_layout()
+        fname = f"lineage_breakdown_{lin_name.lower()}.png"
+        fig.savefig(output_dir / fname, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        saved.append(fname)
+    return saved
 
 
 def _plot_lineage_subtype_breakdown(
@@ -183,6 +343,30 @@ def main():
 
     inferred_model = _infer_model_from_state_dict(state_dict)
     inferred_head = _infer_head_from_state_dict(state_dict)
+    inferred_foundation_name = _infer_foundation_name_from_state_dict(state_dict)
+
+    # Detect what spatial/shape features the checkpoint was trained with.
+    # The spatial_encoder's input dim is the SUM of (5 if spatial) + (7 if shape).
+    ckpt_spatial_dim = _detect_spatial_dim_from_checkpoint(state_dict)
+    if ckpt_spatial_dim is None:
+        # No spatial encoder in checkpoint → CLI flags decide (but lookup will be zero
+        # since spatial_dim_for_model below ends up = 0 unless user forces it).
+        use_spatial = args.use_spatial_features
+        use_shape = args.use_shape_features
+    else:
+        # Reverse-engineer the combination from the encoder's input dim.
+        # 5 = spatial only ; 7 = shape only ; 12 = both.
+        if ckpt_spatial_dim == 5:
+            use_spatial, use_shape = True, False
+        elif ckpt_spatial_dim == 7:
+            use_spatial, use_shape = False, True
+        elif ckpt_spatial_dim == 12:
+            use_spatial, use_shape = True, True
+        else:
+            print(f"WARNING: spatial_encoder input dim={ckpt_spatial_dim} doesn't match a known "
+                  f"(spatial=5, shape=7, both=12) combination. Falling back to CLI flags.", flush=True)
+            use_spatial = args.use_spatial_features
+            use_shape = args.use_shape_features
 
     resolved_model = inferred_model if args.model == "auto" else args.model
     resolved_head = inferred_head if args.head == "auto" else args.head
@@ -200,13 +384,32 @@ def main():
         )
         resolved_head = inferred_head
 
+    # Resolve foundation-specific args (only relevant when resolved_model == "foundation").
+    resolved_foundation_name = args.foundation_name or inferred_foundation_name
+    resolved_foundation_checkpoint = args.foundation_checkpoint
+    if resolved_model == "foundation":
+        if resolved_foundation_name is None:
+            raise ValueError(
+                "Could not infer foundation backbone from checkpoint. "
+                "Pass --foundation-name {uni|phikon} explicitly."
+            )
+        if resolved_foundation_checkpoint is None:
+            raise ValueError(
+                "--foundation-checkpoint is required when --model foundation. "
+                "Use the same path you used for training (e.g. ./pretrained/phikon for Phikon, "
+                "./pretrained/uni/pytorch_model.bin for UNI)."
+            )
+
     print(
         f"Starting evaluation: model={resolved_model}, head={resolved_head}, "
+        f"foundation={resolved_foundation_name if resolved_model == 'foundation' else 'n/a'}, "
         f"weights={args.weights}, batch_size={args.batch_size}, cam_count={args.cam_count}, split_mode={args.split_mode}",
         flush=True,
     )
 
     # End-to-end evaluation
+    print(f"Spatial neighbor features: {'ENABLED' if use_spatial else 'disabled'} | "
+          f"Shape features: {'ENABLED' if use_shape else 'disabled'}", flush=True)
     print("Building validation loader...", flush=True)
     _, val_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
@@ -217,6 +420,8 @@ def main():
             "tile_size":    args.spatial_tile_size,
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
+        use_spatial_features=use_spatial,
+        use_shape_features=use_shape,
     )
     val_dataset = val_loader.dataset
 
@@ -235,11 +440,20 @@ def main():
 
     print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
+    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    spatial_dim_for_model = (
+        (SPATIAL_FEATURE_DIM if use_spatial else 0)
+        + (SHAPE_FEATURE_DIM if use_shape else 0)
+    )
     model = create_model(
         resolved_model,
         num_lineages=len(lineages),
         subtype_counts=subtype_counts,
         mlp_head=(resolved_head == "mlp"),
+        spatial_dim=spatial_dim_for_model,
+        foundation_name=resolved_foundation_name if resolved_model == "foundation" else None,
+        foundation_checkpoint=resolved_foundation_checkpoint if resolved_model == "foundation" else None,
+        foundation_freeze=True,  # eval always uses frozen backbone (matches typical training)
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
@@ -254,11 +468,19 @@ def main():
     images_for_cam = []
     sample_paths = []
 
+    aux_logits_all = []
+    aux_ts_logits_all = []
     with torch.no_grad():
-        for batch_idx, (images, lineage_label_batch, subtype_label_batch) in enumerate(val_loader, 1):
+        for batch_idx, batch in enumerate(val_loader, 1):
+            images, spatial, lineage_label_batch, subtype_label_batch = batch
             images = images.to(config.DEVICE)
-            outputs = model(images)
+            spatial = spatial.to(config.DEVICE)
+            outputs = model(images, spatial=spatial)
             lineage_logits.append(outputs["lineage"].cpu())
+            if "aux_immune_stromal" in outputs:
+                aux_logits_all.append(outputs["aux_immune_stromal"].cpu())
+            if "aux_tumour_stromal" in outputs:
+                aux_ts_logits_all.append(outputs["aux_tumour_stromal"].cpu())
             lineage_targets.append(lineage_label_batch.cpu())
             subtype_targets.append(subtype_label_batch.cpu())
             start_idx = (batch_idx - 1) * args.batch_size
@@ -287,6 +509,50 @@ def main():
     lineage_logits = torch.cat(lineage_logits, dim=0)
     lineage_targets = torch.cat(lineage_targets, dim=0).numpy()
     subtype_targets = torch.cat(subtype_targets, dim=0).numpy()
+
+    # Apply auxiliary Immune-vs-Stromal fusion if requested AND model has the aux head.
+    if args.aux_fusion_threshold > 0.0 and len(aux_logits_all) > 0:
+        aux_logits_cat = torch.cat(aux_logits_all, dim=0).numpy()
+        main_probs = torch.softmax(lineage_logits, dim=1).numpy()
+        immune_idx = config.LINEAGES.index("Immune")
+        stromal_idx = config.LINEAGES.index("Stromal")
+        main_preds = lineage_logits.numpy().argmax(axis=1)
+        is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
+        uncertain = is_imm_or_str & (np.abs(main_probs[:, immune_idx] - main_probs[:, stromal_idx]) < args.aux_fusion_threshold)
+        n_fused = int(uncertain.sum())
+        print(f"Aux fusion (Imm-Str): replacing {n_fused}/{len(main_preds)} uncertain Immune/Stromal predictions "
+              f"(threshold={args.aux_fusion_threshold}).", flush=True)
+        if n_fused > 0:
+            aux_pred = aux_logits_cat.argmax(axis=1)  # 0=Immune, 1=Stromal
+            new_lineage = np.where(aux_pred == 0, immune_idx, stromal_idx).astype(np.int64)
+            # Build a fused lineage logits: keep original logits but force the predicted class
+            # to match the fused decision by setting that class's logit to a high value.
+            fused = lineage_logits.numpy().copy()
+            for i in np.where(uncertain)[0]:
+                fused[i] = lineage_logits.numpy()[i].copy()
+                fused[i, new_lineage[i]] = fused[i].max() + 5.0  # ensure argmax flips
+            lineage_logits = torch.from_numpy(fused)
+
+    # Plan H: Apply auxiliary Tumour-vs-Stromal fusion if requested AND model has it.
+    if args.aux_tumour_stromal_fusion_threshold > 0.0 and len(aux_ts_logits_all) > 0:
+        aux_ts_cat = torch.cat(aux_ts_logits_all, dim=0).numpy()
+        main_probs = torch.softmax(lineage_logits, dim=1).numpy()
+        tumour_idx = config.LINEAGES.index("Tumour")
+        stromal_idx = config.LINEAGES.index("Stromal")
+        main_preds = lineage_logits.numpy().argmax(axis=1)
+        is_tum_or_str = (main_preds == tumour_idx) | (main_preds == stromal_idx)
+        uncertain = is_tum_or_str & (np.abs(main_probs[:, tumour_idx] - main_probs[:, stromal_idx]) < args.aux_tumour_stromal_fusion_threshold)
+        n_fused = int(uncertain.sum())
+        print(f"Aux fusion (Tum-Str): replacing {n_fused}/{len(main_preds)} uncertain Tumour/Stromal predictions "
+              f"(threshold={args.aux_tumour_stromal_fusion_threshold}).", flush=True)
+        if n_fused > 0:
+            aux_pred = aux_ts_cat.argmax(axis=1)  # 0=Tumour, 1=Stromal
+            new_lineage = np.where(aux_pred == 0, tumour_idx, stromal_idx).astype(np.int64)
+            fused = lineage_logits.numpy().copy()
+            for i in np.where(uncertain)[0]:
+                fused[i] = lineage_logits.numpy()[i].copy()
+                fused[i, new_lineage[i]] = fused[i].max() + 5.0
+            lineage_logits = torch.from_numpy(fused)
 
     lineage_metrics = compute_lineage_metrics(lineage_logits.numpy(), lineage_targets)
     subtype_metrics = compute_subtype_metrics(
@@ -402,6 +668,31 @@ def main():
     for fname in saved_breakdowns:
         print(f"Saved {fname}", flush=True)
 
+    # --- Lineage-level diagnosis: for each GT subtype, what fraction goes to each predicted lineage? ---
+    # This directly tests "Mac2 is misclassified as Stromal at the lineage head" hypothesis.
+    subtype_lineage_breakdown = _compute_subtype_lineage_breakdown(
+        lineage_targets,
+        lineage_metrics["predictions"],
+        subtype_targets,
+        config.LINEAGES,
+    )
+    saved_breakdown_pngs = _plot_subtype_lineage_breakdown(
+        subtype_lineage_breakdown, config.LINEAGES, output_dir,
+    )
+    for fname in saved_breakdown_pngs:
+        print(f"Saved {fname}", flush=True)
+
+    print("\nLineage-level recall per subtype (target lineage fraction):")
+    breakdown_lines = []
+    for (lin_idx, _), info in sorted(subtype_lineage_breakdown.items()):
+        lin_name = config.LINEAGES[lin_idx]
+        dist_str = ", ".join(f"{config.LINEAGES[k]}={info['predicted_dist'][k]:.2f}"
+                             for k in range(len(config.LINEAGES)))
+        line = (f"  {lin_name}/{info['name']:<25s} (n={info['support']:>5d}) "
+                f"-> recall={info['lineage_recall']:.3f}  [{dist_str}]")
+        print(line)
+        breakdown_lines.append(line)
+
     # --- Subtype per-class bar chart ---
     n_cls = len(subtype_metrics["f1_per_class"])
     # Try to get real subtype names; fall back to indices
@@ -472,6 +763,9 @@ def main():
         fp.write("\nHierarchical metrics:\n")
         for key, value in hierarchical.items():
             fp.write(f"{key}: {value}\n")
+        fp.write("\nLineage-level recall per subtype:\n")
+        for line in breakdown_lines:
+            fp.write(line + "\n")
 
     total_elapsed = time.time() - start_time
     print(f"Saved results to {output_dir}")

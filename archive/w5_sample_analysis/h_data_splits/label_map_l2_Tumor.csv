@@ -1,0 +1,5 @@
+class_name,label
+DCIS_1,0
+DCIS_2,1
+Invasive_Tumor,2
+Prolif_Invasive_Tumor,3

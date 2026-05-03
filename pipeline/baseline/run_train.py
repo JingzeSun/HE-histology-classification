@@ -25,7 +25,18 @@ def _parse_int_list(text: str):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Train hierarchical cell classifiers (end-to-end).")
-    parser.add_argument("--model", choices=["vit", "mobilenet", "resnet"], default="resnet", help="Backbone model to train.")
+    parser.add_argument("--model", choices=["vit", "mobilenet", "resnet", "foundation"], default="resnet",
+                        help="Backbone model to train. 'foundation' = pathology SSL encoder (UNI/Phikon/...) — "
+                             "see models.foundation_loader for supported encoders. Requires --foundation-name "
+                             "and --foundation-checkpoint.")
+    parser.add_argument("--foundation-name", choices=["uni", "phikon"], default=None,
+                        help="Which foundation model to use when --model foundation. Loaders are in "
+                             "models.foundation_loader.")
+    parser.add_argument("--foundation-checkpoint", type=str, default=None,
+                        help="Path to foundation model weights (downloaded separately via huggingface-cli).")
+    parser.add_argument("--foundation-no-freeze", action="store_true",
+                        help="Fine-tune the foundation backbone instead of using it as a frozen feature extractor. "
+                             "Default: backbone is frozen (linear-probe-style fast training).")
     parser.add_argument("--epochs", type=int, default=12, help="Number of training epochs.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for training and validation.")
     parser.add_argument("--lr", type=float, default=2e-4, help="Initial learning rate.")
@@ -51,7 +62,45 @@ def parse_args():
     parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
-    parser.add_argument("--no-extra-aug", action="store_true", help="Disable GaussianBlur and ElasticTransform (keeps all other augmentations). For ablation vs the full aug pipeline.")
+    parser.add_argument("--use-spatial-features", action="store_true",
+                        help="Enable spatial neighbor features (5-dim per cell from cbr.csv): "
+                             "local density, kNN distances, neighborhood eccentricity. "
+                             "Designed to capture Immune-clustering vs Stromal-elongation context.")
+    parser.add_argument("--use-shape-features", action="store_true",
+                        help="Enable per-cell morphology features (7-dim from cbr.csv vertices): "
+                             "area, perimeter, circularity, eccentricity, major/minor axis, aspect ratio. "
+                             "Direct signal for distinguishing round Immune nuclei from elongated Stromal nuclei. "
+                             "Can be combined with --use-spatial-features (concatenated).")
+    parser.add_argument("--aux-immune-stromal-weight", type=float, default=0.0,
+                        help="Weight for the auxiliary Immune-vs-Stromal binary head loss. "
+                             "0 disables this head entirely. Recommended: 0.3-0.5. "
+                             "Trained with focal loss on samples where GT lineage in {Immune, Stromal}.")
+    parser.add_argument("--aux-focal-gamma", type=float, default=2.0,
+                        help="Focal-loss gamma applied only to the auxiliary Immune-vs-Stromal head. "
+                             "Higher = focus more on hard-to-classify samples (e.g., Mac2 morphologically similar to Stromal).")
+    parser.add_argument("--aux-fusion-threshold", type=float, default=0.0,
+                        help="At inference, when main lineage head's |P(Immune) - P(Stromal)| < this threshold, "
+                             "defer to the aux head. 0 disables fusion (aux head is auxiliary supervision only). "
+                             "Recommended: 0.15-0.25 once aux head is trained.")
+    # Plan H: parallel Tumour-vs-Stromal aux head — addresses Myoepi → Tumour misrouting
+    parser.add_argument("--aux-tumour-stromal-weight", type=float, default=0.0,
+                        help="Weight for the Plan H Tumour-vs-Stromal binary aux head loss. "
+                             "0 disables this head entirely. Recommended: 0.3 (lower than Imm-Str's 0.5 — "
+                             "Myoepi misrouting is less catastrophic than Mac2's). "
+                             "Trained with focal loss on samples where GT lineage in {Tumour, Stromal}.")
+    parser.add_argument("--aux-tumour-stromal-focal-gamma", type=float, default=2.0,
+                        help="Focal-loss gamma for the Tumour-vs-Stromal aux head. "
+                             "Higher = focus more on Myoepi-like cells that get confused with Tumour.")
+    parser.add_argument("--aux-tumour-stromal-fusion-threshold", type=float, default=0.0,
+                        help="At inference, when main head's |P(Tumour) - P(Stromal)| < this threshold, "
+                             "defer to the Tumour-vs-Stromal aux head. Recommended: 0.20.")
+    parser.add_argument("--no-extra-aug", action="store_true", help="Disable BOTH GaussianBlur AND ElasticTransform (legacy compatibility flag).")
+    parser.add_argument("--no-gaussian-blur", action="store_true", help="Disable GaussianBlur only (keeps ElasticTransform if --no-extra-aug is also off).")
+    parser.add_argument("--no-elastic-transform", action="store_true", help="Disable ElasticTransform only. Recommended: elastic deformation destroys nuclear shape (eccentricity, elongation) which is critical for distinguishing Stromal vs Immune cells.")
+    parser.add_argument("--stain-aug", action="store_true",
+                        help="Enable HED stain augmentation: perturbs H/E channel intensities in OD space "
+                             "to simulate inter-batch / inter-scanner stain variability. Cheap and effective for "
+                             "H&E robustness (much cheaper than full Macenko per-image normalization).")
     parser.add_argument("--subset", type=float, default=1.0, help="Fraction of training set to use (e.g. 0.2 for quick ablation). Stratified by lineage.")
     parser.add_argument("--deferred-reweight-start", type=int, default=1,
                         help="Epoch to start applying class weights (deferred reweighting).")
@@ -184,6 +233,8 @@ def _build_loaders_from_args(args):
         include_hybrid=args.hybrid,
         augment=not args.no_augment,
         extra_aug=not args.no_extra_aug,
+        use_spatial_features=args.use_spatial_features,
+        use_shape_features=args.use_shape_features,
         subset_fraction=args.subset,
         split_mode=args.split_mode,
         split_options={
@@ -196,6 +247,9 @@ def _build_loaders_from_args(args):
             "sizes":         _parse_int_list(args.multiscale_sizes),
             "crop_scale_min": args.crop_scale_min,
             "crop_scale_max": args.crop_scale_max,
+            "gaussian_blur":     not args.no_gaussian_blur,
+            "elastic_transform": not args.no_elastic_transform,
+            "stain_aug":         args.stain_aug,
         },
         sampler_options={
             "mode":          args.subtype_balanced_sampling,
@@ -262,11 +316,20 @@ def main():
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
 
+    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    spatial_dim = (
+        (SPATIAL_FEATURE_DIM if args.use_spatial_features else 0)
+        + (SHAPE_FEATURE_DIM if args.use_shape_features else 0)
+    )
     model = create_model(
         args.model,
         num_lineages=len(lineages),
         subtype_counts=subtype_counts,
         mlp_head=(args.head == "mlp"),
+        spatial_dim=spatial_dim,
+        foundation_name=args.foundation_name,
+        foundation_checkpoint=args.foundation_checkpoint,
+        foundation_freeze=not args.foundation_no_freeze,
     )
     if args.dino_init:
         if args.model != "vit":
@@ -300,6 +363,12 @@ def main():
         best_lineage_weight=args.best_lineage_weight,
         best_subtype_weight=args.best_subtype_weight,
         best_minority_weight=args.best_minority_weight,
+        aux_immune_stromal_weight=args.aux_immune_stromal_weight,
+        aux_focal_gamma=args.aux_focal_gamma,
+        aux_fusion_threshold=args.aux_fusion_threshold,
+        aux_tumour_stromal_weight=args.aux_tumour_stromal_weight,
+        aux_tumour_stromal_focal_gamma=args.aux_tumour_stromal_focal_gamma,
+        aux_tumour_stromal_fusion_threshold=args.aux_tumour_stromal_fusion_threshold,
     )
 
     print("Training completed. Saving final weights...", flush=True)
