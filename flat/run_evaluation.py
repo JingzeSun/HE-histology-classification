@@ -290,24 +290,72 @@ def _plot_reliability(probs: np.ndarray, targets: np.ndarray, output_path: Path,
 
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     bin_centers = (bins[:-1] + bins[1:]) / 2.0
-    bin_acc = np.zeros(n_bins)
-    bin_conf = np.zeros(n_bins)
+
+    bin_acc = np.full(n_bins, np.nan)
+    bin_conf = np.full(n_bins, np.nan)
+    bin_counts = np.zeros(n_bins, dtype=int)
 
     for i in range(n_bins):
         mask = (confidences > bins[i]) & (confidences <= bins[i + 1])
+        bin_counts[i] = int(mask.sum())
         if mask.any():
             bin_acc[i] = accuracies[mask].mean()
             bin_conf[i] = confidences[mask].mean()
 
-    fig, ax = plt.subplots(figsize=(8, 6))
-    ax.plot(bin_centers, bin_acc, marker="o", label="Accuracy")
-    ax.plot(bin_centers, bin_conf, marker="s", label="Confidence")
-    ax.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Perfect calibration")
-    ax.set_xlabel("Confidence")
+    # ECE for the title
+    n_total = len(confidences)
+    nz = bin_counts > 0
+    ece = float(((bin_counts[nz] / n_total) * np.abs(bin_acc[nz] - bin_conf[nz])).sum())
+    overall_acc = accuracies.mean()
+    overall_conf = confidences.mean()
+
+    fig, (ax, ax_hist) = plt.subplots(
+        2, 1, figsize=(9, 7),
+        gridspec_kw={"height_ratios": [3, 1]}, sharex=True,
+    )
+
+    ax.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Perfect calibration", linewidth=1.5)
+
+    # Reliability gap bars (where accuracy differs from confidence): drawn under the lines
+    for i in range(n_bins):
+        if bin_counts[i] == 0:
+            continue
+        bottom = min(bin_acc[i], bin_conf[i])
+        height = abs(bin_acc[i] - bin_conf[i])
+        ax.bar(bin_centers[i], height, bottom=bottom, width=1.0 / n_bins * 0.9,
+               color="#FFCDD2", alpha=0.5, edgecolor="none", zorder=0)
+
+    # Lines only across non-empty bins (no spurious cliff to zero on empty bins)
+    valid = ~np.isnan(bin_acc)
+    ax.plot(bin_centers[valid], bin_acc[valid],  marker="o", label="Accuracy",   color="#1E88E5", zorder=3)
+    ax.plot(bin_centers[valid], bin_conf[valid], marker="s", label="Confidence", color="#FB8C00", zorder=2)
+
+    # Annotate sample count above each non-empty bin
+    for i in range(n_bins):
+        if bin_counts[i] > 0:
+            ax.text(bin_centers[i], 1.02, f"n={bin_counts[i]}",
+                    ha="center", va="bottom", fontsize=7, color="#555555", rotation=0)
+
+    ax.set_ylim(0, 1.10)
     ax.set_ylabel("Accuracy")
-    ax.set_title("Reliability diagram (flat 14-class)")
+    ax.set_title(
+        f"Reliability diagram (flat 14-class)   |   "
+        f"ECE = {ece:.3f}   acc = {overall_acc:.3f}   conf = {overall_conf:.3f}"
+    )
     ax.legend(loc="lower right")
     ax.grid(alpha=0.3)
+
+    # Bottom panel: bin sample-count histogram so you can see how confident the model usually is
+    ax_hist.bar(bin_centers, bin_counts, width=1.0 / n_bins * 0.9,
+                color="#90A4AE", alpha=0.85, edgecolor="white")
+    for i, c in enumerate(bin_counts):
+        if c > 0:
+            ax_hist.text(bin_centers[i], c, f"{c}", ha="center", va="bottom", fontsize=7, color="#333333")
+    ax_hist.set_xlim(0, 1)
+    ax_hist.set_xlabel("Confidence")
+    ax_hist.set_ylabel("# samples")
+    ax_hist.grid(axis="y", alpha=0.3)
+
     plt.tight_layout()
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -528,7 +576,7 @@ def main():
         cm_sub = sk_confusion_matrix(tgt_local, local_preds, labels=labels_local)
         # Drop the "other-lineage" row at the bottom but keep the column to communicate routing-out.
         cm_sub_view = cm_sub[:n_sub, :]
-        col_labels = subtypes + [f"Other lineage"]
+        col_labels = subtypes + ["Other lineage"]
         row_labels = subtypes
         fig, ax = plt.subplots(figsize=(max(5, (n_sub + 1) * 1.4), max(4, n_sub * 1.2)))
         im = ax.imshow(cm_sub_view, cmap=plt.cm.Blues)
