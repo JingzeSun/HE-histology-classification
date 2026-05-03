@@ -47,6 +47,8 @@ def parse_args():
     p.add_argument("--warmup-ratio", type=float, default=0.1)
     p.add_argument("--grad-clip-norm", type=float, default=1.0)
     p.add_argument("--label-smoothing", type=float, default=0.0)
+    p.add_argument("--focal-gamma", type=float, default=0.0,
+                   help="Focal-loss gamma. 0.0 = plain CE; 2.0 is the standard long-tail value.")
     p.add_argument("--patience", type=int, default=15,
                    help="Epochs of no val macro_f1 improvement before early stopping.")
     p.add_argument("--no-augment", action="store_true",
@@ -107,6 +109,7 @@ def main():
         grad_clip_norm=args.grad_clip_norm,
         label_smoothing=args.label_smoothing,
         class_weights=class_weights,
+        focal_gamma=args.focal_gamma,
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else config.MODEL_ROOT,
         patience=args.patience,
     )

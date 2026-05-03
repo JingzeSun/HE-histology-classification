@@ -27,7 +27,18 @@ def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):
     return LambdaLR(optimizer, lr_lambda=lr_lambda)
 
 
-def _evaluate(model, loader, device, class_weights=None):
+def _focal_ce(logits, targets, gamma=0.0, weight=None, label_smoothing=0.0):
+    """Class-weighted focal cross-entropy. gamma=0.0 is plain CE."""
+    if gamma <= 0.0:
+        return F.cross_entropy(logits, targets, weight=weight,
+                               label_smoothing=label_smoothing)
+    ce = F.cross_entropy(logits, targets, weight=weight,
+                         label_smoothing=label_smoothing, reduction='none')
+    pt = torch.exp(-ce)
+    return ((1.0 - pt) ** gamma * ce).mean()
+
+
+def _evaluate(model, loader, device, class_weights=None, focal_gamma=0.0):
     model.eval()
     total_loss = 0.0
     n = 0
@@ -37,7 +48,8 @@ def _evaluate(model, loader, device, class_weights=None):
             images = images.to(device)
             labels = labels.to(device)
             logits = model(images)
-            loss = F.cross_entropy(logits, labels, weight=class_weights)
+            loss = _focal_ce(logits, labels, gamma=focal_gamma,
+                             weight=class_weights)
             total_loss += loss.item() * images.size(0)
             n += images.size(0)
             preds = logits.argmax(dim=1)
@@ -65,6 +77,7 @@ def train_flat(
     grad_clip_norm: float = 1.0,
     label_smoothing: float = 0.0,
     class_weights: torch.Tensor = None,
+    focal_gamma: float = 0.0,
     checkpoint_dir: Path = None,
     patience: int = 15,
 ):
@@ -106,8 +119,9 @@ def train_flat(
 
             optimizer.zero_grad()
             logits = model(images)
-            loss = F.cross_entropy(
+            loss = _focal_ce(
                 logits, labels,
+                gamma=focal_gamma,
                 weight=class_weights,
                 label_smoothing=label_smoothing,
             )
@@ -131,7 +145,8 @@ def train_flat(
                 )
 
         train_loss = running / max(1, n_seen)
-        val_metrics = _evaluate(model, val_loader, device, class_weights=class_weights)
+        val_metrics = _evaluate(model, val_loader, device,
+                                class_weights=class_weights, focal_gamma=focal_gamma)
         elapsed = time.time() - t0
         print(
             f"Epoch {epoch}/{epochs} | train_loss={train_loss:.4f} | "
