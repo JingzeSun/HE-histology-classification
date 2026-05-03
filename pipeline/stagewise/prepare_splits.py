@@ -51,6 +51,10 @@ DEFAULT_SEED = 3888
 DEFAULT_TILE_SIZE = 1024
 
 
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Stage 1: prepare splits for stagewise hierarchical training.")
     parser.add_argument("--data-dir", type=str, default=None,
@@ -69,6 +73,10 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed.")
     return parser.parse_args()
 
+
+# ------------------------------------------------------------
+# Dataset Scan
+# ------------------------------------------------------------
 
 def _scan_dataset(data_root: Path) -> pd.DataFrame:
     """Scan Data/<class>/<image>.png and return a DataFrame."""
@@ -89,6 +97,10 @@ def _scan_dataset(data_root: Path) -> pd.DataFrame:
             })
     return pd.DataFrame(records)
 
+
+# ------------------------------------------------------------
+# Splitting Strategies
+# ------------------------------------------------------------
 
 def _stratified_random_split(df: pd.DataFrame, seed: int):
     """70/15/15 random stratified split on class_name (matches step1_split.py legacy behaviour)."""
@@ -154,6 +166,10 @@ def _stratified_spatial_split(df: pd.DataFrame, metadata_dir: Path, tile_size: i
     return df_train, df_val, df_test
 
 
+# ------------------------------------------------------------
+# Class Weights & Plot
+# ------------------------------------------------------------
+
 def _compute_weights(labels: pd.Series, label_names):
     """Inverse-frequency class weights: w = n_total / (n_classes * count). Identical
     to legacy step1_split.compute_weights and aligns with sklearn 'balanced' mode."""
@@ -183,6 +199,10 @@ def _save_class_distribution_plot(df_clean: pd.DataFrame, out_path: Path):
     plt.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close()
 
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     args = parse_args()

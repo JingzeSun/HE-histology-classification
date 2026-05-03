@@ -122,6 +122,10 @@ def _load_flat_classifier(ckpt_path: Path, backbone: str, num_classes: int):
     return model
 
 
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
+
 def parse_args():
     p = argparse.ArgumentParser(description="Stagewise hierarchical evaluation (chained L1->L2 inference).")
     p.add_argument("--model", dest="model", choices=("resnet", "vit", "mobilenet"), required=True,
@@ -148,6 +152,10 @@ def parse_args():
         warnings.warn("--backbone is deprecated; use --model instead.", DeprecationWarning, stacklevel=2)
     return args
 
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     args = parse_args()

@@ -71,16 +71,15 @@ TASK_ALIASES = {
 }
 
 
-# ------------------------------------------------------------
-# Model wrapper: flat classifier whose forward returns {"logits": ...}.
-# The dict shape lets evaluation/gradcam.ScoreCAM work without changes.
-# FlatClassifier and create_flat_model are imported from .models above.
-# ------------------------------------------------------------
+# Note: FlatClassifier returns {"logits": ...}; the dict shape lets
+# evaluation/gradcam.ScoreCAM work without modification. FlatClassifier
+# and create_flat_model are imported from .models above.
 
 
 # ------------------------------------------------------------
 # Dataset
 # ------------------------------------------------------------
+
 class CellImageDataset(Dataset):
     def __init__(self, df, label_col, transform):
         self.df = df.reset_index(drop=True)
@@ -98,6 +97,10 @@ class CellImageDataset(Dataset):
             img = self.transform(img)
         return img, label
 
+
+# ------------------------------------------------------------
+# Transforms
+# ------------------------------------------------------------
 
 def _build_transforms(augment: bool):
     """Same augmentation chain as baseline HierarchicalCellDataset (default crop scale 0.8-1.0)."""
@@ -495,6 +498,10 @@ def parse_args():
         warnings.warn("--backbone is deprecated; use --model instead.", DeprecationWarning, stacklevel=2)
     return args
 
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     args = parse_args()

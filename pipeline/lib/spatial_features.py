@@ -43,6 +43,10 @@ SPATIAL_FEATURE_DIM = 5
 SHAPE_FEATURE_DIM = 7
 
 
+# ------------------------------------------------------------
+# Vertex Loading
+# ------------------------------------------------------------
+
 def _load_all_cell_vertices(cbr_path: Path):
     """Load cbr.csv preserving all boundary vertices per cell.
 
@@ -80,6 +84,10 @@ def _load_all_cell_centroids(cbr_path: Path):
     cell_ids, centroids, _ = _load_all_cell_vertices(cbr_path)
     return cell_ids, centroids
 
+
+# ------------------------------------------------------------
+# Neighborhood Features
+# ------------------------------------------------------------
 
 def _neighborhood_eccentricity(neighbor_offsets: np.ndarray) -> float:
     """Aspect ratio of k-NN positions via covariance eigendecomposition.
@@ -141,6 +149,10 @@ def build_spatial_feature_lookup(cbr_path: Path, k: int = 10, radius: float = 10
     return lookup
 
 
+# ------------------------------------------------------------
+# Default Feature Vectors
+# ------------------------------------------------------------
+
 def zero_features() -> np.ndarray:
     """Default feature vector when a cell has no cbr.csv match (e.g. if metadata is missing)."""
     return np.zeros(SPATIAL_FEATURE_DIM, dtype=np.float32)
@@ -150,6 +162,10 @@ def zero_shape_features() -> np.ndarray:
     """Default shape feature vector when a cell has no cbr.csv match."""
     return np.zeros(SHAPE_FEATURE_DIM, dtype=np.float32)
 
+
+# ------------------------------------------------------------
+# Shape Geometry
+# ------------------------------------------------------------
 
 def _polygon_area(verts: np.ndarray) -> float:
     """Shoelace formula. verts: (V, 2)."""
@@ -197,6 +213,10 @@ def _shape_features_for_cell(verts: np.ndarray) -> np.ndarray:
     return np.array([area, perim, circularity, eccentricity, major, minor, aspect],
                     dtype=np.float32)
 
+
+# ------------------------------------------------------------
+# Shape Feature Lookup
+# ------------------------------------------------------------
 
 def build_shape_feature_lookup(cbr_path: Path):
     """Compute per-cell morphology features from boundary vertices.

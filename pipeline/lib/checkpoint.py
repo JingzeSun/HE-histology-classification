@@ -4,6 +4,10 @@ from pathlib import Path
 import torch
 
 
+# ------------------------------------------------------------
+# Save
+# ------------------------------------------------------------
+
 def save_last_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoch, history, best_loss, best_score, best_criterion):
     print(f"Saving last checkpoint for epoch {epoch} to {checkpoint_dir}...", flush=True)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -22,6 +26,10 @@ def save_last_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoc
     print(f"Saved checkpoint {path_last}", flush=True)
     return path_last
 
+
+# ------------------------------------------------------------
+# Path Resolution
+# ------------------------------------------------------------
 
 def resolve_checkpoint_path(checkpoint_path: Path) -> Path:
     if checkpoint_path.exists():
@@ -87,6 +95,10 @@ def build_fallback_checkpoint_candidates(checkpoint_path: Path):
 
     return [p for p in candidates if p.exists()]
 
+
+# ------------------------------------------------------------
+# Load (with fallback)
+# ------------------------------------------------------------
 
 def load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
     resolved_path = resolve_checkpoint_path(checkpoint_path)

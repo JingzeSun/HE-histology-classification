@@ -11,6 +11,10 @@ from sklearn.metrics import (
 from pipeline.lib import config
 
 
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
+
 def _subtype_offsets():
     offsets = []
     running = 0
@@ -24,6 +28,10 @@ def softmax(logits: np.ndarray) -> np.ndarray:
     exp = np.exp(logits - np.max(logits, axis=1, keepdims=True))
     return exp / exp.sum(axis=1, keepdims=True)
 
+
+# ------------------------------------------------------------
+# Lineage Metrics
+# ------------------------------------------------------------
 
 def compute_lineage_metrics(logits: np.ndarray, targets: np.ndarray):
     probs = softmax(logits)
@@ -41,6 +49,10 @@ def compute_lineage_metrics(logits: np.ndarray, targets: np.ndarray):
         "confusion_matrix": confusion_matrix(targets, preds),
     }
 
+
+# ------------------------------------------------------------
+# Subtype Metrics
+# ------------------------------------------------------------
 
 def compute_subtype_metrics(
     subtype_logits_per_sample,
@@ -90,6 +102,10 @@ def compute_subtype_metrics(
     }
 
 
+# ------------------------------------------------------------
+# Hierarchical Accuracy
+# ------------------------------------------------------------
+
 def hierarchical_accuracy_result(lineage_logits: np.ndarray, lineage_targets: np.ndarray, subtype_logits_per_sample, subtype_targets: np.ndarray):
     # Level 1: Predict lineage
     lineage_preds = np.argmax(lineage_logits, axis=1)
@@ -113,6 +129,10 @@ def hierarchical_accuracy_result(lineage_logits: np.ndarray, lineage_targets: np
         "hierarchical_accuracy": hierarchical_correct / total,
     }
 
+
+# ------------------------------------------------------------
+# Calibration & Top-K
+# ------------------------------------------------------------
 
 def expected_calibration_error(logits: np.ndarray, targets: np.ndarray, n_bins: int = 10) -> float:
     probs = softmax(logits)

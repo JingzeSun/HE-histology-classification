@@ -3,6 +3,10 @@ from torch import nn
 import torchvision.models as models
 
 
+# ------------------------------------------------------------
+# Head Builders
+# ------------------------------------------------------------
+
 def _make_spatial_encoder(spatial_in: int, spatial_out: int) -> nn.Module:
     return nn.Sequential(
         nn.Linear(spatial_in, 32),
@@ -40,6 +44,10 @@ def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
         nn.Linear(256, num_classes),
     )
 
+
+# ------------------------------------------------------------
+# Model
+# ------------------------------------------------------------
 
 class HierarchicalViT(nn.Module):
     def __init__(self, num_lineages: int, subtype_counts: list, mlp_head: bool = False,
