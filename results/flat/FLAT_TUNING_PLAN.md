@@ -240,7 +240,52 @@ python flat/run_evaluation.py \
 
 ### Result
 
-_To be filled in._
+| Metric | A | B | Δ vs A |
+|---|---|---|---|
+| Accuracy | 0.5360 | 0.5078 | **-2.82 pp** |
+| Macro F1 | 0.3270 | **0.3351** | +0.81 pp |
+| Weighted F1 | 0.5172 | 0.5088 | -0.84 pp |
+| Balanced acc | 0.3303 | 0.3339 | +0.36 pp |
+| Top-2 acc | 0.6916 | 0.6878 | -0.38 pp |
+| ECE | 0.0692 | 0.0945 | worse |
+| Lineage acc (derived) | 0.7198 | 0.7171 | -0.27 pp |
+| Lineage macro F1 (derived) | 0.6849 | 0.6877 | +0.28 pp |
+
+Per-class F1 (A → B):
+
+| Class | A | B | Δ |
+|---|---|---|---|
+| Invasive_Tumor | 0.7406 | 0.6914 | **-4.92 pp** ← gate fail |
+| Prolif_Invasive_Tumor | 0.0860 | **0.1388** | **+5.28 pp** |
+| DCIS_1 | 0.6277 | 0.6160 | -1.17 pp |
+| DCIS_2 | 0.7227 | 0.7109 | -1.18 pp |
+| CD4+_T_Cells | 0.3766 | 0.3076 | **-6.90 pp** |
+| CD8+_T_Cells | 0.1593 | 0.1846 | +2.53 pp |
+| B_Cells | 0.1125 | **0.1793** | **+6.68 pp** |
+| Macrophages_1 | 0.0892 | **0.1486** | **+5.94 pp** |
+| Macrophages_2 | 0.0527 | 0.0669 | +1.42 pp |
+| Endothelial | 0.1907 | 0.1957 | +0.50 pp (still depressed) |
+| Myoepi_ACTA2+ | 0.3091 | 0.3426 | +3.35 pp |
+| Myoepi_KRT15+ | 0.3193 | 0.3671 | **+4.78 pp** |
+| Perivascular-Like | 0.1373 | 0.1026 | -3.47 pp |
+| Stromal | 0.6543 | 0.6402 | -1.41 pp |
+
+### Verdict
+
+**PARTIAL — fails InvT gate (0.691 < 0.72), passes others.**
+
+Pass-gate check:
+- macro_f1 > A → 0.335 > 0.327 ✅
+- Mac2 F1 ≥ 0.06 → 0.067 ✅
+- InvT F1 ≥ 0.72 → 0.691 ❌ (just below)
+
+Pattern: focal worked exactly as designed — pulled gradient onto hard samples. Big winners are the medium-hard minorities that A couldn't reach: B_Cells (+6.7), Mac1 (+5.9), Prolif (+5.3), Myoepi_KRT15+ (+4.8). But focal de-emphasised easy InvT samples too aggressively — InvT lost 4.9 pp and accuracy dropped 2.8 pp.
+
+CD4+ regression (-6.9 pp) is a separate concern: focal pushed B_Cells to grab some CD4+ mass (CD4+→B_Cells confusion went up).
+
+Endothelial still stuck at 0.20 — neither A nor B helped it. Needs a different intervention.
+
+→ B is **better than A on macro_f1 but trades InvT for it**. The gate failure on InvT means B alone cannot deploy. Run D (focal + MLP) is now critical: MLP's extra capacity should let InvT survive while focal's minority benefits are preserved.
 
 ---
 
@@ -287,7 +332,59 @@ python flat/run_evaluation.py \
 
 ### Result
 
-_To be filled in._
+| Metric | A | C | Δ vs A |
+|---|---|---|---|
+| Accuracy | 0.5360 | **0.5483** | **+1.23 pp** ← best so far |
+| Macro F1 | 0.3270 | 0.3236 | -0.34 pp |
+| Weighted F1 | 0.5172 | **0.5205** | +0.33 pp |
+| Balanced acc | 0.3303 | 0.3392 | +0.89 pp |
+| Top-2 acc | 0.6916 | 0.6922 | +0.06 pp |
+| ECE | 0.0692 | 0.1200 | **worse** (overconfident MLP) |
+| Lineage acc (derived) | 0.7198 | **0.7255** | +0.57 pp ← best |
+| Lineage macro F1 (derived) | 0.6849 | **0.6941** | +0.92 pp ← best |
+
+Per-class F1 (A → C):
+
+| Class | A | C | Δ |
+|---|---|---|---|
+| Invasive_Tumor | 0.7406 | **0.7726** | **+3.20 pp** ← best yet |
+| Prolif_Invasive_Tumor | 0.0860 | **0.0000** | **catastrophic collapse** |
+| DCIS_1 | 0.6277 | 0.6223 | -0.54 pp |
+| DCIS_2 | 0.7227 | 0.7181 | -0.46 pp |
+| CD4+_T_Cells | 0.3766 | **0.3957** | +1.91 pp |
+| CD8+_T_Cells | 0.1593 | 0.1483 | -1.10 pp |
+| B_Cells | 0.1125 | **0.1634** | +5.09 pp |
+| Macrophages_1 | 0.0892 | 0.0545 | -3.47 pp |
+| Macrophages_2 | 0.0527 | 0.0501 | -0.26 pp |
+| Endothelial | 0.1907 | **0.2307** | +4.00 pp ← recovered |
+| Myoepi_ACTA2+ | 0.3091 | 0.2773 | -3.18 pp |
+| Myoepi_KRT15+ | 0.3193 | 0.3196 | flat |
+| Perivascular-Like | 0.1373 | 0.1271 | -1.02 pp |
+| Stromal | 0.6543 | 0.6514 | -0.29 pp |
+
+### Verdict
+
+**FAIL — Prolif_Invasive_Tumor collapsed to 0.0.**
+
+Pass-gate check:
+- macro_f1 > A by ≥ 0.5 pp → 0.324 vs 0.327 → ❌
+
+Confusion matrix shows the MLP head **never predicted Prolif_Invasive_Tumor** for any sample (Prolif column is all zeros across all 14 rows). All 656 GT Prolif samples → 582 routed to InvT, 37 to Endothelial, others scattered. The extra MLP capacity learned to subsume Prolif into InvT (which boosted InvT F1 to 0.77, the best in the series).
+
+Bright side:
+- **Best overall accuracy + best lineage metrics in the series.**
+- Endothelial recovered (+4.0 pp), reversing A's regression.
+- B_Cells, CD4+ both gained.
+- InvT got a +3.2 pp boost — MLP capacity does help the easy/abundant class.
+
+Dark side:
+- Mac1 -3.5 pp, Myoepi_ACTA2+ -3.2 pp — two more regressions.
+- ECE worst in series (0.12) — MLP head is overconfident on its predictions.
+- macro_f1 dropped despite InvT/Endothelial gains, because the Prolif=0 single-handedly tanked it.
+
+→ The MLP head is a **double-edged tool**: it lifts large classes but encourages "swallow the small sister class" failures. Pure C is unusable for deployment because of the Prolif collapse, but C's gains (Endothelial, InvT) are real.
+
+The combination Run D (focal + MLP) is now the critical experiment: focal's gradient on hard samples should prevent Prolif from collapsing, while MLP's capacity preserves InvT.
 
 ---
 
@@ -334,7 +431,82 @@ python flat/run_evaluation.py \
 
 ### Result
 
-_To be filled in._
+| Metric | A | B | C | **D** |
+|---|---|---|---|---|
+| Accuracy | 0.5360 | 0.5078 | **0.5483** | 0.5276 |
+| Macro F1 | 0.3270 | **0.3351** | 0.3236 | 0.3319 |
+| Weighted F1 | 0.5172 | 0.5088 | **0.5205** | 0.5183 |
+| Top-2 acc | 0.6916 | 0.6878 | 0.6922 | 0.6878 |
+| ECE | 0.0692 | 0.0945 | 0.1200 | **0.1356** ← worst |
+| Lineage acc | 0.7198 | 0.7171 | **0.7255** | 0.7161 |
+| Lineage macro F1 | 0.6849 | 0.6877 | **0.6941** | 0.6881 |
+
+Per-class F1 (vs A as baseline):
+
+| Class | A | B | C | **D** | D - A |
+|---|---|---|---|---|---|
+| Invasive_Tumor | 0.7406 | 0.6914 | **0.7726** | 0.7568 | +1.62 |
+| Prolif_Invasive_Tumor | 0.0860 | **0.1388** | 0.0000 | 0.0683 | -1.77 |
+| DCIS_1 | 0.6277 | 0.6160 | 0.6223 | 0.6286 | +0.09 |
+| DCIS_2 | 0.7227 | 0.7109 | 0.7181 | 0.7224 | -0.03 |
+| CD4+_T_Cells | **0.3766** | 0.3076 | 0.3957 | 0.3088 | -6.78 |
+| CD8+_T_Cells | 0.1593 | 0.1846 | 0.1483 | 0.1850 | +2.57 |
+| B_Cells | 0.1125 | 0.1793 | 0.1634 | 0.1764 | +6.39 |
+| Macrophages_1 | 0.0892 | **0.1486** | 0.0545 | 0.0840 | -0.52 |
+| Macrophages_2 | 0.0527 | **0.0669** | 0.0501 | 0.0443 | -0.84 |
+| Endothelial | 0.1907 | 0.1957 | **0.2307** | 0.2165 | +2.58 |
+| Myoepi_ACTA2+ | **0.3091** | 0.3426 | 0.2773 | 0.2889 | -2.02 |
+| Myoepi_KRT15+ | 0.3193 | 0.3671 | 0.3196 | **0.3802** | +6.09 |
+| Perivascular-Like | 0.1373 | 0.1026 | 0.1271 | 0.1422 | +0.49 |
+| Stromal | 0.6543 | 0.6402 | 0.6514 | 0.6446 | -0.97 |
+
+### Verdict
+
+**PARTIAL — passes 3/4 deployment gates, fails macro_f1 ≥ 0.36 (0.332, 2.8 pp short).**
+
+Pass-gate check:
+- macro_f1 ≥ 0.36 → 0.332 ❌
+- InvT F1 ≥ 0.72 → 0.757 ✅
+- Mac2 F1 ≥ 0.04 → 0.044 ✅
+- (DCIS_1 + DCIS_2) weighted F1 ≥ 0.65 → 0.678 ✅
+- macro_f1 ≥ max(B, C) macro_f1 → 0.332 < 0.335 (B) ❌
+
+Pattern: D is the **average** of B and C, not the **sum**. Hypothesis was macro_f1 ≈ 0.39; reality is 0.332 (between A 0.327 and B 0.335, slightly worse than B).
+
+What worked vs what failed:
+- ✅ InvT recovered to 0.757 (above gate) — MLP capacity preserved easy class.
+- ✅ Myoepi_KRT15+ best in series at 0.380 — focal + MLP both help here.
+- ✅ B_Cells, Endothelial, CD8+ all improved over A.
+- ❌ Prolif only 0.068 (worse than A 0.086 and B 0.139) — MLP's "swallow Prolif into InvT" tendency partially overcame focal's correction. 565 of 656 Prolif → InvT.
+- ❌ CD4+ regressed -6.8 pp (same as B) — focal pushed CD4+ mass to B_Cells.
+- ❌ Mac1, Mac2, Myoepi_ACTA2+ all worse than A.
+- ❌ ECE 0.136, worst in series — MLP head amplifies focal's overconfidence on its own predictions.
+
+Best individual results split across runs:
+- InvT best: C (0.773)
+- Prolif best: B (0.139)
+- CD4+ best: C (0.396)
+- B_Cells best: B (0.179)
+- Mac1 best: B (0.149)
+- Mac2 best: B (0.067)
+- Endothelial best: C (0.231)
+- Myoepi_KRT15+ best: D (0.380)
+
+→ No single Run dominates. None pass the macro_f1 ≥ 0.36 gate.
+
+**Conclusion of A-D phase**: Tier 1 + MLP head alone cannot reach macro_f1 = 0.36. Need to escalate to deferred experiments (E: stronger weights, F: sampler, G: spatial features) or to per-pair aux heads (which the user already proposed for InvT/Prolif, CD4/CD8, Mac1/Mac2 — those would be a Run E candidate).
+
+---
+
+## Series summary table (updated)
+
+| Run | accuracy | macro_f1 | InvT F1 | Prolif F1 | Mac2 F1 | Notes |
+|---|---|---|---|---|---|---|
+| vanilla | 0.5373 | 0.3217 | 0.7562 | 0.0560 | 0.0201 | Baseline |
+| A | 0.5360 | 0.3270 | 0.7406 | 0.0860 | 0.0527 | Cheap baseline |
+| B | 0.5078 | **0.3351** | 0.6914 | **0.1388** | **0.0669** | Focal — InvT failed |
+| C | **0.5483** | 0.3236 | **0.7726** | 0.0000 | 0.0501 | MLP — Prolif collapsed |
+| D | 0.5276 | 0.3319 | 0.7568 | 0.0683 | 0.0443 | Focal+MLP — averages, no synergy |
 
 ---
 
