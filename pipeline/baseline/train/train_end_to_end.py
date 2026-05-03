@@ -86,7 +86,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
         if mask.sum() > 0:
             aux_logits = outputs["aux_immune_stromal"][mask]
             aux_target = is_str[mask].long()  # 0=Immune, 1=Stromal
-            aux_loss = _classification_loss(
+            aux_loss = classification_loss(
                 aux_logits,
                 aux_target,
                 weight=None,
@@ -107,7 +107,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
         if mask_ts.sum() > 0:
             aux_logits = outputs["aux_tumour_stromal"][mask_ts]
             aux_target = is_str[mask_ts].long()  # 0=Tumour, 1=Stromal
-            aux_loss = _classification_loss(
+            aux_loss = classification_loss(
                 aux_logits,
                 aux_target,
                 weight=None,

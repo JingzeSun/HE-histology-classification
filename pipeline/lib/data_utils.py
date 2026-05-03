@@ -14,12 +14,12 @@ from torchvision import transforms
 
 from pipeline.lib import config
 
-from spatial_features import (
+from pipeline.lib.spatial_features import (
     SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM,
     build_spatial_feature_lookup, build_shape_feature_lookup,
     zero_features, zero_shape_features,
 )
-from stain_aug import HEDStainAugment
+from pipeline.lib.stain_aug import HEDStainAugment
 
 
 VALID_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
@@ -282,7 +282,7 @@ class HierarchicalCellDataset(Dataset):
         # Build the auxiliary feature vector by concatenating whichever lookups are
         # configured (label-free, computed once at startup). The model's spatial_dim
         # must match the total assembled length here.
-        cell_id = _extract_cell_id(image_path)
+        cell_id = extract_cell_id(image_path)
         feat_chunks = []
 
         if self.spatial_lookup is not None:
