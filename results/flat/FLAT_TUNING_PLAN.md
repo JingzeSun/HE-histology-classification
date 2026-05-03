@@ -1,0 +1,373 @@
+# Flat 14-Class Tuning Plan
+
+Hierarchical Cell Classification on Xenium H&E Patches — flat baseline strengthening round.
+
+---
+
+## Starting Point
+
+Current `flat/vit_b128` configuration:
+
+| Aspect | Value |
+|---|---|
+| Backbone | ViT-B/16 ImageNet pretrained |
+| Head | Linear |
+| Loss | Plain CE (`class_weights=None`, `label_smoothing=0.0`) |
+| Sampler | `shuffle=True` (uniform) |
+| Optimizer | AdamW, differential LR (backbone 0.1×, projection 0.5×, head 1.0×) |
+| Schedule | warmup-cosine, `warmup_ratio=0.1`, `epochs=30`, `patience=15` |
+| Batch / LR | 128 / 2.83e-4 |
+| Augmentation | RandomResizedCrop(0.8–1.0), HFlip+VFlip, Rotation(90°), ColorJitter, RandomGrayscale(0.05) |
+| Selection | Best val `macro_f1` |
+
+### Result ([evaluation_summary.txt](results/flat/vit_b128/evaluation_summary.txt))
+
+| Metric | Value |
+|---|---|
+| Accuracy | 0.5373 |
+| Macro F1 | 0.3217 |
+| Weighted F1 | 0.5137 |
+| Mac2 F1 | **0.020** (4 / 286 correct, 175 → Stromal) |
+| Prolif F1 | **0.056** (collapsed) |
+| Periv F1 | 0.151 |
+| CD8+ F1 | 0.143 |
+| Myoepi_ACTA2+ / KRT15+ F1 | 0.297 / 0.333 (already strong without tricks) |
+| InvT F1 | 0.756 (does NOT need help on Tumour) |
+
+### Comparison vs hierarchical F1 deployment
+
+- Flat overall accuracy is only 0.7 pp below F1's `hierarchical_acc`.
+- Flat `macro_f1` (0.322) is **+1.5 pp above** F1's *subtype* `macro_f1` (0.307).
+- Flat **WINS** on Myoepi (+10 pp) and Periv (+9 pp).
+- Flat **LOSES** on Mac2 (3× worse) and CD8+ (-7 pp).
+- Current flat is a "vanilla CE no tricks" baseline → understates flat's real ceiling.
+
+### Goal
+
+Strengthen the flat baseline so the hierarchical-vs-flat comparison is fair. Recover Mac2 / Prolif / Periv (which collapsed under vanilla CE) while preserving InvT / DCIS / Myoepi / Stromal.
+
+---
+
+## Pre-experiment — Sanity Check
+
+Confirm whether the current `vit_b128` run was vanilla CE or already used `--class-weights inverse-sqrt`. If the latter, **Run A is redundant** — jump to Run B.
+
+```bash
+# Look for the two key flags in the most recent training log
+grep -E "class.weights|label.smoothing|class weights" \
+    saved_models/flat/vit_b128/*.log saved_models/flat/vit_b128/*.txt 2>/dev/null
+
+# Or print the saved checkpoint's epoch/best_f1 history if it was logged into the .pt
+python -c "
+import torch
+ck = torch.load('saved_models/flat/vit_b128/best_checkpoint.pt', map_location='cpu')
+print('keys:', list(ck.keys()) if isinstance(ck, dict) else 'raw state_dict')
+if isinstance(ck, dict) and 'history' in ck:
+    for h in ck['history']:
+        print(h)
+"
+```
+
+If unclear from the log, just go ahead with Run A — the cost of one redundant run is small.
+
+---
+
+## Run A — Class Weights + Label Smoothing
+
+Cheapest baseline correction. **Pure CLI flag flip, no code changes.**
+
+### Architecture / params
+
+Same as current EXCEPT:
+- `--class-weights inverse-sqrt` (was `none`)
+- `--label-smoothing 0.1` (was `0.0`)
+
+### Why
+
+Two zero-cost interventions stacked. `inverse-sqrt` is the standard long-tail default; `label_smoothing=0.1` stabilises generalisation on noisy minority gradients. Tests whether vanilla CE is the only thing holding flat back.
+
+### Hypothesis
+
+- `macro_f1`: 0.32 → ~0.36 (+3-4 pp)
+- Mac2 F1: 0.02 → 0.04-0.06
+- Prolif F1: 0.06 → 0.10-0.15
+- InvT / DCIS / Myoepi: should NOT regress more than 1-2 pp
+
+### Pass gate
+
+`macro_f1 ≥ 0.34` AND no per-class F1 drop > 5 pp vs current.
+
+### Commands
+
+```bash
+# Train
+python flat/run_train.py \
+    --model vit \
+    --epochs 30 --batch-size 128 --lr 2.83e-4 \
+    --split-mode spatial --metadata-dir Data/metadata_code \
+    --class-weights inverse-sqrt \
+    --label-smoothing 0.1 \
+    --checkpoint-dir saved_models/flat/vit_b128_A \
+    --output saved_models/flat/vit_b128_A/final_model.pt
+
+# Evaluate
+python flat/run_evaluation.py \
+    --weights saved_models/flat/vit_b128_A/best_checkpoint.pt \
+    --save-dir results/flat/vit_b128_A
+```
+
+### Result
+
+_To be filled in._
+
+---
+
+## Run B — Focal Loss (+ class weights from A)
+
+Long-tail textbook answer. **Requires one-time code change in [flat/train.py](flat/train.py).**
+
+### Architecture / params
+
+Same as A, plus:
+- `--focal-gamma 2.0` (NEW flag)
+
+Loss becomes class-weighted focal CE with γ=2.0. `gamma=0.0` falls back to plain CE.
+
+### Required code change
+
+In [flat/train.py](flat/train.py):
+
+```python
+# 1) Add helper at top of file (next to _evaluate)
+def _focal_ce(logits, targets, gamma=0.0, weight=None, label_smoothing=0.0):
+    if gamma <= 0.0:
+        return F.cross_entropy(logits, targets, weight=weight,
+                               label_smoothing=label_smoothing)
+    ce = F.cross_entropy(logits, targets, weight=weight,
+                         label_smoothing=label_smoothing, reduction='none')
+    pt = torch.exp(-ce)
+    return ((1.0 - pt) ** gamma * ce).mean()
+
+# 2) Replace the two F.cross_entropy(...) calls in train_flat() and _evaluate()
+#    with _focal_ce(..., gamma=focal_gamma, ...).
+
+# 3) Add focal_gamma kwarg to train_flat(...) signature, default 0.0.
+```
+
+In [flat/run_train.py](flat/run_train.py):
+
+```python
+# Add CLI flag
+p.add_argument("--focal-gamma", type=float, default=0.0,
+               help="Focal loss gamma. 0.0 = plain CE.")
+
+# Pass through to train_flat()
+model, _ = train_flat(..., focal_gamma=args.focal_gamma)
+```
+
+### Why
+
+Focal down-weights easy examples (high `pt`), forcing gradient onto hard samples. Mac2 / Prolif / Periv are exactly "hard hard-to-learn" classes. In hierarchical, the aux Imm-Str focal head (γ=2.0, weight=0.5) was the single largest contributor to Mac2 lineage_recall recovery — flat should benefit similarly without needing a separate aux head.
+
+### Hypothesis
+
+- Mac2 F1: A's value → 0.06-0.10 (might exceed hierarchical F1)
+- Prolif / Periv F1: another +3-5 pp on top of A
+- `macro_f1`: A + 1-2 pp
+- Risk: InvT could lose 1-3 pp because focal de-emphasises easy InvT samples
+
+### Pass gate
+
+`macro_f1 > A` AND `Mac2 F1 ≥ 0.06` AND `InvT F1 ≥ 0.72`.
+
+### Commands
+
+```bash
+# Train (after applying the code change above)
+python flat/run_train.py \
+    --model vit \
+    --epochs 30 --batch-size 128 --lr 2.83e-4 \
+    --split-mode spatial --metadata-dir Data/metadata_code \
+    --class-weights inverse-sqrt \
+    --label-smoothing 0.1 \
+    --focal-gamma 2.0 \
+    --checkpoint-dir saved_models/flat/vit_b128_B \
+    --output saved_models/flat/vit_b128_B/final_model.pt
+
+# Evaluate
+python flat/run_evaluation.py \
+    --weights saved_models/flat/vit_b128_B/best_checkpoint.pt \
+    --save-dir results/flat/vit_b128_B
+```
+
+### Result
+
+_To be filled in._
+
+---
+
+## Run C — MLP Head (+ class weights from A, no focal)
+
+Tests whether the linear classifier is a capacity bottleneck. **No code changes** — already supported in [flat/run_train.py](flat/run_train.py) and [flat/models/vit_flat.py](flat/models/vit_flat.py).
+
+### Architecture / params
+
+Same as A, plus:
+- `--head mlp` (was `linear`)
+
+### Why
+
+On a 14-class long-tail problem, MLP head adds dropout + a non-linearity, which usually helps small minority classes that need richer feature combinations. Independent axis from focal — kept separate so we can attribute gains.
+
+### Hypothesis
+
++0.5-1.5 pp `macro_f1` over A. Mostly broad-spectrum (small lift on every class), not minority-targeted.
+
+### Pass gate
+
+`macro_f1 > A by ≥ 0.5 pp`.
+
+### Commands
+
+```bash
+# Train
+python flat/run_train.py \
+    --model vit --head mlp \
+    --epochs 30 --batch-size 128 --lr 2.83e-4 \
+    --split-mode spatial --metadata-dir Data/metadata_code \
+    --class-weights inverse-sqrt \
+    --label-smoothing 0.1 \
+    --checkpoint-dir saved_models/flat/vit_b128_C \
+    --output saved_models/flat/vit_b128_C/final_model.pt
+
+# Evaluate (head is auto-detected from state_dict, but pass --head mlp for safety)
+python flat/run_evaluation.py \
+    --weights saved_models/flat/vit_b128_C/best_checkpoint.pt \
+    --head mlp \
+    --save-dir results/flat/vit_b128_C
+```
+
+### Result
+
+_To be filled in._
+
+---
+
+## Run D — Focal + MLP (combination of B and C)
+
+### Architecture / params
+
+Same as A, plus:
+- `--focal-gamma 2.0`
+- `--head mlp`
+
+### Why
+
+If both B and C win independently, D should stack their gains. If only one wins, D collapses to the winner. If both win but D < max(B, C), there's a capacity-vs-objective interaction worth reporting.
+
+### Hypothesis
+
+`macro_f1 ≈ A + (B − A) + (C − A)` ≈ 0.36 + 0.02 + 0.01 = ~0.39. Becomes the new flat deployment candidate.
+
+### Pass gate
+
+`macro_f1 ≥ max(B, C) macro_f1`.
+
+### Commands
+
+```bash
+# Train (requires same code change as Run B)
+python flat/run_train.py \
+    --model vit --head mlp \
+    --epochs 30 --batch-size 128 --lr 2.83e-4 \
+    --split-mode spatial --metadata-dir Data/metadata_code \
+    --class-weights inverse-sqrt \
+    --label-smoothing 0.1 \
+    --focal-gamma 2.0 \
+    --checkpoint-dir saved_models/flat/vit_b128_D \
+    --output saved_models/flat/vit_b128_D/final_model.pt
+
+# Evaluate
+python flat/run_evaluation.py \
+    --weights saved_models/flat/vit_b128_D/best_checkpoint.pt \
+    --head mlp \
+    --save-dir results/flat/vit_b128_D
+```
+
+### Result
+
+_To be filled in._
+
+---
+
+## Summary Table
+
+| Run | class_weights | label_smooth | focal_gamma | head | Expected macro_f1 |
+|---|---|---|---|---|---|
+| current (vanilla) | none | 0.0 | 0.0 | linear | **0.322** (actual) |
+| A (cheap baseline) | inverse-sqrt | 0.1 | 0.0 | linear | ~0.36 |
+| B (focal) | inverse-sqrt | 0.1 | 2.0 | linear | ~0.38 |
+| C (MLP head) | inverse-sqrt | 0.1 | 0.0 | mlp | ~0.37 |
+| D (focal + MLP) | inverse-sqrt | 0.1 | 2.0 | mlp | ~0.39 |
+
+---
+
+## Deployment Decision Criterion
+
+The strongest of {A, B, C, D} that satisfies **all four**:
+
+- `macro_f1 ≥ 0.36`
+- `InvT F1 ≥ 0.72` (no Tumour regression)
+- `Mac2 F1 ≥ 0.04` (matches hierarchical F1's ceiling)
+- `(DCIS_1 + DCIS_2)` weighted-mean F1 ≥ 0.65
+
+becomes the flat deployment baseline for the report's flat-vs-hierarchical comparison table.
+
+If none satisfy, escalate to deferred experiments (E, F, G) below in order.
+
+---
+
+## Deferred — Only if A-D Underwhelm
+
+### E. Stronger class weights (β=0.75)
+
+Replace `inverse-sqrt` (β=0.5) with β=0.75 in [flat/data_utils.py:138](flat/data_utils.py#L138):
+
+```python
+def compute_inverse_class_weights(flat_counts, num_classes, beta=0.5):
+    weights = np.zeros(num_classes, dtype=np.float32)
+    for c in range(num_classes):
+        weights[c] = 1.0 / float(max(flat_counts.get(c, 0), 1) ** beta)
+    return torch.from_numpy(weights * (num_classes / weights.sum()))
+```
+
+Add `--class-weights-beta 0.75` flag.
+
+> **Deferred because**: focal already handles "easy vs hard" reweighting. Stacking aggressive weights + focal often over-corrects (Mac2 over-predicted, InvT crashes — same compound failure mode as hierarchical experiment D).
+
+### F. WeightedRandomSampler
+
+Sqrt boost via [`torch.utils.data.WeightedRandomSampler`](https://pytorch.org/docs/stable/data.html#torch.utils.data.WeightedRandomSampler). **Mutually exclusive with class_weights.**
+
+> **Deferred because**: hierarchical experiment D showed sampler boosts compound multiplicatively with loss-side reweighting and crash InvT. Only try after a "loss-side only" baseline (A-D) is established. Use either (sampler, no weights) OR (no sampler, weights), never both.
+
+### G. Spatial neighbour features (5-dim, same as hierarchical F1)
+
+Concatenate to ViT CLS embedding before classifier. Required for a truly fair "flat with same inputs as F1" comparison.
+
+> **Deferred because**: requires model architecture change. A-D should establish whether tuning alone closes the gap.
+
+### H. Two-stage training
+
+Phase 1: freeze backbone for 5 epochs, train head only. Phase 2: unfreeze, full LR.
+
+> **Deferred because**: differential LR (0.1× backbone) is already a soft version of this. Real two-stage helps when the head is initialised from random, not when LR is already separated.
+
+---
+
+## Notes for Fair Comparison with Hierarchical F1
+
+- Spatial split is **identical** ([flat/data_utils.py](flat/data_utils.py) reuses baseline's `_split_indices_spatial`). No action needed.
+- `hierarchical_acc` (F1) and flat `accuracy` are directly comparable: both count "correct subtype prediction" with no partial credit for getting lineage right but subtype wrong.
+- `macro_f1` comparison: report flat `macro_f1` against F1's **subtype** `macro_f1` (currently 0.307), NOT lineage `macro_f1`. Apples-to-apples.
+- Per-class comparison should always quote both numbers in the report.
