@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+import numpy as np
 import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
@@ -12,6 +13,14 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
 
 from pipeline.lib import config
+
+from spatial_features import (
+    SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM,
+    build_spatial_feature_lookup, build_shape_feature_lookup,
+    zero_features, zero_shape_features,
+)
+from stain_aug import HEDStainAugment
+
 
 VALID_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 CELL_ID_RE = re.compile(r"cell_(\d+)_")
@@ -199,14 +208,25 @@ class HierarchicalCellDataset(Dataset):
         crop_scale_min: float = 0.8,
         crop_scale_max: float = 1.0,
         extra_aug: bool = True,
+        gaussian_blur: bool = True,
+        elastic_transform: bool = True,
+        stain_aug: bool = False,
+        spatial_lookup: dict = None,
+        shape_lookup: dict = None,
     ):
         self.samples = samples
         self.image_size = image_size
         self.augment = augment
         self.multiscale_train = multiscale_train
         self.multiscale_sizes = multiscale_sizes or [192, 224, 256]
+        self.spatial_lookup = spatial_lookup  # None → no neighbor features
+        self.shape_lookup = shape_lookup      # None → no morphology features
         if augment:
             aug_ops = []
+            # Stain augmentation goes BEFORE geometric/color augmentations because
+            # it operates in the H&E color decomposition space and the input is a PIL Image.
+            if stain_aug:
+                aug_ops.append(HEDStainAugment(alpha=0.05, beta=0.005, p=0.8))
             if self.multiscale_train:
                 size_choices = [transforms.Resize((s, s)) for s in self.multiscale_sizes]
                 aug_ops.extend([
@@ -228,13 +248,17 @@ class HierarchicalCellDataset(Dataset):
                 transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.1, hue=0.02),
                 transforms.RandomGrayscale(p=0.05),
             ])
-            if extra_aug:
-                aug_ops.extend([
-                    # GaussianBlur: simulates microscope focus variation (kernel must be odd)
-                    transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.3),
-                    # ElasticTransform: simulates cell shape deformation across tissue sections
-                    transforms.RandomApply([transforms.ElasticTransform(alpha=50.0, sigma=5.0)], p=0.3),
-                ])
+            if extra_aug and gaussian_blur:
+                # GaussianBlur: simulates microscope focus variation (kernel must be odd)
+                aug_ops.append(
+                    transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.3)
+                )
+            if extra_aug and elastic_transform:
+                # ElasticTransform: simulates cell shape deformation. WARNING: known to destroy
+                # nuclear elongation/eccentricity signals — Stromal vs Immune discriminative features.
+                aug_ops.append(
+                    transforms.RandomApply([transforms.ElasticTransform(alpha=50.0, sigma=5.0)], p=0.3)
+                )
             aug_ops.extend([
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
@@ -254,7 +278,31 @@ class HierarchicalCellDataset(Dataset):
         image_path, lineage_label, subtype_label = self.samples[idx]
         image = Image.open(image_path).convert("RGB")
         image = self.transform(image)
-        return image, lineage_label, subtype_label
+
+        # Build the auxiliary feature vector by concatenating whichever lookups are
+        # configured (label-free, computed once at startup). The model's spatial_dim
+        # must match the total assembled length here.
+        cell_id = _extract_cell_id(image_path)
+        feat_chunks = []
+
+        if self.spatial_lookup is not None:
+            vec = self.spatial_lookup.get(cell_id) if cell_id is not None else None
+            feat_chunks.append(np.asarray(vec if vec is not None else zero_features(),
+                                          dtype=np.float32))
+
+        if self.shape_lookup is not None:
+            vec = self.shape_lookup.get(cell_id) if cell_id is not None else None
+            feat_chunks.append(np.asarray(vec if vec is not None else zero_shape_features(),
+                                          dtype=np.float32))
+
+        if feat_chunks:
+            spatial_feat = torch.from_numpy(np.concatenate(feat_chunks).astype(np.float32))
+        else:
+            # Backward-compat: emit a zero 5-dim tensor so downstream training/eval code
+            # that always unpacks 4 values still works when both lookups are off.
+            spatial_feat = torch.zeros(SPATIAL_FEATURE_DIM, dtype=torch.float32)
+
+        return image, spatial_feat, lineage_label, subtype_label
 
 
 # ------------------------------------------------------------
@@ -343,6 +391,8 @@ def _make_train_loader(
     train_samples, image_size, batch_size, num_workers, augment,
     multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
     subtype_balanced, extra_aug=True, target_boosts=None,
+    gaussian_blur=True, elastic_transform=True, stain_aug=False,
+    spatial_lookup=None, shape_lookup=None,
 ) -> DataLoader:
     dataset = HierarchicalCellDataset(
         train_samples,
@@ -353,6 +403,11 @@ def _make_train_loader(
         crop_scale_min=crop_scale_min,
         crop_scale_max=crop_scale_max,
         extra_aug=extra_aug,
+        gaussian_blur=gaussian_blur,
+        elastic_transform=elastic_transform,
+        stain_aug=stain_aug,
+        spatial_lookup=spatial_lookup,
+        shape_lookup=shape_lookup,
     )
     if subtype_balanced in ("global", "within-lineage", "targeted"):
         sampler = _make_subtype_balanced_sampler(train_samples, mode=subtype_balanced,
@@ -394,6 +449,8 @@ def build_loaders(
     split_options: dict = None,
     multiscale: dict = None,
     sampler_options: dict = None,
+    use_spatial_features: bool = False,
+    use_shape_features: bool = False,
 ):
     """Build train and val dataloaders.
 
@@ -411,6 +468,12 @@ def build_loaders(
     sampler_options keys (all optional):
         mode         str  = "off"     "off" | "global" | "within-lineage" | "targeted"
         target_boosts dict = {}       {(lin_idx, sub_idx): float} — only used with mode="targeted"
+
+    multiscale extra keys (augmentation toggles, all optional):
+        gaussian_blur     bool = True   apply GaussianBlur (p=0.3) when extra_aug is on
+        elastic_transform bool = True   apply ElasticTransform (p=0.3) when extra_aug is on
+                                         WARNING: known to destroy nuclear shape signals
+        stain_aug         bool = False  HED stain jitter (recommended for H&E robustness)
     """
     _so = split_options or {}
     spatial_tile_size = _so.get("tile_size", 1024)
@@ -419,6 +482,9 @@ def build_loaders(
 
     _ms = multiscale or {}
     multiscale_train  = _ms.get("enabled", False)
+    gaussian_blur     = _ms.get("gaussian_blur", True)
+    elastic_transform = _ms.get("elastic_transform", True)
+    stain_aug_enabled = _ms.get("stain_aug", False)
     multiscale_sizes  = _ms.get("sizes", None)
     crop_scale_min    = _ms.get("crop_scale_min", 0.8)
     crop_scale_max    = _ms.get("crop_scale_max", 1.0)
@@ -474,12 +540,33 @@ def build_loaders(
         train_samples = [train_samples[i] for i in keep_idx]
         print(f"Subset mode: using {len(train_samples)} training samples ({subset_fraction*100:.0f}%)", flush=True)
 
-    val_dataset = HierarchicalCellDataset(val_samples, image_size=image_size, augment=False)
+    # Pre-compute spatial neighbor features (label-free, train+val share lookup)
+    spatial_lookup = None
+    shape_lookup = None
+    if use_spatial_features or use_shape_features:
+        metadata_root = Path(metadata_dir) if metadata_dir else (config.DATA_ROOT / "metadata_code")
+        cbr_path = metadata_root / "cbr.csv"
+        if cbr_path.exists():
+            if use_spatial_features:
+                spatial_lookup = build_spatial_feature_lookup(cbr_path)
+            if use_shape_features:
+                shape_lookup = build_shape_feature_lookup(cbr_path)
+        else:
+            print(f"WARNING: spatial/shape features requested but {cbr_path} not found. "
+                  f"Falling back to zero features.", flush=True)
+
+    val_dataset = HierarchicalCellDataset(
+        val_samples, image_size=image_size, augment=False,
+        spatial_lookup=spatial_lookup, shape_lookup=shape_lookup,
+    )
 
     train_loader = _make_train_loader(
         train_samples, image_size, batch_size, num_workers, augment,
         multiscale_train, multiscale_sizes, crop_scale_min, crop_scale_max,
         subtype_balanced, extra_aug=extra_aug, target_boosts=target_boosts,
+        gaussian_blur=gaussian_blur, elastic_transform=elastic_transform,
+        stain_aug=stain_aug_enabled,
+        spatial_lookup=spatial_lookup, shape_lookup=shape_lookup,
     ) if build_train_loader else None
 
     val_loader = DataLoader(

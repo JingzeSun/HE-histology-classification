@@ -1,0 +1,6 @@
+class_name,label
+B_Cells,0
+CD4+_T_Cells,1
+CD8+_T_Cells,2
+Macrophages_1,3
+Macrophages_2,4
