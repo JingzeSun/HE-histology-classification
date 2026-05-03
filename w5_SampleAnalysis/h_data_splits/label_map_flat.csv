@@ -1,0 +1,15 @@
+class_name,label
+B_Cells,0
+CD4+_T_Cells,1
+CD8+_T_Cells,2
+DCIS_1,3
+DCIS_2,4
+Endothelial,5
+Invasive_Tumor,6
+Macrophages_1,7
+Macrophages_2,8
+Myoepi_ACTA2+,9
+Myoepi_KRT15+,10
+Perivascular-Like,11
+Prolif_Invasive_Tumor,12
+Stromal,13
