@@ -21,23 +21,17 @@ _baseline_config = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault("_baseline_config", _baseline_config)
 _spec.loader.exec_module(_baseline_config)
 
-# Re-export the baseline-level constants we need.
-DATA_ROOT          = _baseline_config.DATA_ROOT
-MODEL_ROOT         = _baseline_config.MODEL_ROOT
-PLOT_ROOT          = _baseline_config.PLOT_ROOT
-IMAGE_SIZE         = _baseline_config.IMAGE_SIZE
-BATCH_SIZE         = _baseline_config.BATCH_SIZE
-NUM_WORKERS        = _baseline_config.NUM_WORKERS
-DEVICE             = _baseline_config.DEVICE
-LINEAGES           = _baseline_config.LINEAGES
-SUBTYPE_MAP        = _baseline_config.SUBTYPE_MAP
-EXCLUDED_FOLDERS   = _baseline_config.EXCLUDED_FOLDERS
-FOLDER_TO_CANONICAL = _baseline_config.FOLDER_TO_CANONICAL
-HYBRID_SUBTYPES    = _baseline_config.HYBRID_SUBTYPES
-VALID_FOLDERS      = _baseline_config.VALID_FOLDERS
-SUBTYPE_TO_LINEAGE = _baseline_config.SUBTYPE_TO_LINEAGE
-LINEAGE_TO_INDEX   = _baseline_config.LINEAGE_TO_INDEX
-SUBTYPE_LOCAL_INDEX = _baseline_config.SUBTYPE_LOCAL_INDEX
+# Re-export every public attribute from baseline's config so that baseline's helpers
+# (loaded via importlib in flat/data_utils.py) find everything they need on `config`.
+# This includes: DATA_ROOT, MODEL_ROOT, PLOT_ROOT, IMAGE_SIZE, BATCH_SIZE, NUM_WORKERS,
+# DEVICE, LINEAGES, SUBTYPE_MAP, EXCLUDED_FOLDERS, FOLDER_TO_CANONICAL, HYBRID_SUBTYPES,
+# HYBRID_LINEAGE, HYBRID_SUBTYPE_LOCAL_INDEX, VALID_FOLDERS, SUBTYPE_TO_LINEAGE,
+# LINEAGE_TO_INDEX, SUBTYPE_LOCAL_INDEX, etc.
+for _name in dir(_baseline_config):
+    if _name.startswith("_"):
+        continue
+    globals()[_name] = getattr(_baseline_config, _name)
+del _name
 
 # Flat 14-class label encoding (deterministic order: by lineage, then by subtype within lineage).
 # Matches baseline's hierarchical label space, just flattened — making the comparison fair.
