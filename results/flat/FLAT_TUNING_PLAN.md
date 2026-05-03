@@ -118,7 +118,45 @@ python flat/run_evaluation.py \
 
 ### Result
 
-_To be filled in._
+| Metric | Vanilla | A | Δ |
+|---|---|---|---|
+| Accuracy | 0.5373 | 0.5360 | -0.13 pp |
+| Macro F1 | 0.3217 | **0.3270** | +0.53 pp |
+| Weighted F1 | 0.5137 | 0.5172 | +0.35 pp |
+| Balanced acc | — | 0.3303 | (new) |
+| Top-2 acc | — | 0.6916 | (new) |
+| ECE | — | 0.0692 | (new) |
+| Lineage acc (derived) | — | 0.7198 | (new) |
+| Lineage macro F1 (derived) | — | 0.6849 | (new) |
+
+Per-class F1 (Vanilla → A):
+
+| Class | Vanilla | A | Δ |
+|---|---|---|---|
+| Invasive_Tumor | 0.7562 | 0.7406 | -1.56 pp |
+| Prolif_Invasive_Tumor | 0.0560 | **0.0860** | +3.00 pp |
+| DCIS_1 | 0.6195 | 0.6277 | +0.82 pp |
+| DCIS_2 | 0.7270 | 0.7227 | -0.43 pp |
+| CD4+_T_Cells | 0.3341 | **0.3766** | +4.25 pp |
+| CD8+_T_Cells | 0.1433 | 0.1593 | +1.60 pp |
+| B_Cells | 0.1032 | 0.1125 | +0.93 pp |
+| Macrophages_1 | 0.0987 | 0.0892 | -0.95 pp |
+| **Macrophages_2** | 0.0201 | **0.0527** | **+3.26 pp (2.6×)** |
+| Endothelial | 0.2276 | 0.1907 | **-3.69 pp** ← regression |
+| Myoepi_ACTA2+ | 0.2967 | 0.3091 | +1.24 pp |
+| Myoepi_KRT15+ | 0.3329 | 0.3193 | -1.36 pp |
+| Perivascular-Like | 0.1506 | 0.1373 | -1.33 pp |
+| Stromal | 0.6376 | 0.6543 | +1.67 pp |
+
+### Verdict
+
+**FAIL on the macro_f1 ≥ 0.34 gate** (achieved 0.327, 1.3 pp short).
+
+Hypothesis was "macro_f1: 0.32 → ~0.36 (+3-4 pp)"; reality was +0.5 pp. inverse-sqrt's weight ratio (Mac2 / InvT ≈ 4.5×) is too mild to move the needle on the smallest minorities — Mac2 only reached 0.053 (lower end of predicted 0.04-0.06 range) and Prolif only 0.086 (below predicted 0.10-0.15).
+
+Pattern: the cheapest interventions only meaningfully moved very rare classes (Mac2 +3.3 pp, Prolif +3.0 pp, CD4+ +4.3 pp) while *medium* minorities lost ground (Endothelial -3.7, Mac1 -1.0, Periv -1.3). The class-weight redistribution pulled gradient away from those without compensating with enough boost.
+
+→ **Move on to Run B (focal loss)**. inverse-sqrt's gentle reweighting cannot reach the 0.34 gate; a hardness-aware loss is needed.
 
 ---
 
