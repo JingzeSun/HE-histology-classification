@@ -178,6 +178,10 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
     )
 
 
+# ------------------------------------------------------------
+# Plotting Helpers
+# ------------------------------------------------------------
+
 def _compute_subtype_lineage_breakdown(
     lineage_targets, lineage_preds,
     subtype_targets, lineages,

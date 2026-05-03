@@ -19,6 +19,10 @@ from pipeline.lib.checkpoint import (
 from .metrics import hierarchical_accuracy
 
 
+# ------------------------------------------------------------
+# Hierarchical Loss
+# ------------------------------------------------------------
+
 def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
                                label_smoothing=0.0, focal_gamma=0.0,
@@ -119,6 +123,10 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
     return total_loss
 
 
+# ------------------------------------------------------------
+# Train Epoch
+# ------------------------------------------------------------
+
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
                 label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0,
@@ -182,6 +190,10 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
     return running_loss / len(loader.dataset)
 
 
+# ------------------------------------------------------------
+# Aux Fusion (eval-time)
+# ------------------------------------------------------------
+
 def _fuse_lineage_with_aux(lineage_logits,
                            aux_imm_str_logits, fusion_threshold: float,
                            aux_tum_str_logits=None, aux_tum_str_threshold: float = 0.0):
@@ -236,6 +248,10 @@ def _fuse_lineage_with_aux(lineage_logits,
 
     return main_preds
 
+
+# ------------------------------------------------------------
+# Eval Epoch
+# ------------------------------------------------------------
 
 def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0,
                aux_fusion_threshold=0.0, aux_tumour_stromal_fusion_threshold=0.0):
@@ -329,6 +345,10 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
         "mac2_f1": mac2_f1,
     }
 
+
+# ------------------------------------------------------------
+# Train Loop
+# ------------------------------------------------------------
 
 def train_model(
     model,
@@ -557,6 +577,10 @@ def train_model(
 
     return model, history
 
+
+# ------------------------------------------------------------
+# Diagnostics (informational; not invoked inside train loop)
+# ------------------------------------------------------------
 
 def adjust_hyperparameters_dynamically(optimizer, scheduler, history, epoch, min_lr=1e-6, max_lr=1e-2):
     """

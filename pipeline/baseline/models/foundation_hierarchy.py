@@ -53,6 +53,10 @@ import torch
 from torch import nn
 
 
+# ------------------------------------------------------------
+# Head Builders
+# ------------------------------------------------------------
+
 def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
     if not mlp:
         return nn.Linear(in_dim, num_classes)
@@ -83,6 +87,10 @@ def _make_spatial_encoder(spatial_in: int, spatial_out: int) -> nn.Module:
         nn.GELU(),
     )
 
+
+# ------------------------------------------------------------
+# Model
+# ------------------------------------------------------------
 
 class HierarchicalFoundationModel(nn.Module):
     """Wraps any feature-extracting backbone for hierarchical classification.
