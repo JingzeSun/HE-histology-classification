@@ -65,11 +65,10 @@ def parse_args():
     return parser.parse_args()
 
 
-<<<<<<< HEAD:pipeline/baseline/run_evaluation.py
 # ------------------------------------------------------------
 # Checkpoint Loading & Inference
 # ------------------------------------------------------------
-=======
+
 def _checkpoint_uses_spatial_features(state_dict) -> bool:
     """Detect from state_dict whether training used spatial features."""
     if not isinstance(state_dict, dict):
@@ -90,7 +89,6 @@ def _detect_spatial_dim_from_checkpoint(state_dict):
             return int(v.shape[1])
     return None
 
->>>>>>> main:baseline/run_evaluation.py
 
 def _extract_state_dict(payload):
     if isinstance(payload, dict):
@@ -440,7 +438,7 @@ def main():
 
     print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
-    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    from pipeline.lib.spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
     spatial_dim_for_model = (
         (SPATIAL_FEATURE_DIM if use_spatial else 0)
         + (SHAPE_FEATURE_DIM if use_shape else 0)

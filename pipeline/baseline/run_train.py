@@ -316,7 +316,7 @@ def main():
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
 
-    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    from pipeline.lib.spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
     spatial_dim = (
         (SPATIAL_FEATURE_DIM if args.use_spatial_features else 0)
         + (SHAPE_FEATURE_DIM if args.use_shape_features else 0)
