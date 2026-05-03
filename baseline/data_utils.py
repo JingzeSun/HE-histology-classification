@@ -24,6 +24,10 @@ VALID_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 CELL_ID_RE = re.compile(r"cell_(\d+)_")
 
 
+# ------------------------------------------------------------
+# Utility Functions
+# ------------------------------------------------------------
+
 def _canonical_subtype(folder_name: str) -> str:
     if folder_name in config.FOLDER_TO_CANONICAL:
         return config.FOLDER_TO_CANONICAL[folder_name]
@@ -44,6 +48,21 @@ def _local_subtype_idx(lineage: str, subtype: str) -> int:
     return config.SUBTYPE_LOCAL_INDEX[lineage][subtype]
 
 
+def _extract_cell_id(image_path: Path):
+    match = CELL_ID_RE.search(image_path.name)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+# ------------------------------------------------------------
+# Sample Collection
+# ------------------------------------------------------------
+
+# Scan the data folder
 def _collect_samples(root: Path, include_hybrid: bool = False):
     samples = []
     lineages = config.LINEAGES + ([config.HYBRID_LINEAGE] if include_hybrid else [])
@@ -70,17 +89,6 @@ def _collect_samples(root: Path, include_hybrid: bool = False):
             samples.append((image_path, lineage_idx, subtype_idx))
 
     return samples
-
-
-def _extract_cell_id(image_path: Path):
-    match = CELL_ID_RE.search(image_path.name)
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
-
 
 def _load_cell_centers(metadata_dir: Path) -> Dict[int, Tuple[float, float]]:
     cbr_path = metadata_dir / "cbr.csv"
@@ -116,6 +124,10 @@ def _group_id_for_sample(image_path: Path, centers: Dict[int, Tuple[float, float
     # Fall back to per-image group if we cannot map metadata.
     return f"file_{image_path.stem}"
 
+
+# ------------------------------------------------------------
+# Dataset Splitting
+# ------------------------------------------------------------
 
 def _split_indices_random(samples, train_fraction: float, seed: int):
     _, lineage_labels, _ = zip(*samples)
@@ -178,6 +190,10 @@ def _export_split_manifest(path: Path, samples, train_idx, val_idx, group_ids):
                 split = "unknown"
             writer.writerow([str(image_path), lineage_idx, subtype_idx, split, group_ids[idx]])
 
+
+# ------------------------------------------------------------
+# Dataset Class
+# ------------------------------------------------------------
 
 class HierarchicalCellDataset(Dataset):
     def __init__(
@@ -287,6 +303,10 @@ class HierarchicalCellDataset(Dataset):
         return image, spatial_feat, lineage_label, subtype_label
 
 
+# ------------------------------------------------------------
+# Sampling Strategy
+# ------------------------------------------------------------
+
 def _global_balanced_weights(samples) -> list:
     """1 / global_subtype_count per sample. All subtypes drawn equally regardless of lineage.
     WARNING: distorts lineage distribution when subtypes span lineages of very different sizes.
@@ -360,6 +380,10 @@ def _make_subtype_balanced_sampler(samples, mode: str = "global",
         weights = _within_lineage_balanced_weights(samples)
     return WeightedRandomSampler(weights, num_samples=len(samples), replacement=True)
 
+
+# ------------------------------------------------------------
+# Loader Building
+# ------------------------------------------------------------
 
 def _make_train_loader(
     train_samples, image_size, batch_size, num_workers, augment,
