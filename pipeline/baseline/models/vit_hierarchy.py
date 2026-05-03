@@ -3,17 +3,28 @@ from torch import nn
 import torchvision.models as models
 
 
+# ------------------------------------------------------------
+# Head Builders
+# ------------------------------------------------------------
+
 def _make_spatial_encoder(spatial_in: int, spatial_out: int) -> nn.Module:
     return nn.Sequential(
         nn.Linear(spatial_in, 32),
-        nn.ReLU(inplace=True),
+        nn.GELU(),
         nn.Dropout(p=0.2),
         nn.Linear(32, spatial_out),
-        nn.ReLU(inplace=True),
+        nn.GELU(),
     )
 
 
 def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
+    """
+    Build a per-lineage subtype head.
+    mlp=False : single Linear layer (default)
+    mlp=True  : deep MLP with GELU + Dropout
+      - <=2 classes: dim -> 256 -> num_classes
+      - >2  classes: dim -> 512 -> 256 -> num_classes
+    """
     if not mlp:
         return nn.Linear(in_dim, num_classes)
     if num_classes <= 2:
@@ -34,19 +45,23 @@ def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
     )
 
 
-class HierarchicalResNet18(nn.Module):
+# ------------------------------------------------------------
+# Model
+# ------------------------------------------------------------
+
+class HierarchicalViT(nn.Module):
     def __init__(self, num_lineages: int, subtype_counts: list, mlp_head: bool = False,
                  spatial_dim: int = 0, spatial_emb_dim: int = 32):
         super().__init__()
-        backbone = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
-        hidden_dim = backbone.fc.in_features
-        backbone.fc = nn.Identity()
+        backbone = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_V1)
+        hidden_dim = backbone.hidden_dim
+        backbone.heads = nn.Identity()
 
         self.backbone = backbone
         self.projection = nn.Sequential(
-            nn.Dropout(p=0.3),
+            nn.LayerNorm(hidden_dim),
             nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(inplace=True),
+            nn.GELU(),
         )
 
         self.spatial_dim = spatial_dim
@@ -64,7 +79,9 @@ class HierarchicalResNet18(nn.Module):
                 for idx, count in enumerate(subtype_counts)
             }
         )
+        # Auxiliary binary Immune-vs-Stromal head (added in Step 3)
         self.aux_immune_stromal_head = nn.Linear(head_in, 2)
+        # Auxiliary binary Tumour-vs-Stromal head (Plan H — addresses Myoepi → Tumour misrouting)
         self.aux_tumour_stromal_head = nn.Linear(head_in, 2)
 
     def forward(self, x, spatial=None):

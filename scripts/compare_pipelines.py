@@ -28,6 +28,10 @@ SCALAR_KEYS = [
 ]
 
 
+# ------------------------------------------------------------
+# Summary Parsing
+# ------------------------------------------------------------
+
 def _parse_summary(path: Path):
     """Parse evaluation_summary.txt into a flat dict.
 
@@ -57,6 +61,10 @@ def _parse_summary(path: Path):
     return flat
 
 
+# ------------------------------------------------------------
+# Value Coercion
+# ------------------------------------------------------------
+
 def _coerce_scalar(value: str):
     try:
         return float(value)
@@ -73,6 +81,10 @@ def _coerce_list(value: str):
         return list(out)
     return None
 
+
+# ------------------------------------------------------------
+# Row Builders
+# ------------------------------------------------------------
 
 def _scalar_rows(baseline, stagewise):
     rows = []
@@ -124,6 +136,10 @@ def _per_class_rows(baseline, stagewise):
     return rows
 
 
+# ------------------------------------------------------------
+# Output Writers
+# ------------------------------------------------------------
+
 def _write_csv(rows, path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as fp:
@@ -146,6 +162,10 @@ def _write_markdown(rows, path: Path, title: str):
         fp.write("\n")
 
 
+# ------------------------------------------------------------
+# Confusion Matrix Stitching
+# ------------------------------------------------------------
+
 def _stitch_confusion(baseline_dir: Path, stagewise_dir: Path, out_path: Path):
     """Side-by-side confusion_lineage.png comparison, if both exist."""
     try:
@@ -166,6 +186,10 @@ def _stitch_confusion(baseline_dir: Path, stagewise_dir: Path, out_path: Path):
     out.save(out_path)
     return True
 
+
+# ------------------------------------------------------------
+# CLI & Main
+# ------------------------------------------------------------
 
 def parse_args():
     p = argparse.ArgumentParser(description="Compare baseline vs stagewise evaluation outputs.")

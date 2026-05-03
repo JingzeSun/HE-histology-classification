@@ -3,7 +3,7 @@ Hierarchical Pipeline — Stage 1: Prepare data splits
 
 Generates 70/15/15 train/val/test splits and per-task class weights
 for the stagewise hierarchical pipeline. Both random stratified split
-and spatial tile-based split (matching baseline/data_utils.py) are
+and spatial tile-based split (matching pipeline/lib/data_utils.py) are
 supported via --split-mode.
 
 Outputs (default --output-dir splits/):
@@ -19,27 +19,27 @@ Usage:
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
-from sklearn.model_selection import train_test_split
-
-# Make baseline/ importable so we share LINEAGES / SUBTYPE_MAP / EXCLUDED_FOLDERS
-# and reuse the spatial-grouping utilities verbatim instead of forking them.
 _THIS_DIR = Path(__file__).resolve().parent
-_BASELINE_DIR = _THIS_DIR.parent / "baseline"
-sys.path.insert(0, str(_BASELINE_DIR))
+# Make `pipeline` importable as a top-level package whether the script is run
+# directly (`python pipeline/stagewise/prepare_splits.py`) or via `python -m`.
+_PROJECT_ROOT = _THIS_DIR.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-import config as baseline_config  # noqa: E402
-from data_utils import (  # noqa: E402
-    _extract_cell_id,
-    _group_id_for_sample,
-    _load_cell_centers,
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
+from sklearn.model_selection import train_test_split  # noqa: E402
+
+from pipeline.lib import config as baseline_config  # noqa: E402
+from pipeline.lib.data_utils import (  # noqa: E402
+    extract_cell_id,
+    group_id_for_sample,
+    load_cell_centers,
 )
 
 LINEAGES = baseline_config.LINEAGES
@@ -48,7 +48,7 @@ HYBRID_SUBTYPES = baseline_config.HYBRID_SUBTYPES
 EXCLUDED_FOLDERS = baseline_config.EXCLUDED_FOLDERS
 SUBTYPE_TO_LINEAGE = baseline_config.SUBTYPE_TO_LINEAGE
 
-# SUBTYPE_TO_LINEAGE in baseline/config.py includes hybrid subtypes (mapped to
+# SUBTYPE_TO_LINEAGE in pipeline/lib/config.py includes hybrid subtypes (mapped to
 # the synthetic "Hybrid" lineage). The 14 clean classes are everything except
 # those hybrids.
 CLEAN_CLASSES = sorted(s for s in SUBTYPE_TO_LINEAGE if s not in HYBRID_SUBTYPES)
@@ -56,6 +56,10 @@ CLEAN_CLASSES = sorted(s for s in SUBTYPE_TO_LINEAGE if s not in HYBRID_SUBTYPES
 DEFAULT_SEED = 3888
 DEFAULT_TILE_SIZE = 1024
 
+
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Stage 1: prepare splits for stagewise hierarchical training.")
@@ -75,6 +79,10 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed.")
     return parser.parse_args()
 
+
+# ------------------------------------------------------------
+# Dataset Scan
+# ------------------------------------------------------------
 
 def _scan_dataset(data_root: Path) -> pd.DataFrame:
     """Scan Data/<class>/<image>.png and return a DataFrame."""
@@ -96,6 +104,10 @@ def _scan_dataset(data_root: Path) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
+# ------------------------------------------------------------
+# Splitting Strategies
+# ------------------------------------------------------------
+
 def _stratified_random_split(df: pd.DataFrame, seed: int):
     """70/15/15 random stratified split on class_name (matches step1_split.py legacy behaviour)."""
     df_train, df_temp = train_test_split(
@@ -114,14 +126,14 @@ def _stratified_spatial_split(df: pd.DataFrame, metadata_dir: Path, tile_size: i
     Stratification key is the dominant lineage within each group; falls back to non-stratified
     if class/group counts are too small.
     """
-    centers = _load_cell_centers(metadata_dir)
+    centers = load_cell_centers(metadata_dir)
     if not centers:
         print(f"WARNING: cbr.csv not found or empty under {metadata_dir} — every image becomes its own group.")
 
     group_ids = []
     for fp in df["filepath"]:
         image_path = Path(fp)
-        gid = _group_id_for_sample(image_path, centers, tile_size)
+        gid = group_id_for_sample(image_path, centers, tile_size)
         group_ids.append(gid)
     df = df.copy()
     df["group_id"] = group_ids
@@ -160,6 +172,10 @@ def _stratified_spatial_split(df: pd.DataFrame, metadata_dir: Path, tile_size: i
     return df_train, df_val, df_test
 
 
+# ------------------------------------------------------------
+# Class Weights & Plot
+# ------------------------------------------------------------
+
 def _compute_weights(labels: pd.Series, label_names):
     """Inverse-frequency class weights: w = n_total / (n_classes * count). Identical
     to legacy step1_split.compute_weights and aligns with sklearn 'balanced' mode."""
@@ -190,11 +206,15 @@ def _save_class_distribution_plot(df_clean: pd.DataFrame, out_path: Path):
     plt.close()
 
 
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
+
 def main():
     args = parse_args()
     np.random.seed(args.seed)
 
-    data_root = Path(args.data_dir).resolve() if args.data_dir else (_THIS_DIR.parent / "Data").resolve()
+    data_root = Path(args.data_dir).resolve() if args.data_dir else (_THIS_DIR.parent.parent / "Data").resolve()
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 

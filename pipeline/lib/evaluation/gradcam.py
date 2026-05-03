@@ -5,6 +5,10 @@ from PIL import Image
 from torchvision.transforms import Resize
 
 
+# ------------------------------------------------------------
+# Target Layer Selection
+# ------------------------------------------------------------
+
 def select_target_layer(model, model_name: str):
     if model_name == "mobilenet":
         return model.features[-1]
@@ -14,6 +18,10 @@ def select_target_layer(model, model_name: str):
         return model.backbone.layer4[-1]
     raise ValueError(f"Unsupported model for Grad-CAM: {model_name}")
 
+
+# ------------------------------------------------------------
+# GradCAM (gradient-based, retained for CNN backbones)
+# ------------------------------------------------------------
 
 class GradCAM:
     def __init__(self, model, target_layer):
@@ -57,11 +65,19 @@ class GradCAM:
             handle.remove()
 
 
+# ------------------------------------------------------------
+# Heatmap Conversion
+# ------------------------------------------------------------
+
 def cam_to_heatmap(cam_map: np.ndarray, output_size=(224, 224)):
     heatmap = Image.fromarray(np.uint8(cam_map * 255), mode="L")
     heatmap = heatmap.resize(output_size, resample=Image.BILINEAR)
     return heatmap
 
+
+# ------------------------------------------------------------
+# ScoreCAM (gradient-free, default for ViT + CNN)
+# ------------------------------------------------------------
 
 class ScoreCAM:
     """

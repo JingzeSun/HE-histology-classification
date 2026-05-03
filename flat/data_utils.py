@@ -1,9 +1,9 @@
 """Flat 14-class dataset and loaders.
 
-Re-uses baseline's `_collect_samples` and `_split_indices_spatial` so that the
-train/val partition is IDENTICAL to the hierarchical baseline. The only
-difference is at the dataset's `__getitem__` boundary: we return a flat label
-in [0, 14) instead of (lineage_idx, subtype_local_idx).
+Re-uses pipeline.lib.data_utils' `_collect_samples` and `_split_indices_spatial`
+so that the train/val partition is IDENTICAL to the hierarchical baseline. The
+only difference is at the dataset's `__getitem__` boundary: we return a flat
+label in [0, 14) instead of (lineage_idx, subtype_local_idx).
 """
 import importlib.util
 import random
@@ -19,10 +19,16 @@ from torchvision import transforms
 
 import config  # flat/config.py
 
-# Re-use baseline's sample collection and spatial split.
-# Load baseline/data_utils.py via importlib by absolute path so we don't end up
-# importing this very file (flat/data_utils.py may be earlier on sys.path).
-_BASELINE_DU_PATH = (Path(__file__).resolve().parent.parent / "baseline" / "data_utils.py").resolve()
+# Make sure the project root is importable so the loaded pipeline/lib/data_utils.py
+# can resolve its `from pipeline.lib import config` (and spatial_features / stain_aug).
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# Re-use pipeline.lib's sample collection and spatial split.
+# Load pipeline/lib/data_utils.py via importlib by absolute path so we don't end
+# up importing this very file (flat/data_utils.py may be earlier on sys.path).
+_BASELINE_DU_PATH = (_PROJECT_ROOT / "pipeline" / "lib" / "data_utils.py").resolve()
 _du_spec = importlib.util.spec_from_file_location("_baseline_data_utils", _BASELINE_DU_PATH)
 _baseline_du = importlib.util.module_from_spec(_du_spec)
 sys.modules.setdefault("_baseline_data_utils", _baseline_du)

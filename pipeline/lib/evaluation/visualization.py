@@ -1,9 +1,13 @@
-import config
+from pipeline.lib import config
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 from sklearn.metrics import confusion_matrix
 
+
+# ------------------------------------------------------------
+# Confusion Matrix
+# ------------------------------------------------------------
 
 def plot_confusion_matrix(labels, predictions, class_names, title="Confusion matrix"):
     matrix = confusion_matrix(labels, predictions)
@@ -35,6 +39,10 @@ def plot_confusion_matrix(labels, predictions, class_names, title="Confusion mat
     return fig
 
 
+# ------------------------------------------------------------
+# Reliability Diagram
+# ------------------------------------------------------------
+
 def plot_reliability_diagram(logits, labels, n_bins=10, title="Reliability diagram"):
     probabilities = np.exp(logits - np.logaddexp.reduce(logits, axis=1, keepdims=True))
     confidences = probabilities.max(axis=1)
@@ -65,6 +73,10 @@ def plot_reliability_diagram(logits, labels, n_bins=10, title="Reliability diagr
     ax.grid(alpha=0.3)
     return fig
 
+
+# ------------------------------------------------------------
+# CAM Overlay
+# ------------------------------------------------------------
 
 def overlay_cam_on_image(image_path, cam_map, alpha=0.4):
     image = Image.open(image_path).convert("RGB")

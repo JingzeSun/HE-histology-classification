@@ -3,7 +3,7 @@ Hierarchical Pipeline — Stage 3: Chained inference + evaluation.
 
 Loads the L1 lineage classifier and the three L2 subtype classifiers trained by
 run_train.py, runs L1 -> L2 chained inference on the test split, then computes
-exactly the same metrics and plots as baseline/run_evaluation.py so the two
+exactly the same metrics and plots as pipeline/baseline/run_evaluation.py so the two
 pipelines can be compared apples-to-apples.
 
 Usage:
@@ -18,41 +18,39 @@ import sys
 import time
 from pathlib import Path
 
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import torch
-import torch.nn as nn
-from PIL import Image
-from sklearn.metrics import confusion_matrix as sk_confusion_matrix
-from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms
+# Make `pipeline` importable as a top-level package whether the script is run
+# directly (`python pipeline/stagewise/run_evaluation.py`) or via `python -m`.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-# Make baseline importable for shared metrics / visualisation / Score-CAM.
-# Order matters: baseline goes on the path, but the local hierarchical dir
-# stays *before* it so our run_train.py wins over baseline/run_train.py.
-_THIS_DIR = Path(__file__).resolve().parent
-_BASELINE_DIR = _THIS_DIR.parent / "baseline"
-sys.path.insert(0, str(_BASELINE_DIR))
-sys.path.insert(0, str(_THIS_DIR))
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+from PIL import Image  # noqa: E402
+from sklearn.metrics import confusion_matrix as sk_confusion_matrix  # noqa: E402
+from torch.utils.data import DataLoader, Dataset  # noqa: E402
+from torchvision import transforms  # noqa: E402
 
-import config as baseline_config  # noqa: E402
-from evaluation.gradcam import ScoreCAM, select_target_layer  # noqa: E402
-from evaluation.metrics import (  # noqa: E402
+from pipeline.lib import config as baseline_config  # noqa: E402
+from pipeline.lib.evaluation.gradcam import ScoreCAM, select_target_layer  # noqa: E402
+from pipeline.lib.evaluation.metrics import (  # noqa: E402
     compute_lineage_metrics,
     compute_subtype_metrics,
     expected_calibration_error,
     hierarchical_accuracy_result,
     top_k_accuracy,
 )
-from evaluation.visualization import (  # noqa: E402
+from pipeline.lib.evaluation.visualization import (  # noqa: E402
     overlay_cam_on_image,
     plot_confusion_matrix,
     plot_reliability_diagram,
 )
 
-# Import after sys.path is set so we share FlatClassifier / transforms with run_train.
-from run_train import FlatClassifier, _build_transforms  # noqa: E402
+from pipeline.stagewise.models import FlatClassifier, create_flat_model  # noqa: E402
+from pipeline.stagewise.run_train import _build_transforms  # noqa: E402
 
 DEVICE = baseline_config.DEVICE
 NUM_WORKERS = baseline_config.NUM_WORKERS
@@ -122,7 +120,7 @@ def _l2_remap_indices(splits_dir: Path, lineage: str):
 
 
 def _load_flat_classifier(ckpt_path: Path, backbone: str, num_classes: int):
-    model = FlatClassifier(backbone=backbone, num_classes=num_classes).to(DEVICE)
+    model = create_flat_model(backbone=backbone, num_classes=num_classes).to(DEVICE)
     payload = torch.load(ckpt_path, map_location=DEVICE, weights_only=False)
     state = payload["model_state"] if isinstance(payload, dict) and "model_state" in payload else payload
     model.load_state_dict(state)
@@ -130,36 +128,53 @@ def _load_flat_classifier(ckpt_path: Path, backbone: str, num_classes: int):
     return model
 
 
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
+
 def parse_args():
     p = argparse.ArgumentParser(description="Stagewise hierarchical evaluation (chained L1->L2 inference).")
-    p.add_argument("--backbone", choices=("resnet", "vit", "mobilenet"), required=True)
+    p.add_argument("--model", dest="model", choices=("resnet", "vit", "mobilenet"), required=True,
+                   help="Backbone identifier (aligned with baseline --model).")
+    p.add_argument("--backbone", dest="model", choices=("resnet", "vit", "mobilenet"),
+                   default=argparse.SUPPRESS,
+                   help="Deprecated alias for --model; will be removed in a future release.")
     p.add_argument("--splits-dir", type=str, default="splits")
-    p.add_argument("--checkpoint-dir", type=str, default="../saved_models/stagewise",
-                   help="Directory containing l1_lineage_<bb>/, l2_<lineage>_<bb>/ subfolders.")
+    p.add_argument("--checkpoint-dir", type=str,
+                   default=str(baseline_config.MODEL_ROOT / "stagewise"),
+                   help="Directory containing l1_lineage_<model>/, l2_<lineage>_<model>/ subfolders.")
     p.add_argument("--save-dir", type=str, default=None,
-                   help="Output directory. Defaults to ../results/stagewise_eval_<backbone>/.")
-    p.add_argument("--batch-size", type=int, default=64)
+                   help="Output directory. Defaults to <repo>/results/stagewise_eval_<model>/.")
+    p.add_argument("--batch-size", type=int, default=baseline_config.BATCH_SIZE)
     p.add_argument("--cam-count", type=int, default=6)
     p.add_argument("--max-test-samples", type=int, default=None)
     p.add_argument("--include-flat", action="store_true",
                    help="Also evaluate the flat 14-class model and write flat_evaluation_summary.txt.")
     p.add_argument("--save-inference-dump", action="store_true",
                    help="Pickle raw logits/targets for re-plotting without re-running models.")
-    return p.parse_args()
+    args = p.parse_args()
+    if any(tok == "--backbone" for tok in __import__("sys").argv):
+        import warnings
+        warnings.warn("--backbone is deprecated; use --model instead.", DeprecationWarning, stacklevel=2)
+    return args
 
+
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
 
 def main():
     args = parse_args()
     splits_dir = Path(args.splits_dir).resolve()
     ckpt_dir = Path(args.checkpoint_dir).resolve()
     save_dir = Path(args.save_dir).resolve() if args.save_dir else (
-        _THIS_DIR.parent.parent / "results" / f"stagewise_eval_{args.backbone}"
+        baseline_config.RESULT_ROOT / f"stagewise_eval_{args.model}"
     ).resolve()
     save_dir.mkdir(parents=True, exist_ok=True)
     cam_dir = save_dir / "cams"
     cam_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Backbone : {args.backbone}")
+    print(f"Backbone : {args.model}")
     print(f"Splits   : {splits_dir}")
     print(f"Models   : {ckpt_dir}")
     print(f"Output   : {save_dir}")
@@ -188,15 +203,15 @@ def main():
     # Permutation from trained-L1 ordering to baseline ordering.
     l1_perm = [l1_label_names.index(name) for name in LINEAGES]
 
-    l1_model = _load_flat_classifier(ckpt_dir / f"l1_lineage_{args.backbone}" / "best_checkpoint.pt",
-                                     args.backbone, num_classes=len(l1_label_names))
+    l1_model = _load_flat_classifier(ckpt_dir / f"l1_lineage_{args.model}" / "best_checkpoint.pt",
+                                     args.model, num_classes=len(l1_label_names))
 
     l2_models = {}
     l2_perms = {}
     for lineage in LINEAGES:
-        ckpt = ckpt_dir / f"l2_{lineage.lower()}_{args.backbone}" / "best_checkpoint.pt"
+        ckpt = ckpt_dir / f"l2_{lineage.lower()}_{args.model}" / "best_checkpoint.pt"
         perm, l2_train_names = _l2_remap_indices(splits_dir, lineage)
-        l2_models[lineage] = _load_flat_classifier(ckpt, args.backbone, num_classes=len(l2_train_names))
+        l2_models[lineage] = _load_flat_classifier(ckpt, args.model, num_classes=len(l2_train_names))
         l2_perms[lineage] = perm
 
     # ------------------------------------------------------------
@@ -353,7 +368,7 @@ def main():
                     f"{val:.3f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
     ax_sum.set_ylim(0, 1.2)
     ax_sum.set_ylabel("Score")
-    ax_sum.set_title(f"Evaluation Metrics Summary - STAGEWISE/{args.backbone.upper()}")
+    ax_sum.set_title(f"Evaluation Metrics Summary - STAGEWISE/{args.model.upper()}")
     ax_sum.axhline(y=1.0, color="gray", linestyle="--", alpha=0.3)
     ax_sum.grid(axis="y", alpha=0.3)
     plt.tight_layout()
@@ -389,7 +404,7 @@ def main():
     if images_for_cam:
         try:
             cam_model = _CAMAdapter(l1_model).to(DEVICE).eval()
-            target_layer = select_target_layer(cam_model, args.backbone)
+            target_layer = select_target_layer(cam_model, args.model)
             scorecam = ScoreCAM(cam_model, target_layer)
             saved = 0
             for idx in range(min(args.cam_count, len(images_for_cam))):
@@ -403,7 +418,7 @@ def main():
                     combined = Image.new("RGB", (orig.width * 2 + 10, orig.height), (255, 255, 255))
                     combined.paste(orig, (0, 0))
                     combined.paste(overlay, (orig.width + 10, 0))
-                    fname = cam_dir / f"scorecam_{args.backbone}_{idx + 1}_{LINEAGES[target_class]}.png"
+                    fname = cam_dir / f"scorecam_{args.model}_{idx + 1}_{LINEAGES[target_class]}.png"
                     combined.save(fname)
                     saved += 1
                 except Exception as cam_err:
@@ -435,7 +450,7 @@ def main():
     # Optional — flat 14-class evaluation as a third comparison point.
     # ------------------------------------------------------------
     if args.include_flat:
-        flat_ckpt = ckpt_dir / f"flat_{args.backbone}" / "best_checkpoint.pt"
+        flat_ckpt = ckpt_dir / f"flat_{args.model}" / "best_checkpoint.pt"
         if not flat_ckpt.exists():
             print(f"--include-flat: flat model checkpoint not found at {flat_ckpt}; skipping.")
         else:
@@ -443,7 +458,7 @@ def main():
                 .sort_values("label")["class_name"].tolist()
             target_flat_order = [s for lin in LINEAGES for s in SUBTYPE_MAP[lin]]
             flat_perm = [flat_label_names.index(n) for n in target_flat_order]
-            flat_model = _load_flat_classifier(flat_ckpt, args.backbone, num_classes=len(flat_label_names))
+            flat_model = _load_flat_classifier(flat_ckpt, args.model, num_classes=len(flat_label_names))
 
             print("\nRunning flat 14-class inference...")
             flat_logits = []

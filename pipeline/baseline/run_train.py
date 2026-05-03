@@ -1,13 +1,24 @@
 import argparse
 import math
+import sys
 from pathlib import Path
 
-import torch
-import config
-from data_utils import build_loaders
-from models import create_model
-from train.train_end_to_end import train_model as train_end_to_end
+# Make `pipeline` importable as a top-level package whether the script is run
+# directly (`python pipeline/baseline/run_train.py`) or via `python -m`.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
+import torch  # noqa: E402
+from pipeline.lib import config  # noqa: E402
+from pipeline.lib.data_utils import build_loaders  # noqa: E402
+from pipeline.baseline.models import create_model  # noqa: E402
+from pipeline.baseline.train.train_end_to_end import train_model as train_end_to_end  # noqa: E402
+
+
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
 
 def _parse_int_list(text: str):
     values = []
@@ -17,35 +28,6 @@ def _parse_int_list(text: str):
             continue
         values.append(int(part))
     return values
-
-
-def _load_backbone_init_weights(model, ckpt_path: Path):
-    """Best-effort load for external ViT pretraining checkpoints (including many DINO exports)."""
-    payload = torch.load(ckpt_path, map_location="cpu")
-    if isinstance(payload, dict):
-        for key in ("teacher", "student", "model", "state_dict"):
-            if key in payload and isinstance(payload[key], dict):
-                payload = payload[key]
-                break
-
-    if not isinstance(payload, dict):
-        raise ValueError(f"Unsupported checkpoint format in {ckpt_path}")
-
-    model_state = model.backbone.state_dict()
-    loaded = {}
-    for k, v in payload.items():
-        key = k
-        for prefix in ("module.", "backbone.", "encoder.", "model."):
-            if key.startswith(prefix):
-                key = key[len(prefix):]
-        if key in model_state and model_state[key].shape == v.shape:
-            loaded[key] = v
-
-    missing, unexpected = model.backbone.load_state_dict(loaded, strict=False)
-    print(
-        f"Backbone init: loaded {len(loaded)} tensors from {ckpt_path} | missing={len(missing)} unexpected={len(unexpected)}",
-        flush=True,
-    )
 
 
 def parse_args():
@@ -195,8 +177,47 @@ def parse_args():
     parser.add_argument("--sq-inverse", action="store_true",
                         help="Auto-compute per-class weights as 1/sqrt(train_count) within each lineage head. "
                              "Overrides all manual --weight-* values.")
+    parser.add_argument("--seed", type=int, default=3888,
+                        help="Seed for torch / numpy RNGs (default 3888 to match stagewise).")
     return parser.parse_args()
 
+
+# ------------------------------------------------------------
+# Backbone Initialization
+# ------------------------------------------------------------
+
+def _load_backbone_init_weights(model, ckpt_path: Path):
+    """Best-effort load for external ViT pretraining checkpoints (including many DINO exports)."""
+    payload = torch.load(ckpt_path, map_location="cpu")
+    if isinstance(payload, dict):
+        for key in ("teacher", "student", "model", "state_dict"):
+            if key in payload and isinstance(payload[key], dict):
+                payload = payload[key]
+                break
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Unsupported checkpoint format in {ckpt_path}")
+
+    model_state = model.backbone.state_dict()
+    loaded = {}
+    for k, v in payload.items():
+        key = k
+        for prefix in ("module.", "backbone.", "encoder.", "model."):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+        if key in model_state and model_state[key].shape == v.shape:
+            loaded[key] = v
+
+    missing, unexpected = model.backbone.load_state_dict(loaded, strict=False)
+    print(
+        f"Backbone init: loaded {len(loaded)} tensors from {ckpt_path} | missing={len(missing)} unexpected={len(unexpected)}",
+        flush=True,
+    )
+
+
+# ------------------------------------------------------------
+# DataLoader Builder
+# ------------------------------------------------------------
 
 def _build_targeted_boosts(args) -> dict:
     """Map CLI --sampler-boost-* flags to {(lin_idx, sub_idx): float} for the targeted sampler."""
@@ -244,6 +265,10 @@ def _build_loaders_from_args(args):
     )
 
 
+# ------------------------------------------------------------
+# Subtype Class Weights
+# ------------------------------------------------------------
+
 def _build_subtype_class_weights(args, per_class_counts=None):
     if args.sq_inverse and per_class_counts is not None:
         result = {}
@@ -257,6 +282,7 @@ def _build_subtype_class_weights(args, per_class_counts=None):
                   flush=True)
             result[lin_idx] = weights
         return result
+    
     per_subtype = {
         "Invasive_Tumor":        args.weight_invasive_tumor,
         "Prolif_Invasive_Tumor": args.weight_prolif_invasive_tumor,
@@ -279,16 +305,25 @@ def _build_subtype_class_weights(args, per_class_counts=None):
     }
 
 
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
+
 def main():
     args = parse_args()
-    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}", flush=True)
+    import numpy as np
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}, seed={args.seed}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
     train_loader, val_loader, lineages, subtype_counts, per_class_counts = _build_loaders_from_args(args)
     print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
     print(f"Lineages: {lineages}", flush=True)
 
-    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    from pipeline.lib.spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
     spatial_dim = (
         (SPATIAL_FEATURE_DIM if args.use_spatial_features else 0)
         + (SHAPE_FEATURE_DIM if args.use_shape_features else 0)
@@ -310,7 +345,7 @@ def main():
     model = model.to(config.DEVICE)
     print(f"Model initialized: {args.model}, head={args.head}\n", flush=True)
 
-    model, _ = train_end_to_end(
+    model, history = train_end_to_end(
         model,
         train_loader,
         val_loader,
@@ -348,6 +383,30 @@ def main():
     output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), output_path)
     print(f"Saved final model weights to {output_path}", flush=True)
+
+    import json
+    checkpoint_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else config.MODEL_ROOT
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    best_score = None
+    if history:
+        best_score = max(
+            (h.get("lineage_acc", 0.0) + h.get("subtype_acc", 0.0)) / 2.0
+            for h in history
+        )
+    summary = {
+        "model": args.model,
+        "head": args.head,
+        "lineages": lineages,
+        "subtype_counts": subtype_counts,
+        "epochs_run": len(history),
+        "best_val_metric": best_score,
+        "args": vars(args),
+    }
+    with open(checkpoint_dir / "train_summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, default=str)
+    with open(checkpoint_dir / "training_history.json", "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2, default=str)
+    print(f"Saved train_summary.json + training_history.json to {checkpoint_dir}", flush=True)
 
 
 if __name__ == "__main__":

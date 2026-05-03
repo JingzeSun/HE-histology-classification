@@ -1,6 +1,6 @@
 """CLI entry point for evaluating a flat 14-class checkpoint.
 
-Mirrors baseline/run_evaluation.py's output set:
+Mirrors pipeline/baseline/run_evaluation.py's output set:
   * Aggregate metrics (accuracy, macro/weighted F1, ECE, top-2 accuracy)
   * Flat 14-class confusion matrix + per-class P/R/F1 bars
   * Derived per-lineage metrics (mapping each flat class back to its lineage)
@@ -22,12 +22,13 @@ import sys
 import time
 from pathlib import Path
 
-# Path bootstrapping. Flat must take precedence over baseline (mirrors run_train.py).
+# Path bootstrapping. Flat must take precedence; project root is also added so
+# pipeline.lib.* package imports resolve (mirrors run_train.py).
 _HERE = Path(__file__).resolve().parent
-_BASELINE = (_HERE.parent / "baseline").resolve()
-_b = str(_BASELINE)
-if _b not in sys.path:
-    sys.path.insert(0, _b)
+_PROJECT_ROOT = _HERE.parent
+_p = str(_PROJECT_ROOT)
+if _p not in sys.path:
+    sys.path.insert(0, _p)
 _h = str(_HERE)
 sys.path = [p for p in sys.path if Path(p).resolve() != _HERE]
 sys.path.insert(0, _h)

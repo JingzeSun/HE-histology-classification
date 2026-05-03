@@ -1,6 +1,6 @@
 import torch
 
-import config
+from pipeline.lib import config
 
 
 def hierarchical_accuracy(outputs, lineage_targets, subtype_targets):

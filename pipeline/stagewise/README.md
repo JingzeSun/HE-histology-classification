@@ -123,15 +123,15 @@ splits/
 └── cams/scorecam_<backbone>_<idx>_<lineage>.png
 ```
 
-## Naming conventions (kept identical to `baseline/`)
+## Naming conventions (kept identical to `pipeline/lib/`)
 
 | Concept | Constant | Spelling |
 |---|---|---|
-| Lineage list | `LINEAGES` | `["Tumour", "Immune", "Stromal"]` (British spelling, as in `baseline/config.py`) |
-| Subtype map | `SUBTYPE_MAP` | imported from `baseline/config.py` |
-| Excluded folders | `EXCLUDED_FOLDERS` | imported from `baseline/config.py` |
-| Hybrid subtypes | `HYBRID_SUBTYPES` | imported from `baseline/config.py` |
-| Backbone names | `resnet` / `vit` / `mobilenet` | identical to `baseline/run_train.py --model` |
+| Lineage list | `LINEAGES` | `["Tumour", "Immune", "Stromal"]` (British spelling, as in `pipeline/lib/config.py`) |
+| Subtype map | `SUBTYPE_MAP` | imported from `pipeline/lib/config.py` |
+| Excluded folders | `EXCLUDED_FOLDERS` | imported from `pipeline/lib/config.py` |
+| Hybrid subtypes | `HYBRID_SUBTYPES` | imported from `pipeline/lib/config.py` |
+| Backbone names | `resnet` / `vit` / `mobilenet` | identical to `pipeline/baseline/run_train.py --model` |
 | Per-task dir | `<task>_<backbone>/` | e.g. `l2_tumour_vit/` |
 
 The legacy `step1_split.py` / `step2_train.py` interactive menu, `--type 0/1` flag, and
@@ -143,10 +143,10 @@ older notes, they were superseded by this layout.
 | Concern | How it's handled |
 |---|---|
 | Same data | Both pipelines use the same `Data/` folder, same `EXCLUDED_FOLDERS`, same hybrid handling |
-| Same split | Use `--split-mode spatial` here; pass `--split-mode spatial --metadata-dir ../Data/metadata_code` to `baseline/run_train.py` |
+| Same split | Use `--split-mode spatial` here; pass `--split-mode spatial --metadata-dir ../Data/metadata_code` to `pipeline/baseline/run_train.py` |
 | Same augmentation | Both use the same RandomResizedCrop+flip+rotate+ColorJitter+grayscale chain |
-| Same scheduler | Both call `baseline/train/train_end_to_end._build_scheduler` (warmup + cosine) |
-| Same loss helper | Both call `baseline/train/train_end_to_end._classification_loss` (CE / focal / smoothing) |
+| Same scheduler | Both call `pipeline.lib.scheduler.build_scheduler` (warmup + cosine) |
+| Same loss helper | Both call `pipeline.lib.losses.classification_loss` (CE / focal / smoothing) |
 | Same backbone weights | Both use torchvision `IMAGENET1K_V1` pretrained weights |
-| Same metrics & plots | `run_evaluation.py` calls `baseline/evaluation/metrics.py` and `baseline/evaluation/visualization.py` |
+| Same metrics & plots | `run_evaluation.py` calls `pipeline.lib.evaluation.metrics` and `pipeline.lib.evaluation.visualization` |
 | Same test set | `prepare_splits.py` writes a fixed `test.csv`; both pipelines evaluate on it |
