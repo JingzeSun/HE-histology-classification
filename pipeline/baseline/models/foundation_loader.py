@@ -18,6 +18,10 @@ will not break the standard ImageNet-pretrained ViT/ResNet/MobileNet runs.
 from pathlib import Path
 
 
+# ------------------------------------------------------------
+# Per-Model Loaders
+# ------------------------------------------------------------
+
 def _load_uni(checkpoint_path: Path):
     """UNI = ViT-Large/16 with init_values=1e-5, output 1024-dim CLS token."""
     try:
@@ -69,6 +73,10 @@ def _load_phikon(checkpoint_path: Path):
 
     return _PhikonWrap(encoder_hf), 768
 
+
+# ------------------------------------------------------------
+# Registry & Dispatch
+# ------------------------------------------------------------
 
 FOUNDATION_LOADERS = {
     "uni": _load_uni,

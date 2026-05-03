@@ -1,5 +1,3 @@
-import math
-import pickle
 import time
 from pathlib import Path
 
@@ -9,30 +7,21 @@ import torch.nn.functional as F
 from sklearn.metrics import f1_score
 from torch import nn
 
-import config
-from train.metrics import hierarchical_accuracy
+from pipeline.lib import config
+from pipeline.lib.losses import classification_loss
+from pipeline.lib.scheduler import build_scheduler
+from pipeline.lib.checkpoint import (
+    save_last_checkpoint,
+    resolve_checkpoint_path,
+    build_fallback_checkpoint_candidates,
+    load_checkpoint,
+)
+from .metrics import hierarchical_accuracy
 
 
-def _classification_loss(logits, targets, weight=None, label_smoothing=0.0, focal_gamma=0.0):
-    if focal_gamma <= 0.0:
-        return F.cross_entropy(
-            logits,
-            targets,
-            weight=weight,
-            label_smoothing=label_smoothing,
-        )
-
-    ce = F.cross_entropy(
-        logits,
-        targets,
-        weight=weight,
-        reduction="none",
-        label_smoothing=label_smoothing,
-    )
-    pt = torch.exp(-ce)
-    focal = ((1.0 - pt) ** focal_gamma) * ce
-    return focal.mean()
-
+# ------------------------------------------------------------
+# Hierarchical Loss
+# ------------------------------------------------------------
 
 def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
@@ -42,7 +31,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
     # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
     if lineage_weights is not None:
         lw = torch.tensor(lineage_weights, dtype=torch.float32, device=outputs["lineage"].device)
-        lineage_loss = _classification_loss(
+        lineage_loss = classification_loss(
             outputs["lineage"],
             lineage_targets,
             weight=lw,
@@ -50,7 +39,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
             focal_gamma=focal_gamma,
         )
     else:
-        lineage_loss = _classification_loss(
+        lineage_loss = classification_loss(
             outputs["lineage"],
             lineage_targets,
             weight=None,
@@ -78,7 +67,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
                 dtype=torch.float32,
                 device=logits.device,
             )
-        subtype_loss = subtype_loss + _classification_loss(
+        subtype_loss = subtype_loss + classification_loss(
             logits,
             target,
             weight=sw,
@@ -101,7 +90,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
         if mask.sum() > 0:
             aux_logits = outputs["aux_immune_stromal"][mask]
             aux_target = is_str[mask].long()  # 0=Immune, 1=Stromal
-            aux_loss = _classification_loss(
+            aux_loss = classification_loss(
                 aux_logits,
                 aux_target,
                 weight=None,
@@ -122,7 +111,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
         if mask_ts.sum() > 0:
             aux_logits = outputs["aux_tumour_stromal"][mask_ts]
             aux_target = is_str[mask_ts].long()  # 0=Tumour, 1=Stromal
-            aux_loss = _classification_loss(
+            aux_loss = classification_loss(
                 aux_logits,
                 aux_target,
                 weight=None,
@@ -134,130 +123,9 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
     return total_loss
 
 
-def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):
-    total_steps = epochs * len(train_loader)
-    warmup_steps = max(1, int(total_steps * warmup_ratio))
-
-    def lr_lambda(current_step: int):
-        if current_step < warmup_steps:
-            return float(current_step) / float(max(1, warmup_steps))
-        progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
-
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-
-
-def _save_last_checkpoint(checkpoint_dir: Path, model, optimizer, scheduler, epoch, history, best_loss, best_score, best_criterion):
-    print(f"Saving last checkpoint for epoch {epoch} to {checkpoint_dir}...", flush=True)
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint = {
-        "epoch": epoch,
-        "model_state": model.state_dict(),
-        "optimizer_state": optimizer.state_dict(),
-        "scheduler_state": scheduler.state_dict(),
-        "history": history,
-        "best_loss": best_loss,
-        "best_score": best_score,
-        "best_criterion": best_criterion,
-    }
-    path_last = checkpoint_dir / "last_checkpoint.pt"
-    torch.save(checkpoint, path_last)
-    print(f"Saved checkpoint {path_last}", flush=True)
-    return path_last
-
-
-def _resolve_checkpoint_path(checkpoint_path: Path) -> Path:
-    if checkpoint_path.exists():
-        return checkpoint_path
-
-    alt_names = [
-        checkpoint_path.name.replace("checkpoint_epoch_", "checkpoint_epoch"),
-        checkpoint_path.name.replace("checkpoint_epoch", "checkpoint_epoch_"),
-        checkpoint_path.name.replace("checkpoint-epoch", "checkpoint_epoch"),
-        checkpoint_path.name.replace("checkpoint_epoch", "checkpoint-epoch"),
-    ]
-    for alt_name in alt_names:
-        alt_path = checkpoint_path.with_name(alt_name)
-        if alt_path.exists():
-            return alt_path
-
-    if checkpoint_path.is_dir():
-        candidates = sorted(checkpoint_path.glob("*.pt"))
-        if candidates:
-            return candidates[-1]
-
-    parent = checkpoint_path.parent
-    if parent.exists():
-        stem = checkpoint_path.stem
-        candidates = sorted(parent.glob(f"*{stem}*.pt"))
-        if candidates:
-            return candidates[-1]
-
-    available = []
-    if parent.exists():
-        available = [p.name for p in parent.glob("*.pt")]
-
-    raise FileNotFoundError(
-        f"Checkpoint not found: {checkpoint_path}. "
-        f"Existing .pt files in {parent}: {available}"
-    )
-
-
-def _build_fallback_checkpoint_candidates(checkpoint_path: Path):
-    """Build fallback checkpoint candidates in most-recent-first order."""
-    candidates = []
-    seen = set()
-
-    def _add(path: Path):
-        key = str(path)
-        if key not in seen:
-            seen.add(key)
-            candidates.append(path)
-
-    _add(checkpoint_path)
-
-    parent = checkpoint_path.parent
-    if parent.exists():
-        # Prioritize epoch checkpoints by descending epoch number.
-        epoch_ckpts = sorted(parent.glob("checkpoint_epoch*.pt"), reverse=True)
-        for p in epoch_ckpts:
-            _add(p)
-
-        # Common aliases used by this training loop.
-        _add(parent / "best_checkpoint.pt")
-        _add(parent / "last_checkpoint.pt")
-
-        # Finally, try any remaining .pt files.
-        for p in sorted(parent.glob("*.pt"), reverse=True):
-            _add(p)
-
-    return [p for p in candidates if p.exists()]
-
-
-def _load_checkpoint(checkpoint_path: Path, model, optimizer, scheduler):
-    resolved_path = _resolve_checkpoint_path(checkpoint_path)
-    candidates = _build_fallback_checkpoint_candidates(resolved_path)
-
-    last_error = None
-    for candidate in candidates:
-        try:
-            checkpoint = torch.load(candidate, map_location="cpu")
-            model.load_state_dict(checkpoint["model_state"])
-            optimizer.load_state_dict(checkpoint["optimizer_state"])
-            scheduler.load_state_dict(checkpoint["scheduler_state"])
-            if candidate != checkpoint_path:
-                print(f"Resume fallback used checkpoint: {candidate}", flush=True)
-            return checkpoint
-        except (RuntimeError, EOFError, pickle.UnpicklingError, KeyError) as exc:
-            # Corrupt/incomplete checkpoint or unexpected schema; try older candidate.
-            print(f"Skipping invalid checkpoint {candidate}: {exc}", flush=True)
-            last_error = exc
-
-    raise RuntimeError(
-        f"Failed to load any valid checkpoint near {checkpoint_path}. "
-        f"Tried: {[str(p) for p in candidates]}"
-    ) from last_error
-
+# ------------------------------------------------------------
+# Train Epoch
+# ------------------------------------------------------------
 
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
@@ -322,6 +190,10 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
     return running_loss / len(loader.dataset)
 
 
+# ------------------------------------------------------------
+# Aux Fusion (eval-time)
+# ------------------------------------------------------------
+
 def _fuse_lineage_with_aux(lineage_logits,
                            aux_imm_str_logits, fusion_threshold: float,
                            aux_tum_str_logits=None, aux_tum_str_threshold: float = 0.0):
@@ -376,6 +248,10 @@ def _fuse_lineage_with_aux(lineage_logits,
 
     return main_preds
 
+
+# ------------------------------------------------------------
+# Eval Epoch
+# ------------------------------------------------------------
 
 def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0,
                aux_fusion_threshold=0.0, aux_tumour_stromal_fusion_threshold=0.0):
@@ -470,6 +346,10 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
     }
 
 
+# ------------------------------------------------------------
+# Train Loop
+# ------------------------------------------------------------
+
 def train_model(
     model,
     train_loader,
@@ -527,7 +407,7 @@ def train_model(
         param_groups = list(model.parameters())
     optimizer = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
     subtype_counts = subtype_counts or [len(config.SUBTYPE_MAP[lineage]) for lineage in config.LINEAGES]
-    scheduler = _build_scheduler(optimizer, train_loader, epochs, warmup_ratio)
+    scheduler = build_scheduler(optimizer, train_loader, epochs, warmup_ratio)
 
     history = []
     best_loss = float("inf")
@@ -536,7 +416,7 @@ def train_model(
     start_epoch = 1
 
     if resume_path is not None:
-        checkpoint = _load_checkpoint(resume_path, model, optimizer, scheduler)
+        checkpoint = load_checkpoint(resume_path, model, optimizer, scheduler)
         history = checkpoint.get("history", [])
         best_loss = checkpoint.get("best_loss", best_loss)
         best_score = checkpoint.get("best_score", best_score)
@@ -649,7 +529,7 @@ def train_model(
         else:
             improved = current_score > best_score
 
-        saved_path = _save_last_checkpoint(
+        saved_path = save_last_checkpoint(
             checkpoint_dir,
             model,
             optimizer,
@@ -697,6 +577,10 @@ def train_model(
 
     return model, history
 
+
+# ------------------------------------------------------------
+# Diagnostics (informational; not invoked inside train loop)
+# ------------------------------------------------------------
 
 def adjust_hyperparameters_dynamically(optimizer, scheduler, history, epoch, min_lr=1e-6, max_lr=1e-2):
     """

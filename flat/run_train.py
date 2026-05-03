@@ -14,14 +14,15 @@ import argparse
 import sys
 from pathlib import Path
 
-# Make flat/ and baseline/ importable regardless of cwd. Flat must take precedence
-# so that `import config` resolves to flat/config.py (which re-exports baseline + adds flat enc).
+# Make flat/ importable and ensure the project root is on sys.path so that
+# pipeline.lib.* package imports resolve from inside flat/config.py and
+# flat/data_utils.py. flat/ must take precedence so `import config` finds
+# flat/config.py (which loads pipeline.lib.config + adds flat encoding).
 _HERE = Path(__file__).resolve().parent
-_BASELINE = (_HERE.parent / "baseline").resolve()
-# Add baseline (lower priority) first, then forcibly put flat at index 0.
-_b = str(_BASELINE)
-if _b not in sys.path:
-    sys.path.insert(0, _b)
+_PROJECT_ROOT = _HERE.parent
+_p = str(_PROJECT_ROOT)
+if _p not in sys.path:
+    sys.path.insert(0, _p)
 _h = str(_HERE)
 # Always remove any stale entry first, then re-insert at front to guarantee precedence.
 sys.path = [p for p in sys.path if Path(p).resolve() != _HERE]

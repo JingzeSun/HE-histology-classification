@@ -12,13 +12,15 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
 
-import config
-from spatial_features import (
+from pipeline.lib import config
+
+from pipeline.lib.spatial_features import (
     SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM,
     build_spatial_feature_lookup, build_shape_feature_lookup,
     zero_features, zero_shape_features,
 )
-from stain_aug import HEDStainAugment
+from pipeline.lib.stain_aug import HEDStainAugment
+
 
 VALID_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 CELL_ID_RE = re.compile(r"cell_(\d+)_")
@@ -48,7 +50,7 @@ def _local_subtype_idx(lineage: str, subtype: str) -> int:
     return config.SUBTYPE_LOCAL_INDEX[lineage][subtype]
 
 
-def _extract_cell_id(image_path: Path):
+def extract_cell_id(image_path: Path):
     match = CELL_ID_RE.search(image_path.name)
     if not match:
         return None
@@ -90,7 +92,7 @@ def _collect_samples(root: Path, include_hybrid: bool = False):
 
     return samples
 
-def _load_cell_centers(metadata_dir: Path) -> Dict[int, Tuple[float, float]]:
+def load_cell_centers(metadata_dir: Path) -> Dict[int, Tuple[float, float]]:
     cbr_path = metadata_dir / "cbr.csv"
     if not cbr_path.exists():
         return {}
@@ -114,8 +116,8 @@ def _load_cell_centers(metadata_dir: Path) -> Dict[int, Tuple[float, float]]:
     return centers
 
 
-def _group_id_for_sample(image_path: Path, centers: Dict[int, Tuple[float, float]], tile_size: int):
-    cell_id = _extract_cell_id(image_path)
+def group_id_for_sample(image_path: Path, centers: Dict[int, Tuple[float, float]], tile_size: int):
+    cell_id = extract_cell_id(image_path)
     if cell_id is not None and cell_id in centers:
         x, y = centers[cell_id]
         gx = int(x // tile_size)
@@ -140,8 +142,8 @@ def _split_indices_random(samples, train_fraction: float, seed: int):
 
 
 def _split_indices_spatial(samples, train_fraction: float, seed: int, metadata_dir: Path, tile_size: int):
-    centers = _load_cell_centers(metadata_dir)
-    groups = [_group_id_for_sample(path, centers, tile_size) for path, _, _ in samples]
+    centers = load_cell_centers(metadata_dir)
+    groups = [group_id_for_sample(path, centers, tile_size) for path, _, _ in samples]
 
     group_to_indices = {}
     for idx, group_id in enumerate(groups):
@@ -280,7 +282,7 @@ class HierarchicalCellDataset(Dataset):
         # Build the auxiliary feature vector by concatenating whichever lookups are
         # configured (label-free, computed once at startup). The model's spatial_dim
         # must match the total assembled length here.
-        cell_id = _extract_cell_id(image_path)
+        cell_id = extract_cell_id(image_path)
         feat_chunks = []
 
         if self.spatial_lookup is not None:

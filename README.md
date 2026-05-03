@@ -1,20 +1,24 @@
 # DATA3888-image-13
 
 Hierarchical H&E cell-type classification project for DATA3888.  
-Two independent training pipelines are provided under `baseline/` and `hierarchical/`.
+Two independent training pipelines are provided under `pipeline/baseline/` and `pipeline/stagewise/`.
 
 ---
 
 ## Project Structure
 
 ```
-baseline/           End-to-end hierarchical training (ViT / ResNet18 / MobileNetV2)
-hierarchical/       Stagewise hierarchical training (ResNet18 or ViT-B/16)
-requirements.txt    Shared Python dependencies (no torch — installed via install.sh)
-install.sh          Installs PyTorch (CUDA 12.8) + requirements
-Data/               Cell-image dataset (not included in zip — upload separately)
-saved_models/       Trained model checkpoints
-results/            Evaluation outputs (metrics, CAMs, plots)
+pipeline/baseline/    End-to-end hierarchical training (ViT / ResNet18 / MobileNetV2)
+pipeline/stagewise/   Stagewise hierarchical training (5 chained classifiers)
+pipeline/lib/         Shared library: config, data loaders, evaluation, losses, etc.
+flat/                 Flat 14-class baseline classifier
+scripts/              Cross-pipeline tooling (compare_pipelines, download_data)
+archive/              Legacy scripts and Week-5 sample analysis
+requirements.txt      Shared Python dependencies (no torch — installed via install.sh)
+install.sh            Installs PyTorch (CUDA 12.8) + requirements
+Data/                 Cell-image dataset (not included in zip — upload separately)
+saved_models/         Trained model checkpoints
+results/              Evaluation outputs (metrics, CAMs, plots)
 ```
 
 ---
@@ -32,7 +36,7 @@ bash install.sh
 
 ## Baseline (end-to-end)
 
-**Folder:** `baseline/`  
+**Folder:** `pipeline/baseline/`  
 Trains a single model end-to-end with a two-level hierarchical loss: lineage head + per-lineage subtype heads.
 
 ### Supported backbones
@@ -278,7 +282,7 @@ python run_evaluation.py \
 
 ## Hierarchical (stagewise)
 
-**Folder:** `hierarchical/`
+**Folder:** `pipeline/stagewise/`
 Three-step stagewise pipeline that mirrors baseline's CLI style. Five flat
 classifiers are trained independently and chained at inference (L1 → L2). All
 three backbones (`resnet`, `vit`, `mobilenet`) are supported, the same as
@@ -320,18 +324,18 @@ python run_evaluation.py --backbone vit \
     --save-dir ../results/stagewise_eval_vit
 ```
 
-Produces the same outputs as `baseline/run_evaluation.py`:
+Produces the same outputs as `pipeline/baseline/run_evaluation.py`:
 `confusion_lineage.png`, `confusion_subtype_<lineage>.png` (×3),
 `subtype_per_class.png`, `metrics_summary.png`, `reliability_diagram.png`,
 `evaluation_summary.txt`, and Score-CAM overlays under `cams/`.
 
-See [hierarchical/README.md](hierarchical/README.md) for the full CLI reference.
+See [pipeline/stagewise/README.md](pipeline/stagewise/README.md) for the full CLI reference.
 
 ---
 
 ## Compare the two pipelines
 
-Once both `baseline/run_evaluation.py` and `hierarchical/run_evaluation.py` have
+Once both `pipeline/baseline/run_evaluation.py` and `pipeline/stagewise/run_evaluation.py` have
 written their summaries on the same test split, generate a side-by-side report:
 
 ```bash

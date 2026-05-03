@@ -1,32 +1,45 @@
 import argparse
 import re
+import sys
 import time
 from pathlib import Path
 
-import matplotlib.pyplot as plt
-import numpy as np
-import torch
-from PIL import Image
-from sklearn.metrics import confusion_matrix as sk_confusion_matrix, f1_score, recall_score
-from torch.utils.data import DataLoader
+# Make `pipeline` importable as a top-level package whether the script is run
+# directly (`python pipeline/baseline/run_evaluation.py`) or via `python -m`.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-import config
-from data_utils import build_loaders
-from evaluation.gradcam import ScoreCAM, select_target_layer
-from evaluation.metrics import (
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from PIL import Image  # noqa: E402
+from sklearn.metrics import (  # noqa: E402
+    confusion_matrix as sk_confusion_matrix, f1_score, recall_score,
+)
+from torch.utils.data import DataLoader  # noqa: E402
+
+from pipeline.lib import config  # noqa: E402
+from pipeline.lib.data_utils import build_loaders  # noqa: E402
+from pipeline.lib.evaluation.gradcam import ScoreCAM, select_target_layer  # noqa: E402
+from pipeline.lib.evaluation.metrics import (  # noqa: E402
     compute_lineage_metrics,
     compute_subtype_metrics,
     expected_calibration_error,
     hierarchical_accuracy_result,
     top_k_accuracy,
 )
-from evaluation.visualization import (
+from pipeline.lib.evaluation.visualization import (  # noqa: E402
     overlay_cam_on_image,
     plot_confusion_matrix,
     plot_reliability_diagram,
 )
-from models import create_model
+from pipeline.baseline.models import create_model  # noqa: E402
 
+
+# ------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
@@ -60,6 +73,10 @@ def parse_args():
                              "when |P(Tumour)-P(Stromal)| < threshold, defer to that aux head. Default 0 = no fusion.")
     return parser.parse_args()
 
+
+# ------------------------------------------------------------
+# Checkpoint Loading & Inference
+# ------------------------------------------------------------
 
 def _checkpoint_uses_spatial_features(state_dict) -> bool:
     """Detect from state_dict whether training used spatial features."""
@@ -169,6 +186,10 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
         flush=True,
     )
 
+
+# ------------------------------------------------------------
+# Plotting Helpers
+# ------------------------------------------------------------
 
 def _compute_subtype_lineage_breakdown(
     lineage_targets, lineage_preds,
@@ -312,6 +333,10 @@ def _plot_lineage_subtype_breakdown(
     return saved
 
 
+# ------------------------------------------------------------
+# Main
+# ------------------------------------------------------------
+
 def main():
     args = parse_args()
     start_time = time.time()
@@ -426,7 +451,7 @@ def main():
 
     print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
-    from spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
+    from pipeline.lib.spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
     spatial_dim_for_model = (
         (SPATIAL_FEATURE_DIM if use_spatial else 0)
         + (SHAPE_FEATURE_DIM if use_shape else 0)

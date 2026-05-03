@@ -1,8 +1,8 @@
 """Flat-model variants of GradCAM (ResNet) and ScoreCAM (ViT).
 
-Adapted from baseline/evaluation/gradcam.py, but reads raw 2D logits from the
-flat classifier instead of `output["lineage"]`. Target class defaults to the
-predicted flat class.
+Adapted from pipeline/lib/evaluation/gradcam.py, but reads raw 2D logits from
+the flat classifier instead of `output["lineage"]`. Target class defaults to
+the predicted flat class.
 """
 import numpy as np
 import torch
