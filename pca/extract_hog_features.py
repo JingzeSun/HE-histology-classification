@@ -36,8 +36,9 @@ from sklearn.preprocessing import StandardScaler
 
 SCRIPT_DIR   = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
-BASELINE_DIR = PROJECT_ROOT / "baseline"
-sys.path.insert(0, str(BASELINE_DIR))
+# Make pipeline.* importable as a package.
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 # ── Lineage definitions ────────────────────────────────────────────────────────
 LINEAGE_SUBTYPES = {
@@ -103,8 +104,8 @@ def _extract_hog(images: np.ndarray) -> np.ndarray:
 def _extract_cnn(images: np.ndarray, model_path: Path) -> np.ndarray:
     import torch
     import torchvision.transforms as T
-    from models.vit_hierarchy import HierarchicalViT
-    import config as cfg
+    from pipeline.baseline.models.vit_hierarchy import HierarchicalViT
+    from pipeline.lib import config as cfg
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"  Device: {device}")
@@ -182,7 +183,7 @@ def extract_one(lineage: str, data_root: Path, model_path: Path,
         print("  Skipping CNN (--no-cnn)")
     elif not model_path.exists():
         print(f"  WARNING: {model_path} not found — skipping CNN")
-        print("  Train first: python baseline/run_train.py --type 1 --model vit --epochs 30")
+        print("  Train first: python pipeline/baseline/run_train.py --type 1 --model vit --epochs 30")
     else:
         print("\n  Extracting CNN features (hierarchical ViT backbone) ...")
         try:

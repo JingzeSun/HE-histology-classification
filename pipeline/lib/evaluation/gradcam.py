@@ -1,0 +1,150 @@
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from torchvision.transforms import Resize
+
+
+# ------------------------------------------------------------
+# Target Layer Selection
+# ------------------------------------------------------------
+
+def select_target_layer(model, model_name: str):
+    if model_name == "mobilenet":
+        return model.features[-1]
+    if model_name == "vit":
+        return model.backbone.conv_proj
+    if model_name == "resnet":
+        return model.backbone.layer4[-1]
+    raise ValueError(f"Unsupported model for Grad-CAM: {model_name}")
+
+
+# ------------------------------------------------------------
+# GradCAM (gradient-based, retained for CNN backbones)
+# ------------------------------------------------------------
+
+class GradCAM:
+    def __init__(self, model, target_layer):
+        self.model = model.eval()
+        self.activations = None
+        self.gradients = None
+        self.handles = []
+        self._register_hooks(target_layer)
+
+    def _register_hooks(self, target_layer):
+        self.handles.append(target_layer.register_forward_hook(self._capture_activations))
+        self.handles.append(target_layer.register_full_backward_hook(self._capture_gradients))
+
+    def _capture_activations(self, module, input, output):
+        self.activations = output.detach()
+
+    def _capture_gradients(self, module, grad_input, grad_output):
+        self.gradients = grad_output[0].detach()
+
+    def __call__(self, input_tensor: torch.Tensor, target_index: int = None):
+        self.model.zero_grad()
+        output = self.model(input_tensor)
+        logits = output["lineage"]
+        if target_index is None:
+            target_index = int(torch.argmax(logits, dim=1)[0])
+        score = logits[0, target_index]
+        score.backward(retain_graph=True)
+
+        gradients = self.gradients[0]
+        activations = self.activations[0]
+        weights = gradients.mean(dim=(1, 2), keepdim=True)
+        cam = torch.relu((weights * activations).sum(dim=0)).cpu().numpy()
+
+        cam = cam - cam.min()
+        if cam.max() > 0:
+            cam = cam / cam.max()
+        return cam, target_index
+
+    def release(self):
+        for handle in self.handles:
+            handle.remove()
+
+
+# ------------------------------------------------------------
+# Heatmap Conversion
+# ------------------------------------------------------------
+
+def cam_to_heatmap(cam_map: np.ndarray, output_size=(224, 224)):
+    heatmap = Image.fromarray(np.uint8(cam_map * 255), mode="L")
+    heatmap = heatmap.resize(output_size, resample=Image.BILINEAR)
+    return heatmap
+
+
+# ------------------------------------------------------------
+# ScoreCAM (gradient-free, default for ViT + CNN)
+# ------------------------------------------------------------
+
+class ScoreCAM:
+    """
+    Gradient-free Score-CAM for ViT and CNN backbones.
+    Selects top-k activation channels (default 64) to keep inference cost manageable.
+    For ViT-B/16 conv_proj this means 64 out of 768 channels, ~4 batched forward passes.
+    """
+
+    def __init__(self, model, target_layer, batch_size: int = 16, top_k: int = 64):
+        self.model = model.eval()
+        self.target_layer = target_layer
+        self.batch_size = batch_size
+        self.top_k = top_k
+
+    def __call__(self, input_tensor: torch.Tensor, target_index: int = None):
+        # Step 1: forward pass to capture activations and predicted class
+        activations = {}
+
+        def _hook(module, inp, out):
+            activations["feat"] = out.detach()
+
+        handle = self.target_layer.register_forward_hook(_hook)
+        with torch.no_grad():
+            output = self.model(input_tensor)
+        handle.remove()
+
+        logits = output["lineage"]
+        if target_index is None:
+            target_index = int(torch.argmax(logits, dim=1)[0])
+
+        # acts: (C, h, w)  — for ViT-B/16 conv_proj: (768, 14, 14) at 224px
+        acts = activations["feat"][0]
+        C, h, w = acts.shape
+        _, _, H, W = input_tensor.shape
+
+        # Step 2: pick top-k channels by mean absolute activation
+        importance = acts.abs().mean(dim=(1, 2))   # (C,)
+        k = min(self.top_k, C)
+        top_idx = torch.argsort(importance, descending=True)[:k]
+
+        # Step 3: upsample selected channels to input size and normalise [0, 1]
+        acts_up = F.interpolate(
+            acts[top_idx].unsqueeze(0),   # (1, k, h, w)
+            size=(H, W), mode="bilinear", align_corners=False,
+        ).squeeze(0)                       # (k, H, W)
+
+        a_min = acts_up.flatten(1).min(1)[0].view(k, 1, 1)
+        a_max = acts_up.flatten(1).max(1)[0].view(k, 1, 1)
+        acts_norm = (acts_up - a_min) / (a_max - a_min + 1e-8)
+
+        # Step 4: score each masked input in mini-batches (no gradients needed)
+        masked = input_tensor.expand(k, -1, -1, -1) * acts_norm.unsqueeze(1)  # (k,3,H,W)
+        scores = torch.zeros(k, device=input_tensor.device)
+        with torch.no_grad():
+            for start in range(0, k, self.batch_size):
+                batch = masked[start : start + self.batch_size]
+                out = self.model(batch)
+                probs = torch.softmax(out["lineage"], dim=1)
+                scores[start : start + self.batch_size] = probs[:, target_index]
+
+        # Step 5: weighted sum → ReLU → normalise
+        cam = (scores.view(k, 1, 1) * acts_norm).sum(0)   # (H, W)
+        cam = torch.relu(cam).cpu().numpy()
+        cam -= cam.min()
+        if cam.max() > 0:
+            cam /= cam.max()
+        return cam, target_index
+
+    def release(self):
+        pass  # no persistent hooks
