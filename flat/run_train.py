@@ -71,7 +71,7 @@ def main():
           f"epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
-    train_loader, val_loader, train_class_counts = build_flat_loaders(
+    train_loader, val_loader, test_loader, train_class_counts = build_flat_loaders(
         batch_size=args.batch_size,
         augment=not args.no_augment,
         split_mode=args.split_mode,
@@ -80,7 +80,11 @@ def main():
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
     )
-    print(f"Train batches: {len(train_loader)} | Val batches: {len(val_loader)}", flush=True)
+    print(
+        f"Train batches: {len(train_loader)} | Val batches: {len(val_loader)} | "
+        f"Test batches: {len(test_loader)} (held out)",
+        flush=True,
+    )
 
     print("Per-class training counts (flat label → count):", flush=True)
     for cls_idx, name in enumerate(config.FLAT_CLASS_NAMES):

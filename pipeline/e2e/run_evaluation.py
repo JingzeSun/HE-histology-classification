@@ -34,7 +34,7 @@ from pipeline.lib.evaluation.visualization import (  # noqa: E402
     plot_confusion_matrix,
     plot_reliability_diagram,
 )
-from pipeline.baseline.models import create_model  # noqa: E402
+from pipeline.e2e.models import create_model  # noqa: E402
 
 
 # ------------------------------------------------------------
@@ -51,12 +51,14 @@ def parse_args():
     parser.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
-    parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial", help="Validation split mode, should match training setup.")
+    parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial", help="Split mode, should match training setup.")
+    parser.add_argument("--split", choices=["val", "test"], default="test",
+                        help="Which held-out partition to evaluate on. 'test' is the unbiased final report; 'val' replicates training-time monitoring.")
     parser.add_argument("--spatial-tile-size", type=int, default=1024, help="Tile size used for spatial grouping when split mode is spatial.")
     parser.add_argument("--metadata-dir", type=str, default=None, help="Path to metadata folder containing cbr.csv (defaults to Data/metadata_code).")
     parser.add_argument("--save-dir", type=str, default=None, help="Directory to save evaluation results.")
     parser.add_argument("--cam-count", type=int, default=6, help="Number of Grad-CAM samples to save.")
-    parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on validation sample count for faster evaluation.")
+    parser.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on evaluation sample count for faster evaluation (applies to whichever split was selected).")
     parser.add_argument("--hybrid", action="store_true", help="Evaluate including hybrid classes.")
     parser.add_argument("--use-spatial-features", action="store_true",
                         help="Enable spatial neighbor features (must match training-time setting). "
@@ -421,8 +423,8 @@ def main():
     # End-to-end evaluation
     print(f"Spatial neighbor features: {'ENABLED' if use_spatial else 'disabled'} | "
           f"Shape features: {'ENABLED' if use_shape else 'disabled'}", flush=True)
-    print("Building validation loader...", flush=True)
-    _, val_loader, lineages, subtype_counts, _ = build_loaders(
+    print(f"Building loaders (evaluating on '{args.split}' split)...", flush=True)
+    _, val_loader, test_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
         include_hybrid=args.hybrid,
         build_train_loader=False,
@@ -434,22 +436,27 @@ def main():
         use_spatial_features=use_spatial,
         use_shape_features=use_shape,
     )
-    val_dataset = val_loader.dataset
+    eval_loader = test_loader if args.split == "test" else val_loader
+    eval_dataset = eval_loader.dataset
 
-    if args.max_val_samples is not None and args.max_val_samples > 0 and args.max_val_samples < len(val_dataset.samples):
+    if args.max_val_samples is not None and args.max_val_samples > 0 and args.max_val_samples < len(eval_dataset.samples):
         rng = np.random.default_rng(42)
-        selected = np.sort(rng.choice(len(val_dataset.samples), size=args.max_val_samples, replace=False))
-        val_dataset.samples = [val_dataset.samples[i] for i in selected]
-        val_loader = DataLoader(
-            val_dataset,
+        selected = np.sort(rng.choice(len(eval_dataset.samples), size=args.max_val_samples, replace=False))
+        eval_dataset.samples = [eval_dataset.samples[i] for i in selected]
+        eval_loader = DataLoader(
+            eval_dataset,
             batch_size=args.batch_size,
             shuffle=False,
             num_workers=config.NUM_WORKERS,
             pin_memory=False,
         )
-        print(f"Using validation subset: {len(val_dataset.samples)} samples", flush=True)
+        print(f"Using {args.split} subset: {len(eval_dataset.samples)} samples", flush=True)
 
-    print(f"Validation batches: {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
+    # Re-bind val_loader / val_dataset names so the rest of the file (CAM extraction,
+    # confusion plotting, etc.) keeps working without a mass rename.
+    val_loader = eval_loader
+    val_dataset = eval_dataset
+    print(f"Eval batches ({args.split}): {len(val_loader)} | classes(lineage): {len(lineages)}", flush=True)
 
     from pipeline.lib.spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM
     spatial_dim_for_model = (

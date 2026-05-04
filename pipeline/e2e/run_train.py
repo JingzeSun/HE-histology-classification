@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 # Make `pipeline` importable as a top-level package whether the script is run
-# directly (`python pipeline/baseline/run_train.py`) or via `python -m`.
+# directly (`python pipeline/e2e/run_train.py`) or via `python -m`.
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
@@ -12,8 +12,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 import torch  # noqa: E402
 from pipeline.lib import config  # noqa: E402
 from pipeline.lib.data_utils import build_loaders  # noqa: E402
-from pipeline.baseline.models import create_model  # noqa: E402
-from pipeline.baseline.train.train_end_to_end import train_model as train_end_to_end  # noqa: E402
+from pipeline.e2e.models import create_model  # noqa: E402
+from pipeline.e2e.train.train_end_to_end import train_model as train_end_to_end  # noqa: E402
 
 
 # ------------------------------------------------------------
@@ -138,8 +138,8 @@ def parse_args():
     parser.add_argument("--weight-prolif-invasive-tumor", type=float, default=1.0, help="Class weight for Prolif_Invasive_Tumor.")
     parser.add_argument("--weight-dcis-1",                type=float, default=1.0, help="Class weight for DCIS_1.")
     parser.add_argument("--weight-dcis-2",                type=float, default=1.0, help="Class weight for DCIS_2.")
-    parser.add_argument("--weight-cd4-t-cells",           type=float, default=1.0, help="Class weight for CD4+_T_Cells.")
-    parser.add_argument("--weight-cd8-t-cells",           type=float, default=1.0, help="Class weight for CD8+_T_Cells.")
+    parser.add_argument("--weight-t-cells",               type=float, default=1.0,
+                        help="Class weight for T_Cells (merged CD4+ and CD8+ T cells).")
     parser.add_argument("--weight-b-cells",               type=float, default=1.0, help="Class weight for B_Cells.")
     parser.add_argument("--weight-macrophages-1",         type=float, default=1.0, help="Class weight for Macrophages_1.")
     parser.add_argument("--weight-macrophages-2",         type=float, default=1.0, help="Class weight for Macrophages_2.")
@@ -165,15 +165,15 @@ def parse_args():
     parser.add_argument("--sampler-boost-prolif",       type=float, default=1.0,
                         help="Targeted sampler boost for Prolif_Invasive_Tumor (Tumour, sub=1).")
     parser.add_argument("--sampler-boost-mac2",         type=float, default=1.0,
-                        help="Targeted sampler boost for Macrophages_2 (Immune, sub=4).")
+                        help="Targeted sampler boost for Macrophages_2 (Immune, sub=3).")
     parser.add_argument("--sampler-boost-periv",        type=float, default=1.0,
                         help="Targeted sampler boost for Perivascular-Like (Stromal, sub=3).")
     parser.add_argument("--sampler-boost-b-cells",      type=float, default=1.0,
-                        help="Targeted sampler boost for B_Cells (Immune, sub=2).")
+                        help="Targeted sampler boost for B_Cells (Immune, sub=1).")
     parser.add_argument("--sampler-boost-endothelial",  type=float, default=1.0,
                         help="Targeted sampler boost for Endothelial (Stromal, sub=0).")
     parser.add_argument("--sampler-boost-macrophages1", type=float, default=1.0,
-                        help="Targeted sampler boost for Macrophages_1 (Immune, sub=3).")
+                        help="Targeted sampler boost for Macrophages_1 (Immune, sub=2).")
     parser.add_argument("--sq-inverse", action="store_true",
                         help="Auto-compute per-class weights as 1/sqrt(train_count) within each lineage head. "
                              "Overrides all manual --weight-* values.")
@@ -288,8 +288,7 @@ def _build_subtype_class_weights(args, per_class_counts=None):
         "Prolif_Invasive_Tumor": args.weight_prolif_invasive_tumor,
         "DCIS_1":                args.weight_dcis_1,
         "DCIS_2":                args.weight_dcis_2,
-        "CD4+_T_Cells":          args.weight_cd4_t_cells,
-        "CD8+_T_Cells":          args.weight_cd8_t_cells,
+        "T_Cells":               args.weight_t_cells,
         "B_Cells":               args.weight_b_cells,
         "Macrophages_1":         args.weight_macrophages_1,
         "Macrophages_2":         args.weight_macrophages_2,
@@ -319,8 +318,12 @@ def main():
     print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}, seed={args.seed}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
-    train_loader, val_loader, lineages, subtype_counts, per_class_counts = _build_loaders_from_args(args)
-    print(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}", flush=True)
+    train_loader, val_loader, test_loader, lineages, subtype_counts, per_class_counts = _build_loaders_from_args(args)
+    print(
+        f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}, "
+        f"Test batches: {len(test_loader)} (held out, not used during training)",
+        flush=True,
+    )
     print(f"Lineages: {lineages}", flush=True)
 
     from pipeline.lib.spatial_features import SPATIAL_FEATURE_DIM, SHAPE_FEATURE_DIM

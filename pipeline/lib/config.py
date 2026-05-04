@@ -38,12 +38,17 @@ HYBRID_SUBTYPES = ["Stromal_and_T_Cell_Hybrid", "T_Cell_and_Tumor_Hybrid"]
 
 SUBTYPE_MAP = {
     "Tumour": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "DCIS_1", "DCIS_2"],
-    "Immune": ["CD4+_T_Cells", "CD8+_T_Cells", "B_Cells", "Macrophages_1", "Macrophages_2"],
+    # 13-class schema: CD4+ and CD8+ T cells are merged into a single "T_Cells" class
+    # (tutor-approved). On-disk folders remain split as CD4+_T_Cells / CD8+_T_Cells and
+    # are funneled into T_Cells via FOLDER_TO_CANONICAL below.
+    "Immune": ["T_Cells", "B_Cells", "Macrophages_1", "Macrophages_2"],
     "Stromal": ["Endothelial", "Myoepi_ACTA2+", "Myoepi_KRT15+", "Perivascular-Like", "Stromal"],
 }
 
 FOLDER_TO_CANONICAL = {
-    # Keep empty by default: dataset folder names are used as-is for subtype labels.
+    # Merge the two T-cell subtype folders into a single canonical "T_Cells" class.
+    "CD4+_T_Cells": "T_Cells",
+    "CD8+_T_Cells": "T_Cells",
 }
 
 EXCLUDED_FOLDERS = [

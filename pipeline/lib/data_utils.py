@@ -131,17 +131,51 @@ def group_id_for_sample(image_path: Path, centers: Dict[int, Tuple[float, float]
 # Dataset Splitting
 # ------------------------------------------------------------
 
-def _split_indices_random(samples, train_fraction: float, seed: int):
+def _split_indices_random(samples, train_fraction: float, val_fraction: float, seed: int):
+    """Stratified-by-lineage 3-way split: train / val / test.
+
+    test_fraction is implied as 1.0 - train_fraction - val_fraction.
+    """
+    test_fraction = 1.0 - train_fraction - val_fraction
+    if test_fraction <= 0:
+        raise ValueError(
+            f"train_fraction + val_fraction must be < 1.0 to leave room for test, "
+            f"got {train_fraction} + {val_fraction}."
+        )
     _, lineage_labels, _ = zip(*samples)
-    return train_test_split(
-        list(range(len(samples))),
+    indices = list(range(len(samples)))
+    train_idx, holdout_idx = train_test_split(
+        indices,
         train_size=train_fraction,
         stratify=lineage_labels,
         random_state=seed,
     )
+    holdout_labels = [lineage_labels[i] for i in holdout_idx]
+    val_share_of_holdout = val_fraction / (val_fraction + test_fraction)
+    val_idx, test_idx = train_test_split(
+        holdout_idx,
+        train_size=val_share_of_holdout,
+        stratify=holdout_labels,
+        random_state=seed + 1,
+    )
+    return train_idx, val_idx, test_idx
 
 
-def _split_indices_spatial(samples, train_fraction: float, seed: int, metadata_dir: Path, tile_size: int):
+def _split_indices_spatial(samples, train_fraction: float, val_fraction: float,
+                           seed: int, metadata_dir: Path, tile_size: int):
+    """Group-aware 3-way spatial split: train / val / test.
+
+    Cells are first grouped into spatial tiles (`tile_size` px). Tiles are
+    then split 70 / 30 stratified by majority-lineage; the 30% holdout is
+    split 50 / 50 (or `val_fraction / (val + test)`) into val and test tiles.
+    test_fraction is implied as 1.0 - train_fraction - val_fraction.
+    """
+    test_fraction = 1.0 - train_fraction - val_fraction
+    if test_fraction <= 0:
+        raise ValueError(
+            f"train_fraction + val_fraction must be < 1.0 to leave room for test, "
+            f"got {train_fraction} + {val_fraction}."
+        )
     centers = load_cell_centers(metadata_dir)
     groups = [group_id_for_sample(path, centers, tile_size) for path, _, _ in samples]
 
@@ -154,32 +188,54 @@ def _split_indices_spatial(samples, train_fraction: float, seed: int, metadata_d
     for group_id in unique_groups:
         lineage_counts = Counter(samples[idx][1] for idx in group_to_indices[group_id])
         group_labels.append(lineage_counts.most_common(1)[0][0])
+    group_label_lookup = dict(zip(unique_groups, group_labels))
 
-    # Prefer stratified group split; fall back to non-stratified if class/group counts are too small.
+    # Stage 1: train vs holdout (val + test). Prefer stratified, fall back if classes too sparse.
     try:
-        train_groups, _ = train_test_split(
+        train_groups, holdout_groups = train_test_split(
             unique_groups,
             train_size=train_fraction,
             stratify=group_labels,
             random_state=seed,
         )
     except ValueError:
-        train_groups, _ = train_test_split(
+        train_groups, holdout_groups = train_test_split(
             unique_groups,
             train_size=train_fraction,
             random_state=seed,
         )
 
-    train_group_set = set(train_groups)
-    train_idx = [idx for idx, group_id in enumerate(groups) if group_id in train_group_set]
-    val_idx = [idx for idx, group_id in enumerate(groups) if group_id not in train_group_set]
-    return train_idx, val_idx, groups
+    # Stage 2: split holdout into val and test.
+    holdout_labels = [group_label_lookup[g] for g in holdout_groups]
+    val_share_of_holdout = val_fraction / (val_fraction + test_fraction)
+    try:
+        val_groups, test_groups = train_test_split(
+            holdout_groups,
+            train_size=val_share_of_holdout,
+            stratify=holdout_labels,
+            random_state=seed + 1,
+        )
+    except ValueError:
+        val_groups, test_groups = train_test_split(
+            holdout_groups,
+            train_size=val_share_of_holdout,
+            random_state=seed + 1,
+        )
+
+    train_set = set(train_groups)
+    val_set = set(val_groups)
+    test_set = set(test_groups)
+    train_idx = [idx for idx, g in enumerate(groups) if g in train_set]
+    val_idx = [idx for idx, g in enumerate(groups) if g in val_set]
+    test_idx = [idx for idx, g in enumerate(groups) if g in test_set]
+    return train_idx, val_idx, test_idx, groups
 
 
-def _export_split_manifest(path: Path, samples, train_idx, val_idx, group_ids):
+def _export_split_manifest(path: Path, samples, train_idx, val_idx, test_idx, group_ids):
     path.parent.mkdir(parents=True, exist_ok=True)
     train_idx_set = set(train_idx)
     val_idx_set = set(val_idx)
+    test_idx_set = set(test_idx)
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["image_path", "lineage_idx", "subtype_idx", "split", "group_id"])
@@ -188,6 +244,8 @@ def _export_split_manifest(path: Path, samples, train_idx, val_idx, group_ids):
                 split = "train"
             elif idx in val_idx_set:
                 split = "val"
+            elif idx in test_idx_set:
+                split = "test"
             else:
                 split = "unknown"
             writer.writerow([str(image_path), lineage_idx, subtype_idx, split, group_ids[idx]])
@@ -438,7 +496,8 @@ def build_loaders(
     image_size: int = config.IMAGE_SIZE,
     batch_size: int = config.BATCH_SIZE,
     num_workers: int = config.NUM_WORKERS,
-    train_fraction: float = 0.8,
+    train_fraction: float = 0.7,
+    val_fraction: float = 0.15,
     seed: int = 42,
     include_hybrid: bool = False,
     build_train_loader: bool = True,
@@ -452,7 +511,11 @@ def build_loaders(
     use_spatial_features: bool = False,
     use_shape_features: bool = False,
 ):
-    """Build train and val dataloaders.
+    """Build train, val, and test dataloaders.
+
+    Default split is 70 / 15 / 15 (train / val / test). The val set is used
+    for per-epoch validation and best-checkpoint selection during training;
+    the test set is held out for the final unbiased evaluation only.
 
     split_options keys (all optional):
         tile_size   int   = 1024      spatial split tile size in pixels
@@ -505,28 +568,36 @@ def build_loaders(
     samples = random.sample(samples, len(samples))
     if split_mode == "spatial":
         metadata_root = Path(metadata_dir) if metadata_dir else (config.DATA_ROOT / "metadata_code")
-        train_idx, val_idx, group_ids = _split_indices_spatial(
+        train_idx, val_idx, test_idx, group_ids = _split_indices_spatial(
             samples,
             train_fraction=train_fraction,
+            val_fraction=val_fraction,
             seed=seed,
             metadata_dir=metadata_root,
             tile_size=spatial_tile_size,
         )
         print(
-            f"Split mode: spatial | tile_size={spatial_tile_size} | metadata={metadata_root} | train={len(train_idx)} val={len(val_idx)}",
+            f"Split mode: spatial | tile_size={spatial_tile_size} | metadata={metadata_root} | "
+            f"train={len(train_idx)} val={len(val_idx)} test={len(test_idx)}",
             flush=True,
         )
     else:
-        train_idx, val_idx = _split_indices_random(samples, train_fraction=train_fraction, seed=seed)
+        train_idx, val_idx, test_idx = _split_indices_random(
+            samples, train_fraction=train_fraction, val_fraction=val_fraction, seed=seed,
+        )
         group_ids = [f"random_{idx}" for idx in range(len(samples))]
-        print(f"Split mode: random | train={len(train_idx)} val={len(val_idx)}", flush=True)
+        print(
+            f"Split mode: random | train={len(train_idx)} val={len(val_idx)} test={len(test_idx)}",
+            flush=True,
+        )
 
     if split_export_path:
-        _export_split_manifest(Path(split_export_path), samples, train_idx, val_idx, group_ids)
+        _export_split_manifest(Path(split_export_path), samples, train_idx, val_idx, test_idx, group_ids)
         print(f"Saved split manifest to {split_export_path}", flush=True)
 
     train_samples = [samples[i] for i in train_idx]
     val_samples = [samples[i] for i in val_idx]
+    test_samples = [samples[i] for i in test_idx]
 
     # Optionally subsample training set for quick ablation (stratified by lineage)
     if subset_fraction < 1.0:
@@ -559,6 +630,10 @@ def build_loaders(
         val_samples, image_size=image_size, augment=False,
         spatial_lookup=spatial_lookup, shape_lookup=shape_lookup,
     )
+    test_dataset = HierarchicalCellDataset(
+        test_samples, image_size=image_size, augment=False,
+        spatial_lookup=spatial_lookup, shape_lookup=shape_lookup,
+    )
 
     train_loader = _make_train_loader(
         train_samples, image_size, batch_size, num_workers, augment,
@@ -576,6 +651,13 @@ def build_loaders(
         num_workers=num_workers,
         pin_memory=False,
     )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=False,
+    )
 
     per_class_counts = Counter((lin_idx, sub_idx) for _, lin_idx, sub_idx in train_samples)
-    return train_loader, val_loader, lineages, subtype_counts, per_class_counts
+    return train_loader, val_loader, test_loader, lineages, subtype_counts, per_class_counts
