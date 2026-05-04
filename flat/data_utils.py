@@ -80,16 +80,19 @@ def build_flat_loaders(
     image_size: int = config.IMAGE_SIZE,
     batch_size: int = config.BATCH_SIZE,
     num_workers: int = config.NUM_WORKERS,
-    train_fraction: float = 0.8,
+    train_fraction: float = 0.7,
+    val_fraction: float = 0.15,
     seed: int = 42,
     build_train_loader: bool = True,
     augment: bool = True,
     split_mode: str = "spatial",
     split_options: dict = None,
 ):
-    """Build train/val DataLoaders for the flat 14-class task.
+    """Build train / val / test DataLoaders for the flat 14-class task.
 
-    Identical spatial split to baseline.data_utils.build_loaders for fair comparison.
+    Default split is 70 / 15 / 15. Uses the same spatial split as
+    pipeline.lib.data_utils.build_loaders so flat and hierarchical share an
+    identical partition for apples-to-apples comparison.
     """
     _so = split_options or {}
     spatial_tile_size = _so.get("tile_size", 1024)
@@ -104,25 +107,30 @@ def build_flat_loaders(
 
     if split_mode == "spatial":
         metadata_root = Path(metadata_dir) if metadata_dir else (config.DATA_ROOT / "metadata_code")
-        train_idx, val_idx, _ = _split_indices_spatial(
-            samples, train_fraction=train_fraction, seed=seed,
-            metadata_dir=metadata_root, tile_size=spatial_tile_size,
+        train_idx, val_idx, test_idx, _ = _split_indices_spatial(
+            samples, train_fraction=train_fraction, val_fraction=val_fraction,
+            seed=seed, metadata_dir=metadata_root, tile_size=spatial_tile_size,
         )
         print(
             f"Flat split: spatial | tile_size={spatial_tile_size} | "
-            f"train={len(train_idx)} val={len(val_idx)}",
+            f"train={len(train_idx)} val={len(val_idx)} test={len(test_idx)}",
             flush=True,
         )
     else:
-        train_idx, val_idx = _split_indices_random(
-            samples, train_fraction=train_fraction, seed=seed,
+        train_idx, val_idx, test_idx = _split_indices_random(
+            samples, train_fraction=train_fraction, val_fraction=val_fraction, seed=seed,
         )
-        print(f"Flat split: random | train={len(train_idx)} val={len(val_idx)}", flush=True)
+        print(
+            f"Flat split: random | train={len(train_idx)} val={len(val_idx)} test={len(test_idx)}",
+            flush=True,
+        )
 
     train_samples = [samples[i] for i in train_idx]
     val_samples   = [samples[i] for i in val_idx]
+    test_samples  = [samples[i] for i in test_idx]
 
     train_loader = None
+    train_dataset = None
     if build_train_loader:
         train_dataset = FlatCellDataset(train_samples, image_size=image_size, augment=augment)
         train_loader = DataLoader(
@@ -135,10 +143,15 @@ def build_flat_loaders(
         val_dataset, batch_size=batch_size, shuffle=False,
         num_workers=num_workers, pin_memory=False,
     )
+    test_dataset = FlatCellDataset(test_samples, image_size=image_size, augment=False)
+    test_loader = DataLoader(
+        test_dataset, batch_size=batch_size, shuffle=False,
+        num_workers=num_workers, pin_memory=False,
+    )
 
     # Per-class counts for class-weight computation (1/sqrt(count) is a common default).
     flat_counts = Counter(lbl for (_, lbl) in train_dataset.samples) if build_train_loader else Counter()
-    return train_loader, val_loader, flat_counts
+    return train_loader, val_loader, test_loader, flat_counts
 
 
 def compute_inverse_sqrt_class_weights(flat_counts: Counter, num_classes: int) -> torch.Tensor:

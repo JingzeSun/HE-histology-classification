@@ -62,6 +62,8 @@ def parse_args():
     p.add_argument("--weights", type=str, required=True)
     p.add_argument("--batch-size", type=int, default=config.BATCH_SIZE)
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
+    p.add_argument("--split", choices=["val", "test"], default="test",
+                   help="Which held-out partition to evaluate on. 'test' is the unbiased final report; 'val' replicates training-time monitoring.")
     p.add_argument("--spatial-tile-size", type=int, default=1024)
     p.add_argument("--metadata-dir", type=str, default=None)
     p.add_argument("--save-dir", type=str, default=None)
@@ -428,7 +430,7 @@ def main():
     print(f"Evaluating flat model={resolved_model}, head={resolved_head}, weights={weights_path}",
           flush=True)
 
-    _, val_loader, _ = build_flat_loaders(
+    _, val_loader, test_loader, _ = build_flat_loaders(
         batch_size=args.batch_size,
         build_train_loader=False,
         split_mode=args.split_mode,
@@ -437,8 +439,9 @@ def main():
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
     )
+    val_loader = test_loader if args.split == "test" else val_loader
     val_dataset = val_loader.dataset
-    print(f"Val batches: {len(val_loader)}", flush=True)
+    print(f"Eval batches ({args.split}): {len(val_loader)}", flush=True)
 
     model = create_flat_model(
         resolved_model,
