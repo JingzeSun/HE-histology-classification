@@ -12,14 +12,17 @@ env/
 # Data & large files
 Data/
 saved_models/
+pretrained/
 *.zip
 # Raw HOG/CNN feature matrices are too large for GitHub (50-70 MB each)
 # Pre-computed PCA coord files (hog_pca_coords.npy etc.) are small and ARE tracked
 pca/features/**/hog_features.npy
 pca/features/**/cnn_features.npy
 pca/features/**/image_paths.npy
-# Jupyter / analysis
-w5_SampleAnalysis/
+# Jupyter
+*.ipynb
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
 
 # OS
 .DS_Store
