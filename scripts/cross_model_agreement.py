@@ -360,30 +360,58 @@ def main():
         print(f"\n=== Running {name}  ({weights}) ===", file=sys.stderr)
         per_model[name] = _predict(Path(weights), args, device)
 
-    # Sanity-check that all models saw the same set of cells (different
-    # loaders may iterate in different order, so we'll align by path).
-    all_paths = sorted(set.intersection(*(set(p) for (p, _, _) in per_model.values())))
-    if not all_paths:
-        raise RuntimeError("No common paths across models — check split & metadata-dir.")
-    print(f"\nIntersection of cells across all {len(per_model)} models: {len(all_paths)}",
+    # Sanity-check that all models saw the same set of cells.
+    #
+    # Different loaders return path objects in incompatible formats:
+    #   * e2e:       Path objects (PosixPath('/abs/.../cell_X_Y.png'))
+    #   * flat:      str (already string-cast)
+    #   * stagewise: str from CSV, possibly absolute, possibly relative
+    # Intersecting raw paths therefore fails (Path('/x') != '/x'). Align
+    # by parsed cell_id from the filename instead — the only stable key
+    # across all three loaders.
+    cell_id_re = re.compile(r"cell_(\d+)_")
+
+    def _cell_id_of(p) -> "int | None":
+        name = Path(str(p)).name
+        m = cell_id_re.search(name)
+        return int(m.group(1)) if m else None
+
+    per_model_by_id = {}
+    for name, (paths, gt, pred) in per_model.items():
+        keyed = {}
+        for i, p in enumerate(paths):
+            cid = _cell_id_of(p)
+            if cid is None:
+                continue
+            keyed[cid] = (str(p), int(gt[i]), int(pred[i]))
+        per_model_by_id[name] = keyed
+        print(f"  {name}: {len(keyed)} cells keyed by cell_id", file=sys.stderr)
+
+    common_ids = sorted(set.intersection(*(set(d.keys()) for d in per_model_by_id.values())))
+    if not common_ids:
+        raise RuntimeError(
+            "No common cell_ids across models — paths lack a 'cell_<N>_' pattern "
+            "or the underlying splits really do differ. Check split & metadata-dir."
+        )
+    print(f"\nIntersection of cells across all {len(per_model)} models: {len(common_ids)}",
           file=sys.stderr)
 
-    # Build aligned arrays.
-    n = len(all_paths)
+    # Build aligned arrays, keyed by the intersection of cell_ids.
+    n = len(common_ids)
+    all_paths = [per_model_by_id[args.names[0]][cid][0] for cid in common_ids]
     gt_aligned = np.empty(n, dtype=np.int64)
     pred_aligned = np.empty((n, len(args.names)), dtype=np.int64)
     for m_idx, name in enumerate(args.names):
-        paths, gt, pred = per_model[name]
-        path_to_idx = {p: i for i, p in enumerate(paths)}
-        for j, p in enumerate(all_paths):
-            i = path_to_idx[p]
-            pred_aligned[j, m_idx] = pred[i]
+        keyed = per_model_by_id[name]
+        for j, cid in enumerate(common_ids):
+            _path_j, gt_ij, pred_ij = keyed[cid]
+            pred_aligned[j, m_idx] = pred_ij
             if m_idx == 0:
-                gt_aligned[j] = gt[i]
+                gt_aligned[j] = gt_ij
             else:
-                # sanity: GT must agree
-                assert gt[i] == gt_aligned[j], (
-                    f"GT mismatch for {p} between {args.names[0]} and {name}"
+                # sanity: GT must agree across models for the same cell
+                assert gt_ij == gt_aligned[j], (
+                    f"GT mismatch for cell_{cid} between {args.names[0]} and {name}"
                 )
 
     # Categorise every cell.
