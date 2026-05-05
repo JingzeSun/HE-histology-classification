@@ -21,7 +21,7 @@ FIX_CONFIGS = {
         # training data covers BOTH "main says InvT" and "main says Prolif" cases
         # (when main says Prolif on flat v2, GT is InvT 68% / Prolif 12% / Stromal 9%
         # — directly inside fix_invasive_tumor's training distribution).
-        "trigger": ["Invasive_Tumor", "Prolif_Invasive_Tumor"],
+        "trigger": ["Prolif_Invasive_Tumor"],
         "fix_classes": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "Stromal"],
     },
     "t_cells": {
