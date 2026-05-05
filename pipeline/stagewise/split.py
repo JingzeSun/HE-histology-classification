@@ -68,6 +68,10 @@ def _scan_dataset(data_root: Path) -> pd.DataFrame:
 
     Honours config.EXCLUDED_FOLDERS (rare DC / Mast / Unlabeled) and
     config.FOLDER_TO_CANONICAL (CD4+/CD8+ → T_Cells merge).
+
+    Hybrid classes (Stromal_and_T_Cell_Hybrid, T_Cell_and_Tumor_Hybrid) are
+    also excluded — they map to lineage="Hybrid" which isn't in cfg.LINEAGES,
+    matching flat / e2e baselines (include_hybrid=False by default).
     """
     records = []
     for class_path in sorted(data_root.iterdir()):
@@ -76,12 +80,14 @@ def _scan_dataset(data_root: Path) -> pd.DataFrame:
         folder = class_path.name
         if folder in cfg.EXCLUDED_FOLDERS:
             continue
+        if folder in cfg.HYBRID_SUBTYPES:
+            continue
         # canonical subtype name after merge
         canonical = cfg.FOLDER_TO_CANONICAL.get(folder, folder)
-        if canonical not in cfg.SUBTYPE_TO_LINEAGE:
-            # not a clean subtype (e.g. hybrid) — skip for the stagewise split
+        lineage = cfg.SUBTYPE_TO_LINEAGE.get(canonical)
+        if lineage is None or lineage not in cfg.LINEAGES:
+            # not a clean subtype, or maps to Hybrid lineage — skip
             continue
-        lineage = cfg.SUBTYPE_TO_LINEAGE[canonical]
         for img in sorted(class_path.iterdir()):
             if img.suffix.lower() not in VALID_SUFFIXES:
                 continue
