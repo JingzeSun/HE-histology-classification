@@ -3,36 +3,36 @@ model_dir: saved_models/stagewise
 calibrated: False
 
 Lineage metrics:
-macro_f1: 0.7401560365590921
-balanced_accuracy: 0.7365120230552767
-top2_accuracy: 0.9509811679063143
+macro_f1: 0.6936616465684561
+balanced_accuracy: 0.6843376673368454
+top2_accuracy: 0.9420117168106444
 
 Subtype metrics:
-macro_f1: 0.34302570920390296
-precision_per_class: [0.729672852496652, 0.11692307692307692, 0.6981840951784596, 0.6151996151996152, 0.48308668076109934, 0.1362704918032787, 0.17543859649122806, 0.08163265306122448, 0.1976630963972736, 0.26461143224149003, 0.2182741116751269, 0.0859375, 0.6929331756357185]
-recall_per_class: [0.7828407224958949, 0.06934306569343066, 0.6981840951784596, 0.6078897338403042, 0.6305622628492583, 0.1506228765571914, 0.03642987249544627, 0.014336917562724014, 0.29918938835666914, 0.4199796126401631, 0.26461538461538464, 0.0738255033557047, 0.6138834315651605]
-f1_per_class: [0.7553223091395188, 0.08705612829324169, 0.6981840951784596, 0.6115228305044227, 0.5470597037258716, 0.14308768154922, 0.06033182503770739, 0.024390243902439025, 0.238053356786866, 0.32466509062253746, 0.23922114047287898, 0.07942238267148015, 0.6510174317660948]
-support_per_class: [4872, 548, 1597, 2104, 2899, 883, 1647, 279, 1357, 981, 325, 149, 7635]
-predictions: [12 12  8 ... 12  8 12]
+macro_f1: 0.31964980266754395
+precision_per_class: [0.7336900596830623, 0.0, 0.6242069302098585, 0.4851190476190476, 0.38629592850049654, 0.14022140221402213, 0.18497109826589594, 0.0, 0.20238095238095238, 0.2547318611987382, 0.3307291666666667, 0.13274336283185842, 0.6580555070692966]
+recall_per_class: [0.7489495798319328, 0.0, 0.6770778189518264, 0.7501643655489809, 0.5296119809394145, 0.06761565836298933, 0.027257240204429302, 0.0, 0.16303400174367916, 0.3773364485981308, 0.2668067226890756, 0.13513513513513514, 0.6948028013269444]
+f1_per_class: [0.7412412932737291, 0.0, 0.6495683087861859, 0.5892073328169378, 0.4467413149583692, 0.09123649459783914, 0.047512991833704527, 0.0, 0.18058908739739257, 0.3041431261770245, 0.29534883720930233, 0.13392857142857142, 0.6759300761990139]
+support_per_class: [4760, 536, 1889, 1521, 1469, 562, 1174, 215, 1147, 856, 476, 111, 5426]
+predictions: [ 4 12  9 ...  9  3  0]
 
 Hierarchical metrics:
-lineage_acc: 0.753402437094477
-subtype_acc: 0.5894920082291502
-hierarchical_accuracy: 0.5488605792055705
+lineage_acc: 0.7444146559428061
+subtype_acc: 0.6093734485155397
+hierarchical_accuracy: 0.5587826432330454
 
-ECE: 0.024235676916872975
+ECE: 0.008999207937519774
 
 Lineage-level recall per subtype:
-  Tumour/Invasive_Tumor            (n= 4872) -> recall=0.872  [Tumour=0.87, Immune=0.03, Stromal=0.10]
-  Tumour/Prolif_Invasive_Tumor     (n=  548) -> recall=0.900  [Tumour=0.90, Immune=0.03, Stromal=0.07]
-  Tumour/DCIS_1                    (n= 1597) -> recall=0.741  [Tumour=0.74, Immune=0.00, Stromal=0.26]
-  Tumour/DCIS_2                    (n= 2104) -> recall=0.813  [Tumour=0.81, Immune=0.02, Stromal=0.17]
-  Immune/T_Cells                   (n= 2899) -> recall=0.757  [Tumour=0.05, Immune=0.76, Stromal=0.19]
-  Immune/B_Cells                   (n=  883) -> recall=0.617  [Tumour=0.03, Immune=0.62, Stromal=0.35]
-  Immune/Macrophages_1             (n= 1647) -> recall=0.435  [Tumour=0.15, Immune=0.43, Stromal=0.42]
-  Immune/Macrophages_2             (n=  279) -> recall=0.262  [Tumour=0.02, Immune=0.26, Stromal=0.72]
-  Stromal/Endothelial               (n= 1357) -> recall=0.691  [Tumour=0.11, Immune=0.20, Stromal=0.69]
-  Stromal/Myoepi_ACTA2+             (n=  981) -> recall=0.580  [Tumour=0.39, Immune=0.03, Stromal=0.58]
-  Stromal/Myoepi_KRT15+             (n=  325) -> recall=0.458  [Tumour=0.53, Immune=0.01, Stromal=0.46]
-  Stromal/Perivascular-Like         (n=  149) -> recall=0.664  [Tumour=0.04, Immune=0.30, Stromal=0.66]
-  Stromal/Stromal                   (n= 7635) -> recall=0.802  [Tumour=0.06, Immune=0.14, Stromal=0.80]
+  Tumour/Invasive_Tumor            (n= 4760) -> recall=0.899  [Tumour=0.90, Immune=0.02, Stromal=0.08]
+  Tumour/Prolif_Invasive_Tumor     (n=  536) -> recall=0.924  [Tumour=0.92, Immune=0.01, Stromal=0.07]
+  Tumour/DCIS_1                    (n= 1889) -> recall=0.750  [Tumour=0.75, Immune=0.01, Stromal=0.24]
+  Tumour/DCIS_2                    (n= 1521) -> recall=0.861  [Tumour=0.86, Immune=0.02, Stromal=0.12]
+  Immune/T_Cells                   (n= 1469) -> recall=0.596  [Tumour=0.08, Immune=0.60, Stromal=0.32]
+  Immune/B_Cells                   (n=  562) -> recall=0.489  [Tumour=0.04, Immune=0.49, Stromal=0.47]
+  Immune/Macrophages_1             (n= 1174) -> recall=0.284  [Tumour=0.27, Immune=0.28, Stromal=0.44]
+  Immune/Macrophages_2             (n=  215) -> recall=0.219  [Tumour=0.02, Immune=0.22, Stromal=0.76]
+  Stromal/Endothelial               (n= 1147) -> recall=0.664  [Tumour=0.21, Immune=0.13, Stromal=0.66]
+  Stromal/Myoepi_ACTA2+             (n=  856) -> recall=0.607  [Tumour=0.35, Immune=0.04, Stromal=0.61]
+  Stromal/Myoepi_KRT15+             (n=  476) -> recall=0.504  [Tumour=0.49, Immune=0.01, Stromal=0.50]
+  Stromal/Perivascular-Like         (n=  111) -> recall=0.604  [Tumour=0.14, Immune=0.26, Stromal=0.60]
+  Stromal/Stromal                   (n= 5426) -> recall=0.806  [Tumour=0.09, Immune=0.10, Stromal=0.81]
