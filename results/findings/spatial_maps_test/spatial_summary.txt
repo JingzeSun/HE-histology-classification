@@ -1,0 +1,26 @@
+==============================================================================
+Spatial Confusion Mapping — summary
+Source: results/findings/cross_model_agreement_test/predictions_dump.npz
+Cells matched to coordinates: 20122
+==============================================================================
+
+Spatial autocorrelation of irreducible-error cells (k-NN k=8, 200 permutations):
+  Observed neighbour-error rate : 0.4553
+  Null permutation mean         : 0.3048
+  Null permutation std          : 0.0024
+  z-score (>2 = clustered)      : 61.92
+  → Errors are SPATIALLY CLUSTERED (z >= 2). Errors concentrate in tissue regions, not random.
+
+Per-cluster spatial autocorrelation:
+  cluster                        n_confused    observed   null_mean   z_score
+  1_tumour_proliferation               1152      0.3831      0.0569    103.70
+  2_lymphocyte_triad                   1161      0.4173      0.0575    111.45
+  3_stromal_vascular                   2518      0.4248      0.1253    102.73
+  4_dcis_myoepi                        1870      0.5349      0.0930    139.30
+  5_mac2_blackhole                        0      0.0000      0.0000      0.00
+
+Reading guide:
+  - z-score >= 2 means: a cell that errs has neighbours that also err FAR ABOVE chance.
+    This is evidence the errors are not random noise — they concentrate in specific
+    tissue regions (e.g. duct boundaries, perivascular zones, immune infiltrates).
+  - Combine with the cluster_<N>.png images to see WHICH region for each cluster.

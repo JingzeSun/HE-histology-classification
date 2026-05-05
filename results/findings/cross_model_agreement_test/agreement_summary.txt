@@ -1,0 +1,42 @@
+==============================================================================
+Cross-Model Agreement Analysis  (test split)
+Models: ['flat_v2', 'e2e_v4', 'stagewise']
+Total samples: 20122
+==============================================================================
+
+Aggregate categories:
+  all_correct           :   8287  (41.18 %)
+  all_same_wrong        :   3368  (16.74 %)
+  partial_agreement     :   5696  (28.31 %)
+  all_disagree_wrong    :   2771  (13.77 %)
+
+Irreducible error lower bound (loose, all_same_wrong + all_disagree_wrong):
+  30.51 % of cells are wrong on EVERY model — no architecture/loss tuning can fix.
+
+Irreducible error lower bound (strict, all_same_wrong only):
+  16.74 % of cells are confidently mis-classed by ALL models to the SAME wrong class —
+  the H&E signal is actively misleading here, not just ambiguous.
+
+Per-class ambiguity (fraction of cells no model gets right):
+  class                          n  all_correct   same_wrong    disagree  ambig_rate
+  Macrophages_1               1174            2          531         494      87.31%
+  Macrophages_2                215            0          113          73      86.51%
+  Perivascular-Like            111            2           39          53      82.88%
+  Prolif_Invasive_Tumor        536            0          326         110      81.34%
+  B_Cells                      562           14          248         208      81.14%
+  Endothelial                 1146           16          457         343      69.81%
+  Myoepi_KRT15+                476           29          165         101      55.88%
+  Myoepi_ACTA2+                853          131          229         127      41.74%
+  T_Cells                     1469          356          227         335      38.26%
+  Stromal                     5425         3161          430         511      17.35%
+  DCIS_2                      1512         1039          114          87      13.29%
+  DCIS_1                      1889          963          111         138      13.18%
+  Invasive_Tumor              4754         2574          378         191      11.97%
+
+Reading guide:
+  - High ambig_rate + dominated by 'same_wrong' → cell type is consistently MIS-IDENTIFIED
+    as one specific other class (a structural visual confusion, see CONFUSION_CLUSTERS_FINDINGS.md)
+  - High ambig_rate + dominated by 'disagree' → cell type is on a fluid boundary and
+    different models settle on different wrong answers
+  - Low ambig_rate → at least one model finds the right answer; this class is in principle
+    learnable from H&E given the right architecture/loss

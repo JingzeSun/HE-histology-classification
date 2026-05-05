@@ -1,0 +1,14 @@
+class,n,all_correct,all_same_wrong,partial_agreement,all_disagree_wrong,ambiguity_rate
+Invasive_Tumor,4754,2574,378,1611,191,0.1197
+Prolif_Invasive_Tumor,536,0,326,100,110,0.8134
+DCIS_1,1889,963,111,677,138,0.1318
+DCIS_2,1512,1039,114,272,87,0.1329
+T_Cells,1469,356,227,551,335,0.3826
+B_Cells,562,14,248,92,208,0.8114
+Macrophages_1,1174,2,531,147,494,0.8731
+Macrophages_2,215,0,113,29,73,0.8651
+Endothelial,1146,16,457,330,343,0.6981
+Myoepi_ACTA2+,853,131,229,366,127,0.4174
+Myoepi_KRT15+,476,29,165,181,101,0.5588
+Perivascular-Like,111,2,39,17,53,0.8288
+Stromal,5425,3161,430,1323,511,0.1735
