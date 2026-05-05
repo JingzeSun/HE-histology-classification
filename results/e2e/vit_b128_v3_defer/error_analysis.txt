@@ -1,0 +1,194 @@
+==============================================================================
+Per-Prediction GT Distribution Analysis  (val split)
+Weights: saved_models/e2e/vit_b128_v3_defer/best_checkpoint.pt
+Total samples: 23721
+==============================================================================
+
+Showing all 13 subtypes (sorted by prediction count, desc):
+
+------------------------------------------------------------------------------
+Predicted: Stromal                    n_predicted =  7653  precision = 0.538  (wrong = 46.2%)
+
+  Actual GT distribution when model predicts 'Stromal':
+    Stromal                        4118  ( 53.8%)  ✓ correct
+    Endothelial                     671  (  8.8%)
+    DCIS_1                          557  (  7.3%)
+    Macrophages_1                   556  (  7.3%)
+    T_Cells                         413  (  5.4%)
+    Myoepi_ACTA2+                   324  (  4.2%)
+
+  → fix_stromal: discriminator among ['Stromal', 'Endothelial', 'DCIS_1', 'Macrophages_1', 'T_Cells']
+
+------------------------------------------------------------------------------
+Predicted: Invasive_Tumor             n_predicted =  5074  precision = 0.715  (wrong = 28.5%)
+
+  Actual GT distribution when model predicts 'Invasive_Tumor':
+    Invasive_Tumor                 3627  ( 71.5%)  ✓ correct
+    Prolif_Invasive_Tumor           448  (  8.8%)
+    Stromal                         384  (  7.6%)
+    Macrophages_1                   192  (  3.8%)
+    DCIS_2                          147  (  2.9%)
+    Endothelial                     139  (  2.7%)
+
+  → fix_invasive_tumor: discriminator among ['Invasive_Tumor', 'Prolif_Invasive_Tumor', 'Stromal']
+
+------------------------------------------------------------------------------
+Predicted: T_Cells                    n_predicted =  3573  precision = 0.433  (wrong = 56.7%)
+
+  Actual GT distribution when model predicts 'T_Cells':
+    T_Cells                        1548  ( 43.3%)  ✓ correct
+    Stromal                         658  ( 18.4%)
+    Macrophages_1                   497  ( 13.9%)
+    B_Cells                         444  ( 12.4%)
+    Endothelial                     242  (  6.8%)
+    Invasive_Tumor                   71  (  2.0%)
+
+  → fix_t_cells: discriminator among ['T_Cells', 'Stromal', 'Macrophages_1', 'B_Cells', 'Endothelial']
+
+------------------------------------------------------------------------------
+Predicted: DCIS_2                     n_predicted =  2571  precision = 0.641  (wrong = 35.9%)
+
+  Actual GT distribution when model predicts 'DCIS_2':
+    DCIS_2                         1648  ( 64.1%)  ✓ correct
+    Invasive_Tumor                  288  ( 11.2%)
+    Myoepi_ACTA2+                   227  (  8.8%)
+    DCIS_1                          169  (  6.6%)
+    Macrophages_1                    84  (  3.3%)
+    Stromal                          68  (  2.6%)
+
+  → fix_dcis_2: discriminator among ['DCIS_2', 'Invasive_Tumor', 'Myoepi_ACTA2+', 'DCIS_1']
+
+------------------------------------------------------------------------------
+Predicted: DCIS_1                     n_predicted =  1857  precision = 0.668  (wrong = 33.2%)
+
+  Actual GT distribution when model predicts 'DCIS_1':
+    DCIS_1                         1240  ( 66.8%)  ✓ correct
+    DCIS_2                          171  (  9.2%)
+    Myoepi_KRT15+                   137  (  7.4%)
+    Myoepi_ACTA2+                    99  (  5.3%)
+    Macrophages_1                    75  (  4.0%)
+    Invasive_Tumor                   59  (  3.2%)
+
+  → fix_dcis_1: discriminator among ['DCIS_1', 'DCIS_2', 'Myoepi_KRT15+', 'Myoepi_ACTA2+']
+
+------------------------------------------------------------------------------
+Predicted: Myoepi_ACTA2+              n_predicted =   845  precision = 0.292  (wrong = 70.8%)
+
+  Actual GT distribution when model predicts 'Myoepi_ACTA2+':
+    Myoepi_ACTA2+                   247  ( 29.2%)  ✓ correct
+    DCIS_2                          177  ( 20.9%)
+    Stromal                         141  ( 16.7%)
+    DCIS_1                           78  (  9.2%)
+    Endothelial                      53  (  6.3%)
+    Macrophages_1                    50  (  5.9%)
+
+  → fix_myoepi_acta2pos: discriminator among ['Myoepi_ACTA2+', 'DCIS_2', 'Stromal', 'DCIS_1', 'Endothelial', 'Macrophages_1']
+
+------------------------------------------------------------------------------
+Predicted: Prolif_Invasive_Tumor      n_predicted =   723  precision = 0.129  (wrong = 87.1%)
+
+  Actual GT distribution when model predicts 'Prolif_Invasive_Tumor':
+    Invasive_Tumor                  536  ( 74.1%)
+    Prolif_Invasive_Tumor            93  ( 12.9%)  ✓ correct
+    Stromal                          33  (  4.6%)
+    Macrophages_1                    18  (  2.5%)
+    Endothelial                      15  (  2.1%)
+    DCIS_2                           11  (  1.5%)
+
+  → fix_prolif_invasive_tumor: discriminator among ['Prolif_Invasive_Tumor', 'Invasive_Tumor']
+
+------------------------------------------------------------------------------
+Predicted: Macrophages_1              n_predicted =   477  precision = 0.306  (wrong = 69.4%)
+
+  Actual GT distribution when model predicts 'Macrophages_1':
+    Macrophages_1                   146  ( 30.6%)  ✓ correct
+    Stromal                         100  ( 21.0%)
+    Myoepi_KRT15+                    52  ( 10.9%)
+    Invasive_Tumor                   51  ( 10.7%)
+    T_Cells                          49  ( 10.3%)
+    Endothelial                      26  (  5.5%)
+
+  → fix_macrophages_1: discriminator among ['Macrophages_1', 'Stromal', 'Myoepi_KRT15+', 'Invasive_Tumor', 'T_Cells', 'Endothelial']
+
+------------------------------------------------------------------------------
+Predicted: Endothelial                n_predicted =   376  precision = 0.229  (wrong = 77.1%)
+
+  Actual GT distribution when model predicts 'Endothelial':
+    Stromal                         112  ( 29.8%)
+    Endothelial                      86  ( 22.9%)  ✓ correct
+    Invasive_Tumor                   60  ( 16.0%)
+    T_Cells                          33  (  8.8%)
+    Macrophages_1                    31  (  8.2%)
+    Myoepi_ACTA2+                    12  (  3.2%)
+
+  → fix_endothelial: discriminator among ['Endothelial', 'Stromal', 'Invasive_Tumor', 'T_Cells', 'Macrophages_1']
+
+------------------------------------------------------------------------------
+Predicted: B_Cells                    n_predicted =   209  precision = 0.177  (wrong = 82.3%)
+
+  Actual GT distribution when model predicts 'B_Cells':
+    Stromal                          67  ( 32.1%)
+    T_Cells                          51  ( 24.4%)
+    B_Cells                          37  ( 17.7%)  ✓ correct
+    Macrophages_1                    28  ( 13.4%)
+    Endothelial                      15  (  7.2%)
+    Macrophages_2                     6  (  2.9%)
+
+  → fix_b_cells: discriminator among ['B_Cells', 'Stromal', 'T_Cells', 'Macrophages_1', 'Endothelial']
+
+------------------------------------------------------------------------------
+Predicted: Macrophages_2              n_predicted =   200  precision = 0.045  (wrong = 95.5%)
+
+  Actual GT distribution when model predicts 'Macrophages_2':
+    T_Cells                          67  ( 33.5%)
+    Stromal                          50  ( 25.0%)
+    Macrophages_1                    42  ( 21.0%)
+    Endothelial                      17  (  8.5%)
+    B_Cells                          14  (  7.0%)
+    Macrophages_2                     9  (  4.5%)  ✓ correct
+
+  → fix_macrophages_2: discriminator among ['Macrophages_2', 'T_Cells', 'Stromal', 'Macrophages_1', 'Endothelial', 'B_Cells']
+
+------------------------------------------------------------------------------
+Predicted: Myoepi_KRT15+              n_predicted =   105  precision = 0.533  (wrong = 46.7%)
+
+  Actual GT distribution when model predicts 'Myoepi_KRT15+':
+    Myoepi_KRT15+                    56  ( 53.3%)  ✓ correct
+    Myoepi_ACTA2+                    13  ( 12.4%)
+    Macrophages_1                    11  ( 10.5%)
+    DCIS_1                           11  ( 10.5%)
+    DCIS_2                            9  (  8.6%)
+    Stromal                           4  (  3.8%)
+
+  → fix_myoepi_krt15pos: discriminator among ['Myoepi_KRT15+', 'Myoepi_ACTA2+', 'Macrophages_1', 'DCIS_1', 'DCIS_2']
+
+------------------------------------------------------------------------------
+Predicted: Perivascular-Like          n_predicted =    58  precision = 0.190  (wrong = 81.0%)
+
+  Actual GT distribution when model predicts 'Perivascular-Like':
+    Endothelial                      23  ( 39.7%)
+    Stromal                          11  ( 19.0%)
+    Perivascular-Like                11  ( 19.0%)  ✓ correct
+    Invasive_Tumor                    6  ( 10.3%)
+    Macrophages_1                     6  ( 10.3%)
+    Prolif_Invasive_Tumor             1  (  1.7%)
+
+  → fix_perivascularlike: discriminator among ['Perivascular-Like', 'Endothelial', 'Stromal', 'Invasive_Tumor', 'Macrophages_1']
+
+==============================================================================
+Recommended fix-model candidates (sorted by impact = n_pred × wrong_rate):
+==============================================================================
+Predicted                  n_pred    prec  impact  fix classes
+Stromal                      7653   0.538    3535  Stromal | Endothelial | DCIS_1 | Macrophages_1 | T_Cells
+T_Cells                      3573   0.433    2025  T_Cells | Stromal | Macrophages_1 | B_Cells | Endothelial
+Invasive_Tumor               5074   0.715    1447  Invasive_Tumor | Prolif_Invasive_Tumor | Stromal
+DCIS_2                       2571   0.641     923  DCIS_2 | Invasive_Tumor | Myoepi_ACTA2+ | DCIS_1
+Prolif_Invasive_Tumor         723   0.129     630  Prolif_Invasive_Tumor | Invasive_Tumor
+DCIS_1                       1857   0.668     616  DCIS_1 | DCIS_2 | Myoepi_KRT15+ | Myoepi_ACTA2+
+Myoepi_ACTA2+                 845   0.292     597  Myoepi_ACTA2+ | DCIS_2 | Stromal | DCIS_1 | Endothelial | Macrophages_1
+Macrophages_1                 477   0.306     331  Macrophages_1 | Stromal | Myoepi_KRT15+ | Invasive_Tumor | T_Cells | Endothelial
+Endothelial                   376   0.229     290  Endothelial | Stromal | Invasive_Tumor | T_Cells | Macrophages_1
+Macrophages_2                 200   0.045     191  Macrophages_2 | T_Cells | Stromal | Macrophages_1 | Endothelial | B_Cells
+B_Cells                       209   0.177     172  B_Cells | Stromal | T_Cells | Macrophages_1 | Endothelial
+Myoepi_KRT15+                 105   0.533      49  Myoepi_KRT15+ | Myoepi_ACTA2+ | Macrophages_1 | DCIS_1 | DCIS_2
+Perivascular-Like              58   0.190      47  Perivascular-Like | Endothelial | Stromal | Invasive_Tumor | Macrophages_1
