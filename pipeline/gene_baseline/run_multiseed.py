@@ -18,16 +18,40 @@ from pathlib import Path
 from typing import Dict, List, Optional
 import numpy as np
 
-METRIC_PATTERNS = {
-    "lineage_macro_f1":    r"Lineage macro F1\s*:\s*([0-9.]+)",
-    "lineage_balanced_acc": r"Lineage balanced acc\s*:\s*([0-9.]+)",
-    "lineage_top2_acc":    r"Lineage top-2 acc\s*:\s*([0-9.]+)",
-    "subtype_macro_f1":    r"Subtype macro F1\s*:\s*([0-9.]+)",
-    "hierarchical_acc":    r"Hierarchical accuracy\s*:\s*([0-9.]+)",
-    "lineage_acc":         r"Lineage acc\s*:\s*([0-9.]+)",
-    "subtype_acc":         r"Subtype acc\s*:\s*([0-9.]+)",
-    "ece":                 r"ECE\s*:\s*([0-9.]+)",
-}
+METRIC_KEYS = (
+    "lineage_macro_f1",
+    "lineage_balanced_acc",
+    "lineage_top2_acc",
+    "subtype_macro_f1",
+    "hierarchical_acc",
+    "lineage_acc",
+    "subtype_acc",
+    "ece",
+)
+
+
+def _section_lookup(text: str) -> Dict[str, List[str]]:
+    """Group lines by their section header (e.g. 'Lineage metrics:').
+    `macro_f1` appears under both Lineage and Subtype, so a section-aware
+    lookup is required to disambiguate."""
+    sections: Dict[str, List[str]] = {"_preamble": []}
+    current = "_preamble"
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped.endswith("metrics:"):
+            current = stripped[:-1].strip().lower()  # "Lineage metrics" -> "lineage metrics"
+            sections[current] = []
+        else:
+            sections[current].append(raw)
+    return sections
+
+
+def _scalar(lines: List[str], key: str) -> Optional[float]:
+    for line in lines:
+        m = re.match(rf"^\s*{re.escape(key)}\s*:\s*([0-9.eE+-]+)\s*$", line)
+        if m:
+            return float(m.group(1))
+    return None
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -43,10 +67,22 @@ def parse_args():
 
 def parse_metrics(p: Path) -> Dict[str, Optional[float]]:
     text = p.read_text(encoding="utf-8")
-    out = {}
-    for name, pat in METRIC_PATTERNS.items():
-        m = re.search(pat, text)
-        out[name] = float(m.group(1)) if m else None
+    sections = _section_lookup(text)
+    lin = sections.get("lineage metrics", [])
+    sub = sections.get("subtype metrics", [])
+    hi = sections.get("hierarchical metrics", [])
+
+    out: Dict[str, Optional[float]] = dict.fromkeys(METRIC_KEYS, None)
+    out["lineage_macro_f1"]    = _scalar(lin, "macro_f1")
+    out["lineage_balanced_acc"] = _scalar(lin, "balanced_accuracy")
+    out["lineage_top2_acc"]    = _scalar(lin, "top2_accuracy")
+    out["subtype_macro_f1"]    = _scalar(sub, "macro_f1")
+    out["hierarchical_acc"]    = _scalar(hi, "hierarchical_accuracy")
+    out["lineage_acc"]         = _scalar(hi, "lineage_acc")
+    out["subtype_acc"]         = _scalar(hi, "subtype_acc")
+    # ECE is a top-level line, not under a "metrics:" header.
+    m = re.search(r"^ECE\s*:\s*([0-9.eE+-]+)", text, re.M)
+    out["ece"] = float(m.group(1)) if m else None
     return out
 
 def run_sub(cmd: List[str]):
@@ -77,7 +113,7 @@ def main():
         print(f"  parsed: {all_metrics[seed]}")
     print("\n=== Aggregate ===")
     agg = {}
-    for k in METRIC_PATTERNS:
+    for k in METRIC_KEYS:
         vals = [m[k] for m in all_metrics.values() if m.get(k) is not None]
         if not vals:
             agg[k] = {"mean": None, "std": None, "values": []}
