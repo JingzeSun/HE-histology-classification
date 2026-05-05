@@ -5,12 +5,19 @@ deployment-candidate model in this repo:
 
   * flat 13/14-class (flat/models/{vit_flat,resnet_flat})
   * e2e hierarchical (pipeline/e2e/models/{vit_hierarchy,resnet_hierarchy,mobilenet_hierarchy})
+  * stagewise hierarchical (pipeline/stagewise/model.py — 4 checkpoints chained L1 → L2)
   * with or without spatial neighbour features (5-dim) / shape features (7-dim) / both (12-dim)
 
-Auto-detects from the checkpoint's state_dict:
-  - architecture (flat vs e2e hierarchical)
+Auto-detects from the checkpoint's state_dict / metadata:
+  - architecture (flat vs e2e hierarchical vs stagewise)
   - backbone (vit / resnet / mobilenet)
   - whether spatial / shape features were used during training and what dim
+
+For stagewise, point --weights either at a single task checkpoint (e.g.
+saved_models/stagewise/l1_lineage/best_checkpoint.pt — siblings are auto-
+discovered from the parent directory) or directly at the parent directory
+(saved_models/stagewise/) that contains l1_lineage/, l2_immune/,
+l2_stromal/, l2_tumour/.
 
 Usage as a library (recommended for the APP):
 
@@ -76,16 +83,25 @@ from pipeline.lib.spatial_features import (  # noqa: E402
 # Ordered subtype list (per lineage) — the e2e subtype head index space.
 ALL_SUBTYPES = [s for lin in cfg.LINEAGES for s in cfg.SUBTYPE_MAP[lin]]
 
+# Stagewise: 4 chained heads. L1 picks the lineage, then the matching L2 head
+# picks the subtype within that lineage.
+STAGEWISE_TASKS = ("l1_lineage", "l2_tumour", "l2_immune", "l2_stromal")
+STAGEWISE_L2_BY_LINEAGE = {
+    "Tumour": "l2_tumour",
+    "Immune": "l2_immune",
+    "Stromal": "l2_stromal",
+}
+
 
 @dataclass
 class ModelInfo:
-    architecture: str        # "flat" | "e2e_hierarchical"
+    architecture: str        # "flat" | "e2e_hierarchical" | "stagewise"
     backbone: str            # "vit" | "resnet" | "mobilenet"
     head: str                # "linear" | "mlp"
     use_spatial: bool        # neighbour features (5-dim)
     use_shape: bool          # morphology features (7-dim)
     spatial_dim: int         # total spatial-encoder input dim (0 / 5 / 7 / 12)
-    num_classes: int         # 13 / 14 (flat) or sum(subtype_counts) (e2e)
+    num_classes: int         # 13 / 14 (flat) or sum(subtype_counts) (e2e/stagewise)
     class_names: list = field(default_factory=list)
 
 
@@ -238,6 +254,18 @@ class CellTypePredictor:
         self.transform = _build_eval_transform(image_size)
         self.fix_dir = Path(fix_dir) if fix_dir else None
         self._fix_models: dict[str, dict] = {}      # trigger_class_name -> {model, class_names, ...}
+        self._spatial_lookup_cache: dict[Path, dict] = {}
+        self.stagewise_models: dict[str, torch.nn.Module] = {}
+        self.stagewise_class_names: dict[str, list[str]] = {}
+
+        # Stagewise short-circuit: a directory of task subdirs, or a single
+        # checkpoint whose payload metadata says architecture="stagewise".
+        stagewise_dir = self._maybe_resolve_stagewise_dir(self.weights_path)
+        if stagewise_dir is not None:
+            self._init_stagewise(stagewise_dir, strict=strict)
+            if self.fix_dir is not None:
+                self._load_fix_models()
+            return
 
         payload = torch.load(self.weights_path, map_location=self.device)
         state_dict = _extract_state_dict(payload)
@@ -284,11 +312,96 @@ class CellTypePredictor:
             num_classes=num_classes,
             class_names=class_names,
         )
-        self._spatial_lookup_cache: dict[Path, dict] = {}
 
         # Optional: load fix models for cascade refinement.
         if self.fix_dir is not None:
             self._load_fix_models()
+
+    # ----------------------------- stagewise -----------------------------
+
+    @staticmethod
+    def _maybe_resolve_stagewise_dir(path: Path) -> Optional[Path]:
+        """Return the parent directory containing 4 stagewise task subdirs, else None.
+
+        Accepts either:
+          - a directory containing l1_lineage/, l2_tumour/, l2_immune/, l2_stromal/
+          - a single .pt file whose payload says architecture="stagewise"
+            (the parent's parent is then returned, e.g. .../stagewise/l1_lineage/best.pt
+            → .../stagewise/)
+        """
+        if path.is_dir():
+            if all((path / t).is_dir() for t in STAGEWISE_TASKS):
+                return path
+            return None
+        # File: peek at the payload metadata.
+        try:
+            payload = torch.load(path, map_location="cpu")
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("architecture") != "stagewise":
+            return None
+        # task subdir is path.parent (e.g. l1_lineage), the stagewise dir is its parent.
+        stagewise_dir = path.parent.parent
+        if all((stagewise_dir / t).is_dir() for t in STAGEWISE_TASKS):
+            return stagewise_dir
+        # Fall back: maybe the user passed a checkpoint directly inside the
+        # stagewise root (unusual layout) — treat the parent as stagewise root.
+        if all((path.parent / t).is_dir() for t in STAGEWISE_TASKS):
+            return path.parent
+        raise FileNotFoundError(
+            f"Stagewise checkpoint at {path} but could not locate sibling task "
+            f"directories ({STAGEWISE_TASKS}) under {stagewise_dir} or {path.parent}."
+        )
+
+    def _init_stagewise(self, stagewise_dir: Path, strict: bool = True) -> None:
+        """Load all 4 stagewise heads into self.stagewise_models."""
+        from pipeline.stagewise.model import create_stagewise_model
+
+        head_class_counts: dict[str, int] = {}
+        for task in STAGEWISE_TASKS:
+            ckpt_path = stagewise_dir / task / "best_checkpoint.pt"
+            if not ckpt_path.exists():
+                raise FileNotFoundError(f"Missing stagewise checkpoint: {ckpt_path}")
+            payload = torch.load(ckpt_path, map_location=self.device)
+            num_classes = payload["num_classes"]
+            class_names = payload["class_names"]
+            model = create_stagewise_model(num_classes=num_classes)
+            model.load_state_dict(payload["model_state"], strict=strict)
+            model = model.to(self.device).eval()
+            self.stagewise_models[task] = model
+            self.stagewise_class_names[task] = list(class_names)
+            head_class_counts[task] = num_classes
+
+        # Cross-check L1 class order matches cfg.LINEAGES expectation —
+        # otherwise lineage→l2 routing breaks.
+        l1_names = self.stagewise_class_names["l1_lineage"]
+        if set(l1_names) != set(STAGEWISE_L2_BY_LINEAGE):
+            raise RuntimeError(
+                f"L1 class names {l1_names} don't match expected lineages "
+                f"{list(STAGEWISE_L2_BY_LINEAGE)} — cannot chain stagewise inference."
+            )
+        # Build the flat 13-class list in cfg order: Tumour, Immune, Stromal subtypes.
+        flat_class_names = []
+        for lineage in cfg.LINEAGES:
+            task = STAGEWISE_L2_BY_LINEAGE[lineage]
+            flat_class_names.extend(self.stagewise_class_names[task])
+
+        self.info = ModelInfo(
+            architecture="stagewise",
+            backbone="resnet",
+            head="linear",
+            use_spatial=False,
+            use_shape=False,
+            spatial_dim=0,
+            num_classes=sum(head_class_counts[t] for t in ("l2_tumour", "l2_immune", "l2_stromal")),
+            class_names=flat_class_names,
+        )
+        # `self.model` is unused in stagewise mode; alias to the L1 head for any
+        # callers that introspect it.
+        self.model = self.stagewise_models["l1_lineage"]
+        self._stagewise_dir = stagewise_dir
 
     def _load_fix_models(self):
         """Scan fix_dir for saved_models/fix/<name>_<backbone>/best_checkpoint.pt files.
@@ -368,11 +481,15 @@ class CellTypePredictor:
             extra.append(f"shape features ({SHAPE_FEATURE_DIM}-dim)")
         extra_s = " + ".join(extra) if extra else "no spatial/shape features"
         fix_info = f", fix_models={list(self._fix_models)}" if self._fix_models else ""
+        stagewise_info = ""
+        if i.architecture == "stagewise":
+            counts = {t: len(self.stagewise_class_names[t]) for t in STAGEWISE_TASKS}
+            stagewise_info = f", stagewise_heads={counts}"
         return (
             f"CellTypePredictor("
             f"architecture={i.architecture}, backbone={i.backbone}, head={i.head}, "
             f"num_classes={i.num_classes}, device={self.device}, "
-            f"extras=[{extra_s}]{fix_info})"
+            f"extras=[{extra_s}]{fix_info}{stagewise_info})"
         )
 
     def _refine_with_fix(self, image_tensor: torch.Tensor, trigger_class: str) -> Optional[dict]:
@@ -425,6 +542,30 @@ class CellTypePredictor:
                 pred_idx = int(probs.argmax())
                 main_pred_class = self.info.class_names[pred_idx]
                 result = self._flat_result(probs, pred_idx, return_top_k)
+            elif self.info.architecture == "stagewise":
+                # L1 → pick lineage → run that lineage's L2 head.
+                l1_logits = self.stagewise_models["l1_lineage"](x)
+                l1_probs = F.softmax(l1_logits, dim=1)[0].cpu().numpy()
+                l1_class_names = self.stagewise_class_names["l1_lineage"]
+                l1_idx = int(l1_probs.argmax())
+                lineage_name = l1_class_names[l1_idx]
+                lineage_probs_in_cfg_order = np.array(
+                    [l1_probs[l1_class_names.index(lin)] for lin in cfg.LINEAGES],
+                    dtype=np.float32,
+                )
+
+                l2_task = STAGEWISE_L2_BY_LINEAGE[lineage_name]
+                l2_logits = self.stagewise_models[l2_task](x)
+                l2_probs = F.softmax(l2_logits, dim=1)[0].cpu().numpy()
+                l2_class_names = self.stagewise_class_names[l2_task]
+                sub_local_idx = int(l2_probs.argmax())
+                main_pred_class = l2_class_names[sub_local_idx]
+
+                result = self._stagewise_result(
+                    lineage_probs_in_cfg_order, lineage_name,
+                    l2_probs, l2_class_names, sub_local_idx, main_pred_class,
+                    return_top_k,
+                )
             else:
                 # e2e_hierarchical
                 outputs = self.model(x, spatial=spatial_tensor)  # dict
@@ -570,6 +711,30 @@ class CellTypePredictor:
             "top_k_within_lineage": [
                 {"class": s, "lineage": lineage_name, "joint_prob": p}
                 for (_, s, p) in joint[:k]
+            ],
+            "model_info": self.info.__dict__,
+        }
+
+    def _stagewise_result(self, lineage_probs, lineage_name,
+                          sub_probs, sub_class_names, sub_local_idx, sub_name, k):
+        """Format a stagewise prediction the same way as the e2e result so that
+        downstream code (e.g. the App) only has to branch on a single key set."""
+        order = np.argsort(sub_probs)[::-1][:k]
+        return {
+            "predicted_class": sub_name,
+            "confidence": float(sub_probs[sub_local_idx]),
+            "lineage": lineage_name,
+            "lineage_confidence": float(lineage_probs[cfg.LINEAGES.index(lineage_name)]),
+            "lineage_probs": {lin: float(lineage_probs[i])
+                              for i, lin in enumerate(cfg.LINEAGES)},
+            "subtype_probs_within_predicted_lineage": {
+                sub_class_names[i]: float(sub_probs[i])
+                for i in range(len(sub_probs))
+            },
+            "top_k_within_lineage": [
+                {"class": sub_class_names[int(i)], "lineage": lineage_name,
+                 "joint_prob": float(lineage_probs[cfg.LINEAGES.index(lineage_name)] * sub_probs[i])}
+                for i in order
             ],
             "model_info": self.info.__dict__,
         }

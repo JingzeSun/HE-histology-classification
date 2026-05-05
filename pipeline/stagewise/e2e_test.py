@@ -1,0 +1,652 @@
+"""
+Stagewise Pipeline — Step 3: chained L1 → L2 evaluation
+=======================================================
+
+Adapted from Jianhao's `w5_SampleAnalysis/e2e_test.py`. The output layout
+intentionally **mirrors** `pipeline/e2e/run_evaluation.py` so the stagewise
+numbers can be dropped into the same comparison tables (flat v2 vs e2e v3
+vs e2e v4 vs **stagewise** in `results/FLAT_V2_vs_E2E_V3_COMPARISON.md`).
+
+What it produces (under `--save-dir`):
+
+  evaluation_summary.txt           — same field layout as e2e
+  confusion_lineage.png            — 3×3 lineage confusion
+  confusion_subtype_<lineage>.png  — per-lineage subtype confusion (×3)
+  metrics_summary.png              — bar chart of headline metrics
+  reliability_diagram.png          — calibration plot
+  subtype_per_class.png            — precision/recall/F1 per subtype
+  lineage_breakdown_<lineage>.png  — predicted-lineage stacked bars (×3)
+  lineage_subtype_breakdown_<lineage>.png — per-lineage F1+Acc bars (×3)
+
+Optional `--calibrate` mode (Jianhao's L1 bias search) — picks an additive
+log-prior on the L1 logits that maximises a chosen val metric, then applies
+it at test time. Reports the calibrated bias in evaluation_summary.txt.
+
+Usage:
+  # plain evaluation on test set
+  python -m pipeline.stagewise.e2e_test \
+      --model-dir saved_models/stagewise \
+      --save-dir results/stagewise/e2e_test
+
+  # with L1 calibration (search bias on val first, then evaluate test)
+  python -m pipeline.stagewise.e2e_test \
+      --model-dir saved_models/stagewise \
+      --save-dir results/stagewise/e2e_test_calibrated \
+      --calibrate --target hierarchical_accuracy
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# Make `pipeline` importable as a top-level package.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from PIL import Image  # noqa: E402
+from sklearn.metrics import (  # noqa: E402
+    confusion_matrix as sk_confusion_matrix,
+    f1_score, recall_score, accuracy_score,
+)
+from torch.utils.data import DataLoader, Dataset  # noqa: E402
+from torchvision import transforms  # noqa: E402
+
+from pipeline.lib import config as cfg  # noqa: E402
+from pipeline.lib.evaluation.metrics import (  # noqa: E402
+    compute_lineage_metrics,
+    compute_subtype_metrics,
+    expected_calibration_error,
+    hierarchical_accuracy_result,
+    top_k_accuracy,
+    softmax as np_softmax,
+)
+from pipeline.lib.evaluation.visualization import (  # noqa: E402
+    plot_confusion_matrix,
+    plot_reliability_diagram,
+)
+from pipeline.stagewise.model import create_stagewise_model  # noqa: E402
+
+
+IMG_SIZE = 224
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
+# Order of the 4 stagewise tasks. Maps L1 prediction index → L2 model.
+LINEAGE_ORDER = sorted(cfg.LINEAGES)         # ['Immune', 'Stromal', 'Tumour']
+L2_TASK_BY_LINEAGE = {
+    "Immune":  "l2_immune",
+    "Stromal": "l2_stromal",
+    "Tumour":  "l2_tumour",
+}
+
+
+# =====================================================================
+# Dataset (eval transform only)
+# =====================================================================
+
+class EvalDataset(Dataset):
+    def __init__(self, df: pd.DataFrame):
+        self.df = df.reset_index(drop=True)
+        self.transform = transforms.Compose([
+            transforms.Resize((IMG_SIZE, IMG_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        ])
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        with Image.open(row["filepath"]) as pil:
+            image = pil.convert("RGB")
+        return self.transform(image)
+
+
+# =====================================================================
+# Model loading
+# =====================================================================
+
+def _load_stagewise_model(checkpoint_path: Path, device: torch.device):
+    """Load a stagewise checkpoint and return (model, class_names, task)."""
+    payload = torch.load(checkpoint_path, map_location=device)
+    if not isinstance(payload, dict) or "model_state" not in payload:
+        raise RuntimeError(f"{checkpoint_path}: not a stagewise checkpoint")
+    state_dict = payload["model_state"]
+    num_classes = payload["num_classes"]
+    class_names = payload["class_names"]
+    task = payload.get("task", "?")
+
+    model = create_stagewise_model(num_classes=num_classes).to(device)
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model, class_names, task
+
+
+def _load_all_stagewise(model_dir: Path, device: torch.device):
+    """Load L1 + 3 L2 models from saved_models/stagewise/{task}/best_checkpoint.pt.
+
+    Returns:
+      l1_model, l1_class_names         (L1 lineage classes, ordered alphabetically: Immune/Stromal/Tumour)
+      l2_models: dict lineage → model
+      l2_class_names: dict lineage → list of subtype names
+    """
+    l1_path = model_dir / "l1_lineage" / "best_checkpoint.pt"
+    if not l1_path.exists():
+        raise FileNotFoundError(f"L1 checkpoint not found: {l1_path}")
+    l1_model, l1_names, _ = _load_stagewise_model(l1_path, device)
+    if l1_names != LINEAGE_ORDER:
+        print(f"WARNING: L1 class order {l1_names} != expected {LINEAGE_ORDER}",
+              file=sys.stderr)
+
+    l2_models, l2_names = {}, {}
+    for lineage in cfg.LINEAGES:
+        task = L2_TASK_BY_LINEAGE[lineage]
+        ckpt = model_dir / task / "best_checkpoint.pt"
+        if not ckpt.exists():
+            raise FileNotFoundError(f"L2 checkpoint missing: {ckpt}")
+        m, names, _ = _load_stagewise_model(ckpt, device)
+        l2_models[lineage] = m
+        l2_names[lineage] = names
+    return l1_model, l1_names, l2_models, l2_names
+
+
+# =====================================================================
+# Inference
+# =====================================================================
+
+def _run_inference(loader, l1_model, l2_models, l2_names, device,
+                    l1_bias: Optional[np.ndarray] = None):
+    """Returns:
+      lineage_logits: (n, 3)   — L1 logits, optionally + bias
+      subtype_logits_per_sample: list of dicts {head_name: np.ndarray(n_classes,)}
+                                 keyed by `lineage_<idx>` for compatibility with
+                                 pipeline.lib.evaluation.metrics helpers.
+      n_total: int
+    """
+    all_l1_logits = []
+    # Pre-allocate L2 logits per lineage to gather them in one pass.
+    n_total = len(loader.dataset)
+    n_l2 = {lineage: len(l2_names[lineage]) for lineage in cfg.LINEAGES}
+    l2_logits_buf = {lineage: np.zeros((n_total, n_l2[lineage]), dtype=np.float32)
+                     for lineage in cfg.LINEAGES}
+
+    sample_offset = 0
+    t0 = time.time()
+    n_batches = len(loader)
+    with torch.no_grad():
+        for bidx, images in enumerate(loader, 1):
+            images = images.to(device)
+            B = images.size(0)
+            # L1
+            l1_logits = l1_model(images)            # (B, 3)
+            all_l1_logits.append(l1_logits.cpu().numpy())
+            # All 3 L2s — we run all of them on every image so we have logits
+            # available regardless of L1's chosen lineage. The metrics helper
+            # then picks the L2 head based on the *predicted* L1.
+            for lineage in cfg.LINEAGES:
+                logits = l2_models[lineage](images).cpu().numpy()
+                l2_logits_buf[lineage][sample_offset:sample_offset + B] = logits
+            sample_offset += B
+
+            if bidx % 25 == 0 or bidx == n_batches:
+                print(f"  batch {bidx}/{n_batches}  ({sample_offset} / {n_total} samples)",
+                      flush=True)
+
+    lineage_logits = np.concatenate(all_l1_logits, axis=0)   # (n, 3)
+    if l1_bias is not None:
+        lineage_logits = lineage_logits + l1_bias.reshape(1, -1)
+
+    # Reshape l2_logits_buf into the per-sample dict format that
+    # pipeline.lib.evaluation.metrics.compute_subtype_metrics expects.
+    # Key = "lineage_<idx>" where idx is the LINEAGE_ORDER index (Immune=0, Stromal=1, Tumour=2).
+    # But cfg.LINEAGES is the canonical order (Tumour, Immune, Stromal) — to stay consistent
+    # with pipeline.lib.evaluation.metrics, we use cfg.LINEAGES indexing.
+    cfg_idx_for_lineage = {lin: i for i, lin in enumerate(cfg.LINEAGES)}
+    subtype_logits_per_sample: List[Dict[str, np.ndarray]] = []
+    for i in range(n_total):
+        row = {}
+        for lineage in cfg.LINEAGES:
+            row[f"lineage_{cfg_idx_for_lineage[lineage]}"] = l2_logits_buf[lineage][i]
+        subtype_logits_per_sample.append(row)
+
+    print(f"Inference complete in {time.time() - t0:.1f}s.", flush=True)
+    return lineage_logits, subtype_logits_per_sample, n_total
+
+
+# =====================================================================
+# L1 calibration (Jianhao's bias search)
+# =====================================================================
+
+def _calibrate_l1_bias(val_lineage_logits: np.ndarray, val_subtype_logits_ps,
+                       val_lineage_targets: np.ndarray, val_subtype_targets: np.ndarray,
+                       target_metric: str, search_step: float = 0.1,
+                       search_range: Tuple[float, float] = (-2.0, 2.0)):
+    """Grid search over additive L1 logits bias to maximise `target_metric` on val.
+
+    L1 logits get the bias added BEFORE argmax; this corrects systematic L1
+    over- or under-confidence on a particular lineage. We search jointly
+    over per-lineage bias values (3-D grid of size ((range/step)+1)^3).
+
+    target_metric ∈ {hierarchical_accuracy, lineage_macro_f1,
+                     subtype_macro_f1, subtype_weighted_f1}.
+
+    Returns: best_bias (3,) numpy array.
+    """
+    candidates = np.arange(search_range[0], search_range[1] + 1e-6, search_step)
+    best_bias = np.zeros(3, dtype=np.float32)
+    best_score = -np.inf
+
+    print(f"  Calibration grid: {len(candidates)}^3 = {len(candidates)**3} combos "
+          f"(target={target_metric})...", flush=True)
+
+    for ai, a in enumerate(candidates):
+        for b in candidates:
+            for c in candidates:
+                bias = np.array([a, b, c], dtype=np.float32)
+                shifted = val_lineage_logits + bias
+                shifted_preds = shifted.argmax(axis=1)
+                lin_acc = (shifted_preds == val_lineage_targets).mean()
+
+                if target_metric == "lineage_macro_f1":
+                    score = f1_score(val_lineage_targets, shifted_preds,
+                                     labels=list(range(3)), average="macro",
+                                     zero_division=0)
+                else:
+                    # Need subtype predictions using shifted L1 → L2 routing
+                    sub_preds = []
+                    for i in range(len(shifted_preds)):
+                        lp = int(shifted_preds[i])
+                        sub_preds.append(int(np.argmax(
+                            val_subtype_logits_ps[i][f"lineage_{lp}"])))
+                    sub_preds = np.array(sub_preds)
+
+                    if target_metric == "hierarchical_accuracy":
+                        # Both lineage AND subtype must be correct
+                        score = float(((shifted_preds == val_lineage_targets)
+                                       & (sub_preds == val_subtype_targets)).mean())
+                    elif target_metric == "subtype_macro_f1":
+                        # For macro F1 we need GLOBAL subtype labels.
+                        offsets = [0]
+                        for lin in cfg.LINEAGES:
+                            offsets.append(offsets[-1] + len(cfg.SUBTYPE_MAP[lin]))
+                        global_t = (np.array(
+                            [offsets[int(val_lineage_targets[i])] + int(val_subtype_targets[i])
+                             for i in range(len(val_lineage_targets))]))
+                        global_p = (np.array(
+                            [offsets[int(shifted_preds[i])] + int(sub_preds[i])
+                             for i in range(len(shifted_preds))]))
+                        n_total_classes = offsets[-1]
+                        score = f1_score(global_t, global_p,
+                                          labels=list(range(n_total_classes)),
+                                          average="macro", zero_division=0)
+                    else:
+                        # subtype_weighted_f1
+                        offsets = [0]
+                        for lin in cfg.LINEAGES:
+                            offsets.append(offsets[-1] + len(cfg.SUBTYPE_MAP[lin]))
+                        global_t = np.array(
+                            [offsets[int(val_lineage_targets[i])] + int(val_subtype_targets[i])
+                             for i in range(len(val_lineage_targets))])
+                        global_p = np.array(
+                            [offsets[int(shifted_preds[i])] + int(sub_preds[i])
+                             for i in range(len(shifted_preds))])
+                        n_total_classes = offsets[-1]
+                        score = f1_score(global_t, global_p,
+                                          labels=list(range(n_total_classes)),
+                                          average="weighted", zero_division=0)
+
+                if score > best_score:
+                    best_score = score
+                    best_bias = bias
+
+        if (ai + 1) % 5 == 0 or ai == len(candidates) - 1:
+            print(f"    swept {ai+1}/{len(candidates)} ai-values, current best score "
+                  f"= {best_score:.4f} at bias {best_bias.tolist()}", flush=True)
+
+    print(f"  Best bias on val: {best_bias.tolist()}  (score={best_score:.4f})",
+          flush=True)
+    return best_bias
+
+
+# =====================================================================
+# Plots
+# =====================================================================
+
+def _plot_per_lineage_subtype_breakdown(lineage_targets, lineage_preds,
+                                         subtype_f1_per_class, subtype_recall_per_class,
+                                         output_dir: Path):
+    """Same layout as pipeline/e2e/run_evaluation.py's plot."""
+    n_lineages = len(cfg.LINEAGES)
+    lin_f1 = f1_score(lineage_targets, lineage_preds,
+                      labels=list(range(n_lineages)), average=None, zero_division=0)
+    lin_acc = recall_score(lineage_targets, lineage_preds,
+                            labels=list(range(n_lineages)), average=None, zero_division=0)
+
+    offsets, running = [], 0
+    for lin in cfg.LINEAGES:
+        offsets.append(running)
+        running += len(cfg.SUBTYPE_MAP[lin])
+
+    bar_w, col_f1, col_acc = 0.35, "#2196F3", "#66BB6A"
+
+    saved = []
+    for lin_idx, lin_name in enumerate(cfg.LINEAGES):
+        subtypes = cfg.SUBTYPE_MAP[lin_name]
+        off = offsets[lin_idx]
+        labels = ["Lineage"] + [s.replace("_", "\n") for s in subtypes]
+        x = np.arange(len(labels), dtype=float)
+
+        f1_vals = [lin_f1[lin_idx]] + [subtype_f1_per_class[off + i] for i in range(len(subtypes))]
+        acc_vals = [lin_acc[lin_idx]] + [subtype_recall_per_class[off + i] for i in range(len(subtypes))]
+
+        fig, ax = plt.subplots(figsize=(max(8, len(labels) * 1.3), 5))
+        b1 = ax.bar(x - bar_w / 2, f1_vals, bar_w, label="F1", color=col_f1, alpha=0.85)
+        b2 = ax.bar(x + bar_w / 2, acc_vals, bar_w, label="Accuracy (Recall)",
+                    color=col_acc, alpha=0.85)
+        for bar in (b1[0], b2[0]):
+            bar.set_edgecolor("#333333")
+            bar.set_linewidth(2.0)
+        for bar, val in list(zip(b1, f1_vals)) + list(zip(b2, acc_vals)):
+            if val >= 0.005:
+                ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.02,
+                        f"{val:.2f}", ha="center", va="bottom", fontsize=8)
+        ax.axvline(x=0.75, color="gray", linestyle="--", alpha=0.5, linewidth=1.2)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=25, ha="right", fontsize=9)
+        ax.set_ylim(0, 1.25)
+        ax.set_ylabel("Score")
+        ax.set_title(
+            f"{lin_name}   |   Lineage F1: {lin_f1[lin_idx]:.3f}   "
+            f"Lineage Accuracy: {lin_acc[lin_idx]:.3f}",
+            fontsize=11, fontweight="bold",
+        )
+        ax.grid(axis="y", alpha=0.3)
+        ax.legend(loc="upper right", fontsize=9)
+        plt.tight_layout()
+        fname = output_dir / f"lineage_subtype_breakdown_{lin_name.lower()}.png"
+        fig.savefig(fname, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        saved.append(fname.name)
+    return saved
+
+
+def _plot_metrics_summary(metrics: dict, output_path: Path, title_suffix: str = ""):
+    colours = ["#2196F3"] * 3 + ["#FF9800"] + ["#4CAF50"] * 3 + ["#E53935"]
+    fig, ax = plt.subplots(figsize=(12, 5))
+    bars = ax.bar(list(metrics.keys()), list(metrics.values()),
+                  color=colours[: len(metrics)], alpha=0.85, width=0.6, edgecolor="white")
+    for bar, val in zip(bars, metrics.values()):
+        ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.015,
+                f"{val:.3f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
+    ax.set_ylim(0, 1.2)
+    ax.set_ylabel("Score")
+    ax.set_title(f"Stagewise Evaluation Metrics Summary{title_suffix}")
+    ax.axhline(y=1.0, color="gray", linestyle="--", alpha=0.3)
+    ax.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+# =====================================================================
+# Main
+# =====================================================================
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Stagewise Step 3: chained L1 → L2 evaluation (mirrors pipeline/e2e/run_evaluation.py output).")
+    p.add_argument("--model-dir", type=str, default="saved_models/stagewise",
+                   help="Directory containing l1_lineage/, l2_immune/, l2_stromal/, l2_tumour/")
+    p.add_argument("--splits-dir", type=str, default="pipeline/stagewise/splits",
+                   help="Directory with train.csv / val.csv / test.csv")
+    p.add_argument("--save-dir", type=str, required=True,
+                   help="Where to write evaluation_summary.txt + plots.")
+    p.add_argument("--split", choices=["val", "test"], default="test")
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--calibrate", action="store_true",
+                   help="Search additive L1 bias on val before scoring (Jianhao's L1 calibration).")
+    p.add_argument("--target", choices=["hierarchical_accuracy", "lineage_macro_f1",
+                                         "subtype_macro_f1", "subtype_weighted_f1"],
+                   default="hierarchical_accuracy",
+                   help="Validation metric used when --calibrate is enabled.")
+    p.add_argument("--bias-search-step", type=float, default=0.1)
+    p.add_argument("--bias-search-range", type=float, default=2.0,
+                   help="Search bias in [-range, +range] per lineage axis.")
+    return p.parse_args()
+
+
+def _load_eval_df(splits_dir: Path, split: str) -> pd.DataFrame:
+    return pd.read_csv(splits_dir / f"{split}.csv")
+
+
+def _df_targets(df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (lineage_target, subtype_target_local) arrays aligned to df rows."""
+    lineage_to_idx = {lin: i for i, lin in enumerate(cfg.LINEAGES)}
+    sub_local = {lin: {s: i for i, s in enumerate(cfg.SUBTYPE_MAP[lin])}
+                 for lin in cfg.LINEAGES}
+
+    lineage_t = np.array([lineage_to_idx[l] for l in df["lineage"]], dtype=np.int64)
+    subtype_t = np.array([sub_local[df.iloc[i]["lineage"]][df.iloc[i]["class_name"]]
+                          for i in range(len(df))], dtype=np.int64)
+    return lineage_t, subtype_t
+
+
+def main():
+    args = parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}", flush=True)
+
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load all 4 stagewise models
+    print(f"\nLoading stagewise models from {args.model_dir}...")
+    l1_model, l1_class_names, l2_models, l2_class_names = _load_all_stagewise(
+        Path(args.model_dir), device)
+    print(f"  L1 classes: {l1_class_names}")
+    for lin, names in l2_class_names.items():
+        print(f"  L2 [{lin}] classes: {names}")
+
+    splits_dir = Path(args.splits_dir)
+
+    # ---- Calibration on val (optional) ----
+    l1_bias = None
+    if args.calibrate:
+        print("\n=== L1 calibration ===", flush=True)
+        df_val = _load_eval_df(splits_dir, "val")
+        val_loader = DataLoader(EvalDataset(df_val), batch_size=args.batch_size,
+                                shuffle=False, num_workers=args.num_workers)
+        val_lineage_t, val_subtype_t = _df_targets(df_val)
+        val_lineage_logits, val_subtype_ps, _ = _run_inference(
+            val_loader, l1_model, l2_models, l2_class_names, device, l1_bias=None)
+        l1_bias = _calibrate_l1_bias(
+            val_lineage_logits, val_subtype_ps, val_lineage_t, val_subtype_t,
+            target_metric=args.target,
+            search_step=args.bias_search_step,
+            search_range=(-args.bias_search_range, args.bias_search_range),
+        )
+
+    # ---- Run on the requested split ----
+    df_eval = _load_eval_df(splits_dir, args.split)
+    eval_loader = DataLoader(EvalDataset(df_eval), batch_size=args.batch_size,
+                             shuffle=False, num_workers=args.num_workers)
+    print(f"\n=== Evaluation on {args.split} split (n={len(df_eval)}) ===", flush=True)
+
+    lineage_targets, subtype_targets = _df_targets(df_eval)
+    lineage_logits, subtype_logits_ps, _ = _run_inference(
+        eval_loader, l1_model, l2_models, l2_class_names, device, l1_bias=l1_bias)
+
+    # ---- Metrics (reusing pipeline.lib.evaluation helpers — same as pipeline/e2e) ----
+    lineage_metrics = compute_lineage_metrics(lineage_logits, lineage_targets)
+    subtype_metrics = compute_subtype_metrics(subtype_logits_ps, lineage_logits,
+                                              lineage_targets, subtype_targets)
+    hierarchical = hierarchical_accuracy_result(lineage_logits, lineage_targets,
+                                                 subtype_logits_ps, subtype_targets)
+    ece = expected_calibration_error(lineage_logits, lineage_targets)
+
+    # ---- Print / save text summary (same field layout as e2e) ----
+    print("\nResults:")
+    print(f"  Lineage macro F1       : {lineage_metrics['macro_f1']:.4f}")
+    print(f"  Lineage balanced acc   : {lineage_metrics['balanced_accuracy']:.4f}")
+    print(f"  Lineage top-2 acc      : {top_k_accuracy(lineage_logits, lineage_targets, k=2):.4f}")
+    print(f"  Subtype macro F1       : {subtype_metrics['macro_f1']:.4f}")
+    print(f"  Hierarchical accuracy  : {hierarchical['hierarchical_accuracy']:.4f}")
+    print(f"  Lineage acc            : {hierarchical['lineage_acc']:.4f}")
+    print(f"  Subtype acc            : {hierarchical['subtype_acc']:.4f}")
+    print(f"  ECE                    : {ece:.4f}")
+
+    # ---- Plots (mirror pipeline/e2e/run_evaluation.py) ----
+    fig = plot_confusion_matrix(lineage_targets, lineage_metrics["predictions"],
+                                 cfg.LINEAGES, title="Lineage confusion matrix (stagewise)")
+    fig.savefig(save_dir / "confusion_lineage.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved {save_dir / 'confusion_lineage.png'}")
+
+    # Per-lineage subtype confusion
+    for lin_idx, lin_name in enumerate(cfg.LINEAGES):
+        sub_classes = cfg.SUBTYPE_MAP[lin_name]
+        n_sub = len(sub_classes)
+        mask = lineage_targets == lin_idx
+        if mask.sum() == 0:
+            continue
+        tgt_local = subtype_targets[mask]
+        prd_local = []
+        for i in np.where(mask)[0]:
+            head = f"lineage_{lin_idx}"
+            prd_local.append(int(np.argmax(subtype_logits_ps[i][head])))
+        prd_local = np.array(prd_local)
+        cm = sk_confusion_matrix(tgt_local, prd_local, labels=list(range(n_sub)))
+        fig, ax = plt.subplots(figsize=(max(5, n_sub * 1.4), max(4, n_sub * 1.2)))
+        im = ax.imshow(cm, cmap=plt.cm.Blues)
+        fig.colorbar(im, ax=ax)
+        ax.set(xticks=np.arange(n_sub), yticks=np.arange(n_sub),
+               xticklabels=sub_classes, yticklabels=sub_classes,
+               ylabel="True", xlabel="Predicted",
+               title=f"{lin_name} subtype confusion (stagewise)")
+        plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+        thresh = cm.max() / 2.0 if cm.max() > 0 else 1
+        for i in range(cm.shape[0]):
+            for j in range(cm.shape[1]):
+                ax.text(j, i, format(cm[i, j], "d"), ha="center", va="center",
+                        color="white" if cm[i, j] > thresh else "black", fontsize=9)
+        plt.tight_layout()
+        fname = save_dir / f"confusion_subtype_{lin_name.lower()}.png"
+        fig.savefig(fname, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        print(f"Saved {fname.name}")
+
+    fig = plot_reliability_diagram(lineage_logits, lineage_targets)
+    fig.savefig(save_dir / "reliability_diagram.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved reliability_diagram.png")
+
+    metrics_summary = {
+        "Lineage\nMacro F1": lineage_metrics["macro_f1"],
+        "Lineage\nBalanced Acc": lineage_metrics["balanced_accuracy"],
+        "Lineage\nTop-2 Acc": lineage_metrics["top2_accuracy"],
+        "Subtype\nMacro F1": subtype_metrics["macro_f1"],
+        "Hierarchical\nAccuracy": hierarchical["hierarchical_accuracy"],
+        "Lineage\nAcc": hierarchical["lineage_acc"],
+        "Subtype\nAcc": hierarchical["subtype_acc"],
+        "ECE": ece,
+    }
+    suffix = " (calibrated)" if args.calibrate else ""
+    _plot_metrics_summary(metrics_summary, save_dir / "metrics_summary.png", suffix)
+    print("Saved metrics_summary.png")
+
+    # Per-lineage subtype F1+Accuracy bars
+    saved = _plot_per_lineage_subtype_breakdown(
+        lineage_targets, lineage_metrics["predictions"],
+        subtype_metrics["f1_per_class"], subtype_metrics["recall_per_class"], save_dir)
+    for s in saved:
+        print(f"Saved {s}")
+
+    # Subtype per-class bar chart
+    n_cls = len(subtype_metrics["f1_per_class"])
+    all_subtypes_flat = [s for lin in cfg.LINEAGES for s in cfg.SUBTYPE_MAP[lin]]
+    cls_names = all_subtypes_flat[:n_cls]
+    x = np.arange(n_cls)
+    w = 0.25
+    fig, ax = plt.subplots(figsize=(max(9, n_cls * 1.4), 5))
+    ax.bar(x - w, subtype_metrics["precision_per_class"], w, label="Precision",
+           color="#42A5F5", alpha=0.85)
+    ax.bar(x, subtype_metrics["recall_per_class"], w, label="Recall",
+           color="#66BB6A", alpha=0.85)
+    ax.bar(x + w, subtype_metrics["f1_per_class"], w, label="F1",
+           color="#FFA726", alpha=0.85)
+    ax.set_xticks(x)
+    ax.set_xticklabels(cls_names, rotation=30, ha="right", fontsize=9)
+    ax.set_ylim(0, 1.2)
+    ax.set_ylabel("Score")
+    ax.set_title("Stagewise — Subtype Per-Class Metrics")
+    ax.legend()
+    ax.grid(axis="y", alpha=0.3)
+    for i, sup in enumerate(subtype_metrics["support_per_class"]):
+        ax.text(i, -0.08, f"n={sup}", ha="center", va="top", fontsize=8, color="gray",
+                transform=ax.get_xaxis_transform())
+    plt.tight_layout()
+    fig.savefig(save_dir / "subtype_per_class.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print("Saved subtype_per_class.png")
+
+    # ---- Lineage-level breakdown (Mac2 → Stromal etc.) ----
+    breakdown_lines = ["", "Lineage-level recall per subtype:"]
+    for lin_idx, lin_name in enumerate(cfg.LINEAGES):
+        sub_classes = cfg.SUBTYPE_MAP[lin_name]
+        for sub_idx, sub_name in enumerate(sub_classes):
+            mask = (lineage_targets == lin_idx) & (subtype_targets == sub_idx)
+            n = int(mask.sum())
+            if n == 0:
+                continue
+            preds_for_these = lineage_metrics["predictions"][mask]
+            dist = [float((preds_for_these == k).sum()) / n for k in range(len(cfg.LINEAGES))]
+            dist_str = ", ".join(f"{cfg.LINEAGES[k]}={dist[k]:.2f}"
+                                  for k in range(len(cfg.LINEAGES)))
+            line = (f"  {lin_name}/{sub_name:<25s} (n={n:>5d}) -> "
+                    f"recall={dist[lin_idx]:.3f}  [{dist_str}]")
+            print(line)
+            breakdown_lines.append(line)
+
+    # ---- Save evaluation_summary.txt (same field layout as pipeline/e2e) ----
+    summary_path = save_dir / "evaluation_summary.txt"
+    with summary_path.open("w", encoding="utf-8") as fp:
+        fp.write(f"Stagewise evaluation ({args.split} split)\n")
+        fp.write(f"model_dir: {args.model_dir}\n")
+        fp.write(f"calibrated: {args.calibrate}")
+        if args.calibrate and l1_bias is not None:
+            fp.write(f"  bias={l1_bias.tolist()}  target={args.target}")
+        fp.write("\n\n")
+
+        fp.write("Lineage metrics:\n")
+        for k, v in lineage_metrics.items():
+            if k not in ("confusion_matrix", "predictions"):
+                fp.write(f"{k}: {v}\n")
+        fp.write("\nSubtype metrics:\n")
+        for k, v in subtype_metrics.items():
+            fp.write(f"{k}: {v}\n")
+        fp.write("\nHierarchical metrics:\n")
+        for k, v in hierarchical.items():
+            fp.write(f"{k}: {v}\n")
+        fp.write(f"\nECE: {ece}\n")
+        for line in breakdown_lines:
+            fp.write(line + "\n")
+    print(f"\nSaved {summary_path}")
+    print(f"\nDone — all files in {save_dir}")
+
+
+if __name__ == "__main__":
+    main()
