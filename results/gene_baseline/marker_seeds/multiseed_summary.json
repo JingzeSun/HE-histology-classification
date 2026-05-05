@@ -1,0 +1,112 @@
+{
+  "variant": "marker",
+  "seeds": [
+    0,
+    1,
+    42,
+    100,
+    2024
+  ],
+  "split": "test",
+  "per_seed": {
+    "0": {
+      "lineage_macro_f1": null,
+      "lineage_balanced_acc": null,
+      "lineage_top2_acc": null,
+      "subtype_macro_f1": null,
+      "hierarchical_acc": null,
+      "lineage_acc": null,
+      "subtype_acc": null,
+      "ece": 0.10099795812432008
+    },
+    "1": {
+      "lineage_macro_f1": null,
+      "lineage_balanced_acc": null,
+      "lineage_top2_acc": null,
+      "subtype_macro_f1": null,
+      "hierarchical_acc": null,
+      "lineage_acc": null,
+      "subtype_acc": null,
+      "ece": 0.10547374804367553
+    },
+    "42": {
+      "lineage_macro_f1": null,
+      "lineage_balanced_acc": null,
+      "lineage_top2_acc": null,
+      "subtype_macro_f1": null,
+      "hierarchical_acc": null,
+      "lineage_acc": null,
+      "subtype_acc": null,
+      "ece": 0.13721000645680195
+    },
+    "100": {
+      "lineage_macro_f1": null,
+      "lineage_balanced_acc": null,
+      "lineage_top2_acc": null,
+      "subtype_macro_f1": null,
+      "hierarchical_acc": null,
+      "lineage_acc": null,
+      "subtype_acc": null,
+      "ece": 0.11155987703270939
+    },
+    "2024": {
+      "lineage_macro_f1": null,
+      "lineage_balanced_acc": null,
+      "lineage_top2_acc": null,
+      "subtype_macro_f1": null,
+      "hierarchical_acc": null,
+      "lineage_acc": null,
+      "subtype_acc": null,
+      "ece": 0.11260614484531287
+    }
+  },
+  "aggregate": {
+    "lineage_macro_f1": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "lineage_balanced_acc": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "lineage_top2_acc": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "subtype_macro_f1": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "hierarchical_acc": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "lineage_acc": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "subtype_acc": {
+      "mean": null,
+      "std": null,
+      "values": []
+    },
+    "ece": {
+      "mean": 0.11356954690056395,
+      "std": 0.014030547459188166,
+      "values": [
+        0.10099795812432008,
+        0.10547374804367553,
+        0.13721000645680195,
+        0.11155987703270939,
+        0.11260614484531287
+      ],
+      "n": 5
+    }
+  }
+}

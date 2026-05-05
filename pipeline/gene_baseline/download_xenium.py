@@ -1,113 +1,78 @@
-"""Selective streaming download of the Xenium Output Bundle.
-
-A full Xenium output bundle is ~50 GB but we only need:
-  * cell_feature_matrix.h5  (the cell × gene HDF5 matrix, ~100 MB)
-  * cells.csv.gz            (per-cell summary: cell_id + (x, y) + counts)
-  * gene_panel.json         (gene name list)
-
-Total selective download: ~150-300 MB instead of 50 GB.
-
-Uses remotezip (which exploits HTTP range requests on the 10x S3 bucket)
-to fetch only the bytes we need.
+"""Selective streaming download of a Xenium Output Bundle.
 
 Usage:
     pip install remotezip h5py
-    # 1. Edit ZIP_URL below to the "Xenium Output Bundle (full)" URL from
-    #    the 10x Genomics dataset page — right-click "Copy link address"
-    # 2. Run:
-    python pipeline/gene_baseline/download_xenium.py
+    python -m pipeline.gene_baseline.download_xenium --url <ZIP_URL> --out <OUT_DIR>
 
-Outputs land in Data/xenium_rep1/.
+Both --url and --out are required. No defaults, no hardcoded paths.
 """
-from pathlib import Path
+from __future__ import annotations
+import argparse
 import sys
+from pathlib import Path
 
-# ============================================================
-# EDIT THIS — the .zip URL for the Xenium Output Bundle (full)
-# Get it by right-clicking the "Xenium Output Bundle (full)" link
-# on the dataset page and choosing "Copy link address".
-# ============================================================
-ZIP_URL = "https://s3-us-west-2.amazonaws.com/10x.files/samples/xenium/1.0.2/Xenium_V1_FFPE_Human_Breast_IDC_Big_1/Xenium_V1_FFPE_Human_Breast_IDC_Big_1_outs.zip"
-
-# Where to save the extracted small files.
-OUT = Path("Data/xenium_rep1")
-
-# Files we MUST extract.
-NEEDED = [
-    "cell_feature_matrix.h5",
-    "cells.csv.gz",
-    "gene_panel.json",
-]
-
-# Files that are nice to have (MEX format alternative + parquet).
-# If they're not in the ZIP, we silently skip them.
+NEEDED = ["cell_feature_matrix.h5", "cells.csv.gz", "gene_panel.json"]
 OPTIONAL = [
+    "cells.parquet",
     "cell_feature_matrix/barcodes.tsv.gz",
     "cell_feature_matrix/features.tsv.gz",
     "cell_feature_matrix/matrix.mtx.gz",
-    "cells.parquet",
     "experiment.xenium",
 ]
 
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--url", required=True, help="ZIP URL of the Xenium Output Bundle.")
+    p.add_argument("--out", required=True, help="Output directory.")
+    return p.parse_args()
+
+def _flatten(extracted: Path, out_root: Path, basename: str):
+    target = out_root / basename
+    if extracted.resolve() == target.resolve() or not extracted.exists():
+        return
+    extracted.rename(target)
+    p = extracted.parent
+    while p != out_root and p.exists():
+        try: p.rmdir()
+        except OSError: break
+        p = p.parent
 
 def main():
+    args = parse_args()
     try:
         from remotezip import RemoteZip
     except ImportError:
         print("Install remotezip first: pip install remotezip h5py", file=sys.stderr)
         sys.exit(1)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    print(f"Streaming from {ZIP_URL}")
-    print(f"Saving to {OUT.resolve()}")
-    print()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    print(f"Streaming from {args.url}")
+    print(f"Saving to     {out.resolve()}")
 
-    with RemoteZip(ZIP_URL) as rz:
-        all_names = rz.namelist()
-        print(f"ZIP contains {len(all_names)} entries")
-
-        def fuzzy_match(target: str):
-            return [n for n in all_names if n.endswith(target)]
-
-        # NEEDED files
+    with RemoteZip(args.url) as rz:
+        names = rz.namelist()
+        print(f"ZIP has {len(names)} entries")
+        def match(t): return [n for n in names if n.endswith(t)]
         for f in NEEDED:
-            matches = fuzzy_match(f)
-            if not matches:
-                print(f"  ✗ MISSING: {f}")
-                continue
-            path_in_zip = matches[0]
-            print(f"  ✓ {f} (zip path: {path_in_zip})")
-            rz.extract(path_in_zip, path=str(OUT))
-            # Flatten: move from sub-path to OUT root if needed
-            extracted = OUT / path_in_zip
-            target = OUT / Path(f).name
-            if extracted.resolve() != target.resolve() and extracted.exists():
-                extracted.rename(target)
-                # try to clean up any empty parent directories
-                parent = extracted.parent
-                while parent != OUT and parent.exists():
-                    try:
-                        parent.rmdir()
-                        parent = parent.parent
-                    except OSError:
-                        break
-
-        print()
-        print("Optional files:")
+            m = match(f)
+            if not m: print(f"  MISSING: {f}"); continue
+            rz.extract(m[0], path=str(out))
+            _flatten(out / m[0], out, Path(f).name)
+            print(f"  ok  {f}")
         for f in OPTIONAL:
-            matches = fuzzy_match(f)
-            if not matches:
-                print(f"  - skipped {f} (not present)")
-                continue
-            rz.extract(matches[0], path=str(OUT))
-            print(f"  ✓ {f}")
+            m = match(f)
+            if m:
+                rz.extract(m[0], path=str(out))
+                print(f"  ok  {f}")
+            else:
+                print(f"  -   skipped {f}")
 
-    print(f"\nDone. Files in {OUT}:")
-    for p in sorted(OUT.rglob("*")):
+    print(f"\nFiles in {out}:")
+    for p in sorted(out.rglob("*")):
         if p.is_file():
-            size_mb = p.stat().st_size / (1024 * 1024)
-            print(f"  {p.relative_to(OUT)}  ({size_mb:.1f} MB)")
-
+            print(f"  {p.relative_to(out)}  ({p.stat().st_size/1024/1024:.1f} MB)")
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,39 @@
+========================================================================
+Cross-pipeline split leakage report
+========================================================================
+
+Sizes:
+  stagewise: train=113,228  val=23,721  test=20,122  total=157,071
+  flat/e2e:  train=113,228  val=23,721  test=20,122  total=157,071
+
+Stagewise total - flat/e2e total = +0
+  (positive => Data/ was larger when stagewise was trained, or vice-versa)
+
+=== Apples-to-apples test set ===
+(How many test cells are *the same cell* on both sides?)
+  stagewise.test  vs  flat_e2e.test:  20,122 cells (100.0% of stagewise.test, 100.0% of flat_e2e.test)
+
+=== LEAKAGE: stagewise checkpoint sees flat/e2e test cells? ===
+(Non-zero numbers below mean evaluating stagewise on flat/e2e test would be unfair.)
+  flat_e2e.test  vs  stagewise.train:       0 cells (  0.0% of flat_e2e.test,   0.0% of stagewise.train)
+  flat_e2e.test  vs  stagewise.val:       0 cells (  0.0% of flat_e2e.test,   0.0% of stagewise.val)
+
+=== LEAKAGE: flat/e2e checkpoints see stagewise test cells? ===
+(Non-zero numbers below mean evaluating flat/e2e on stagewise test would be unfair.)
+  stagewise.test  vs  flat_e2e.train:       0 cells (  0.0% of stagewise.test,   0.0% of flat_e2e.train)
+  stagewise.test  vs  flat_e2e.val:       0 cells (  0.0% of stagewise.test,   0.0% of flat_e2e.val)
+
+=== Per-split overlaps (sanity) ===
+  stagewise.train  vs  flat_e2e.train: 113,228 cells (100.0% of stagewise.train, 100.0% of flat_e2e.train)
+  stagewise.val  vs  flat_e2e.val:  23,721 cells (100.0% of stagewise.val, 100.0% of flat_e2e.val)
+
+=== Cells assigned to *different* splits across pipelines ===
+  total: 0
+
+=== Label disagreements (same cell, different class_name) ===
+  total relabelled cells: 0
+
+=== Recommendation ===
+  No leakage in either direction. You can cross-evaluate
+  stagewise on flat/e2e test (and reverse) WITHOUT retraining.
+  Use the apples-to-apples intersection as the headline test set.
