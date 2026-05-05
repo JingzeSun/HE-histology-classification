@@ -1,8 +1,11 @@
-"""Gene-baseline training entry point.
+"""Gene-baseline training entry point (Plan B — Janesick Fig 4b-d).
 
-Trains a small MLP on Xenium gene counts to predict the 13-class cell
-label, using the SAME spatial split as flat / e2e / stagewise so the
-gene-vs-H&E comparison is rigorous (see XENIUM_PAIRING_FINDINGS.md).
+Trains a small MLP on the gene-expression columns of Janesick et al.
+2023 supplementary table `Fig. 4b-d` to predict the 13-class cell
+label. Uses the same spatial-tile split *protocol* as flat / e2e /
+stagewise (same fractions, seed, tile size), but applied to Fig 4b-d's
+own (x_centroid, y_centroid) — see pipeline/gene_baseline/dataset.py
+for why we cannot share byte-identical cells with the H&E pipelines.
 
 Usage:
     # Headline experiment — 12-gene IHC-like marker subset
@@ -11,8 +14,7 @@ Usage:
         --epochs 30 --batch-size 256 --lr 1e-3 \\
         --output-dir saved_models/gene_baseline/marker
 
-    # Sanity bound — full 300-gene panel
-    # (labels were derived from these counts so accuracy will be near-trivial)
+    # Sanity bound — all 33 Fig 4b-d genes
     python -m pipeline.gene_baseline.run_train \\
         --variant full \\
         --epochs 30 --batch-size 256 --lr 1e-3 \\
@@ -120,7 +122,7 @@ def parse_args() -> argparse.Namespace:
         description="Train a gene-only baseline classifier (full panel or 12-marker subset).")
     p.add_argument("--variant", choices=["marker", "full"], default="marker",
                    help="'marker' = 12 IHC-like genes (headline); "
-                        "'full' = 300-gene panel (sanity upper bound).")
+                        "'full' = all 33 Fig 4b-d genes (sanity upper bound).")
     p.add_argument("--data-root", type=str, default=None,
                    help="Path to Data/. Defaults to pipeline.lib.config.DATA_ROOT")
     p.add_argument("--xenium-dir", type=str, default=None,

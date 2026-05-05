@@ -344,7 +344,7 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             "task": task_name,
             "num_classes": num_classes,
             "class_names": class_names,
-            "backbone": "resnet",
+            "backbone": "vit",
             "architecture": "stagewise",
             "history": history,
         }, task_dir / "last_checkpoint.pt")
@@ -359,7 +359,7 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
                 "task": task_name,
                 "num_classes": num_classes,
                 "class_names": class_names,
-                "backbone": "resnet",
+                "backbone": "vit",
                 "architecture": "stagewise",
                 "history": history,
                 "best_macro_f1": best_f1,
