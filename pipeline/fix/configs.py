@@ -64,26 +64,29 @@ FIX_CONFIGS = {
     },
     "t_cells": {
         # Net -94 on stagewise test (T_Cells F1 dropped 7.37pp); was already
-        # net-negative on flat/e2e in the prior verification round.
+        # net-negative on flat/e2e CE in the prior verification round.
+        # TEMP enabled for e2e: re-test focal version against e2e v4. Revert
+        # to [] (or just "stagewise" if focal helps stagewise) once verified.
         "trigger": "T_Cells",
         "fix_classes": ["T_Cells", "Stromal", "Macrophages_1", "B_Cells", "Endothelial"],
-        "enabled_for": [],
+        "enabled_for": ["e2e"],
     },
     "dcis_2": {
-        # Net +383 on stagewise test (DCIS_2 F1 +10.48pp). Stagewise-only —
-        # DCIS_2 main F1 on stagewise is materially weaker (0.59) than on
-        # flat / e2e (0.71 / 0.70), so the same fix that was net-negative on
-        # flat / e2e is strongly net-positive here.
+        # Net +383 on stagewise test (DCIS_2 F1 +10.48pp). Stagewise main DCIS_2
+        # F1 = 0.59 (weaker than flat 0.71 / e2e 0.70), giving cascade large
+        # rescue room. e2e v4 DCIS_2 main F1 = 0.70 — was net-negative on
+        # e2e CE, but precision = 0.627 still leaves 37% mispredictions to
+        # potentially rescue. TEMP enabled for e2e: re-test focal version.
         "trigger": "DCIS_2",
         "fix_classes": ["DCIS_2", "Invasive_Tumor", "Myoepi_ACTA2+", "DCIS_1"],
-        "enabled_for": ["stagewise"],
+        "enabled_for": ["stagewise", "e2e"],
     },
     "dcis_1": {
-        # Net -55 on stagewise test (small but still net-negative); already
-        # net-negative on flat/e2e.
+        # Net -55 on stagewise test (small but still net-negative); was
+        # net-negative on flat/e2e CE. TEMP enabled for e2e to re-test focal.
         "trigger": "DCIS_1",
         "fix_classes": ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
-        "enabled_for": [],
+        "enabled_for": ["e2e"],
     },
     "myoepi_acta2": {
         "trigger": "Myoepi_ACTA2+",
