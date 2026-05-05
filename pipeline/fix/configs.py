@@ -17,7 +17,11 @@ set of fix models works for both.
 
 FIX_CONFIGS = {
     "invasive_tumor": {
-        "trigger": "Invasive_Tumor",
+        # Plan A: this fix discriminates among {InvT, Prolif, Stromal} — the same
+        # training data covers BOTH "main says InvT" and "main says Prolif" cases
+        # (when main says Prolif on flat v2, GT is InvT 68% / Prolif 12% / Stromal 9%
+        # — directly inside fix_invasive_tumor's training distribution).
+        "trigger": ["Invasive_Tumor", "Prolif_Invasive_Tumor"],
         "fix_classes": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "Stromal"],
     },
     "t_cells": {
@@ -51,9 +55,18 @@ def get_config(fix_name: str) -> dict:
     return FIX_CONFIGS[fix_name]
 
 
+def get_triggers(fix_name: str) -> list[str]:
+    """Return the list of main-prediction class names that activate this fix model."""
+    trig = get_config(fix_name)["trigger"]
+    return [trig] if isinstance(trig, str) else list(trig)
+
+
 def trigger_to_fix_name(predicted_class: str) -> str | None:
     """Reverse lookup: given a main e2e prediction, return the fix-name to use (if any)."""
     for fix_name, info in FIX_CONFIGS.items():
-        if info["trigger"] == predicted_class:
+        triggers = info["trigger"]
+        if isinstance(triggers, str):
+            triggers = [triggers]
+        if predicted_class in triggers:
             return fix_name
     return None

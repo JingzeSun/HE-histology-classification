@@ -196,12 +196,228 @@ on this dataset.*
 
 ---
 
+## Test Set Numbers (Final, Unbiased — for the Report)
+
+The val-set numbers above were used for model selection. The test set
+(n = 20,142, never seen during checkpoint selection) was evaluated **once**
+on each candidate after deployment was decided. These are the headline
+numbers for the thesis.
+
+### Aggregate Metrics (test)
+
+| Metric | flat v2 (test) | e2e v3 (test) | Δ | Winner |
+|---|---:|---:|---:|---|
+| Accuracy / hier_acc | 0.5427 | **0.5429** | -0.02 pp | tied |
+| **Subtype macro F1** | **0.3357** | 0.3110 | **+2.47 pp** | **flat** |
+| Lineage macro F1 | 0.6552 | **0.6861** | -3.09 pp | e2e |
+| Lineage accuracy | 0.7211 | **0.7378** | -1.67 pp | e2e |
+| Subtype accuracy | 0.5427 | 0.5832 | — (different denominators) | — |
+| ECE (flat only) | 0.0642 | (not reported) | — | — |
+
+**The pattern from val is fully preserved on test**: flat wins on subtype
+macro F1, e2e wins on lineage routing, accuracy is essentially tied. The
+test result strengthens rather than weakens the val-derived claim.
+
+### Per-Class F1 (test)
+
+| Class | flat v2 | e2e v3 | Δ | Winner |
+|---|---:|---:|---:|---|
+| Invasive_Tumor | **0.7117** | 0.6758 | +3.59 pp | flat |
+| Prolif_Invasive_Tumor | 0.1310 | **0.1579** | -2.69 pp | e2e |
+| DCIS_1 | **0.6368** | 0.6163 | +2.05 pp | flat |
+| DCIS_2 | **0.7066** | 0.7040 | +0.26 pp | flat (tied) |
+| T_Cells | 0.3574 | **0.4340** | **-7.66 pp** | e2e |
+| B_Cells | **0.1014** | 0.0564 | +4.50 pp | flat |
+| Macrophages_1 | **0.0879** | 0.0449 | +4.30 pp | flat |
+| Macrophages_2 | **0.0785** | 0.0154 | +6.31 pp | flat |
+| Endothelial | **0.1983** | 0.0888 | **+10.95 pp** | flat |
+| Myoepi_ACTA2+ | 0.3215 | **0.3383** | -1.68 pp | e2e |
+| Myoepi_KRT15+ | **0.2845** | 0.1818 | **+10.27 pp** | flat |
+| Perivascular-Like | **0.0946** | 0.0667 | +2.79 pp | flat |
+| Stromal | 0.6537 | **0.6622** | -0.85 pp | e2e |
+
+**Class-level scoreboard (test): flat 9, e2e 4** (was flat 8, e2e 4,
+tied 1 on val). The class-level direction of every comparison either
+held or moved further in flat's direction.
+
+### Val → Test Stability
+
+| | flat v2 val | flat v2 test | Δ | e2e v3 val | e2e v3 test | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Accuracy / hier_acc | 0.5317 | 0.5427 | **+1.10** | 0.5424 | 0.5429 | +0.05 |
+| Subtype macro F1 | 0.3497 | 0.3357 | -1.40 | 0.3299 | 0.3110 | -1.89 |
+| Lineage macro F1 | 0.6946 | 0.6552 | **-3.94** | 0.7151 | 0.6861 | -2.90 |
+| Lineage accuracy | 0.7271 | 0.7211 | -0.60 | 0.7369 | 0.7378 | +0.09 |
+| ECE (flat) | 0.0409 | 0.0642 | +2.33 | — | — | — |
+
+Two observations:
+
+1. **flat v2 accuracy actually rises +1.1 pp on test** — there is no
+   val-selection bias on accuracy. e2e v3 hier_acc is essentially
+   unchanged (+0.05 pp). Both models are reporting honest numbers.
+2. **flat v2 lineage macro F1 drops 1 pp more than e2e** on test
+   (-3.94 vs -2.90 pp). The flat track has slightly less stable lineage
+   routing across the val/test split, consistent with the absence of an
+   explicit lineage head. It's a small effect (well within the val→test
+   variation expected from a 15 % spatial test split) but should be
+   acknowledged in the report.
+
+### Updated Thesis Claim (flat v2 vs e2e v3)
+
+> Under the 13-class label schema, the flat ViT classifier with
+> inverse-sqrt class weighting and label smoothing **matches the
+> hierarchical end-to-end model on accuracy (0.5427 vs 0.5429,
+> n = 20,142 test cells)**, **outperforms it on subtype macro F1 by
+> 2.47 pp**, and wins on **9 of 13 individual subtypes** (including
+> 4 of 5 hard minorities: B_Cells, Mac1, Mac2, Myoepi_KRT15+). The
+> hierarchical model retains its advantage on lineage routing (lineage
+> macro F1 +3.09 pp) and on three abundant or routing-sensitive classes
+> (T_Cells, Stromal, Prolif_Invasive_Tumor).
+
+This is the final unbiased comparison for v3. Both numbers are from the
+held-out test split that was never used during model selection.
+
+---
+
+## Three-Way Test Comparison (flat v2 vs e2e v3 vs e2e v4)
+
+E2E v4 adds **spatial neighbour features (5-dim) + auxiliary
+Immune-vs-Stromal head**. It is the e2e deployment candidate. Test
+results are now in.
+
+### Aggregate Metrics (test)
+
+| Metric | flat v2 | e2e v3 | **e2e v4** | Best |
+|---|---:|---:|---:|---|
+| **Hier_acc / accuracy** | 0.5427 | 0.5429 | **0.5760** | **v4 (+3.3 pp)** |
+| Subtype macro F1 | **0.3357** | 0.3110 | 0.3282 | flat |
+| Lineage macro F1 | 0.6552 | 0.6861 | **0.6914** | v4 |
+| Lineage accuracy | 0.7211 | 0.7378 | **0.7413** | v4 |
+| Subtype accuracy | 0.5427 | 0.5832 | **0.6173** | v4 |
+| Top-2 lineage acc | — | 0.9356 | **0.9369** | v4 |
+
+**v4 dominates on aggregate metrics** (5 of 6 wins). The aux head +
+spatial features add real value on top of v3's defer baseline:
+- hier_acc +3.3 pp over v3 → matches the val gain (val v4 was 0.5560)
+- All lineage metrics improve over v3
+- Subtype accuracy +3.4 pp vs v3 (within-head accuracy of subtype heads)
+
+The only place v4 *doesn't* lead: **subtype macro F1**, where flat still
+wins by 0.75 pp (flat 0.336 vs v4 0.328). But v4 closes the gap from
+2.47 pp (v3) to 0.75 pp.
+
+### Per-Class F1 (test, three-way)
+
+| Class | flat v2 | e2e v3 | e2e v4 | Best |
+|---|---:|---:|---:|---|
+| Invasive_Tumor | 0.7117 | 0.6758 | **0.7586** | v4 |
+| Prolif_Invasive_Tumor | 0.1310 | **0.1579** | 0.0600 | v3 (v4 collapses) |
+| DCIS_1 | **0.6368** | 0.6163 | 0.6191 | flat |
+| DCIS_2 | **0.7066** | 0.7040 | 0.7029 | flat (3-way tie) |
+| T_Cells | 0.3574 | 0.4340 | **0.4490** | v4 |
+| B_Cells | 0.1014 | 0.0564 | **0.1684** | v4 |
+| Macrophages_1 | **0.0879** | 0.0449 | 0.0757 | flat |
+| Macrophages_2 | **0.0785** | 0.0154 | 0.0506 | flat |
+| **Endothelial** | **0.1983** | 0.0888 | 0.0650 | **flat** (v4 worse than v3 ⚠️) |
+| Myoepi_ACTA2+ | 0.3215 | **0.3383** | 0.3199 | v3 |
+| Myoepi_KRT15+ | 0.2845 | 0.1818 | **0.2946** | v4 |
+| Perivascular-Like | **0.0946** | 0.0667 | 0.0325 | flat |
+| Stromal | 0.6537 | 0.6622 | **0.6708** | v4 |
+
+**Three-way scoreboard: flat 6, v4 5, v3 2.**
+
+### Where Each Architecture Wins
+
+**flat v2 (6 wins)**: DCIS_1, DCIS_2, Mac1, Mac2, Endothelial, Periv
+- Pattern: hard minorities + DCIS classes — the cells that get squeezed
+  in e2e's lineage routing or aux-head pull regardless of spatial
+  features
+
+**e2e v4 (5 wins)**: InvT, T_Cells, B_Cells, Myoepi_KRT15+, Stromal
+- Pattern: abundant classes that benefit from spatial context (InvT,
+  T_Cells, Stromal) + two minorities the aux head specifically helps
+  (B_Cells, Myoepi_KRT15+)
+
+**e2e v3 (2 wins)**: Prolif, Myoepi_ACTA2+
+- Pattern: classes where spatial features actually *hurt* (Prolif's
+  signal is local mitotic figures; Myoepi_ACTA2+'s morphology is
+  intra-cellular). v4 regresses on both vs v3.
+
+### v4's Specific Failure Mode: Endothelial
+
+v4 hier_acc gain (+3.3 pp over v3) comes with an **Endothelial collapse**:
+
+| | val | test |
+|---|---:|---:|
+| Endothelial F1 in v3 | 0.1007 | 0.0888 |
+| Endothelial F1 in v4 | 0.0597 | 0.0650 |
+| Δ (v4 vs v3 on test) | — | **-2.4 pp** |
+
+This was predicted in the e2e plan's Step 3-4 notes: `--immune-weight 1.3
++ aux Imm-Str head` together pull borderline Stromal into Immune;
+Endothelial sits exactly on that border. v4's aux head training pulled
+Endothelial's lineage_recall from 0.667 (v3) to 0.630 (v4) on test.
+
+**Practical implication**: deploying v4 alone surrenders Endothelial.
+The fix-cascade is the right answer — Endothelial is one of the proposed
+flat-specific fix triggers.
+
+### Val → Test Stability (three-way)
+
+| Model | val hier_acc | test hier_acc | Δ |
+|---|---:|---:|---:|
+| flat v2 | 0.5317 | 0.5427 | **+1.10 pp ↑** |
+| e2e v3 | 0.5424 | 0.5429 | +0.05 pp |
+| e2e v4 | 0.5560 | 0.5760 | **+2.00 pp ↑** |
+
+All three models *gain* on test relative to val, with v4 gaining the
+most (+2.0 pp). This is unusual — typically val numbers are inflated by
+selection. Possible explanations:
+- The 15 % spatial test split happens to land on tiles whose feature
+  distribution favours all three models
+- Selection on val was conservative (best_checkpoint ≠ overfit epoch)
+- v4's spatial-feature inputs compute the same way on val and test
+  tiles — there is no train/val/test feature drift
+
+Whatever the cause, the test numbers are honest reportable estimates.
+
+### Final Three-Way Thesis Claim
+
+> Across n = 20,142 held-out test cells:
+>
+> - **e2e v4 (spatial + aux head)** is the strongest overall, winning on
+>   hier_acc (0.5760), all lineage metrics, and 5 of 13 individual
+>   subtypes including the four largest classes (InvT, T_Cells,
+>   Stromal, Myoepi_KRT15+).
+> - **flat v2 (weighted CE + label smoothing)** still wins on subtype
+>   macro F1 (0.3357 vs v4's 0.3282) and on 6 of 13 subtypes — primarily
+>   the hard minorities (Mac1, Mac2, Periv, Endothelial) and the DCIS
+>   classes — confirming that hierarchical engineering levers do not
+>   uniformly improve minority recall.
+> - **e2e v3 (defer only, no aux/spatial)** wins only on Prolif and
+>   Myoepi_ACTA2+ — but those are exactly the two classes v4 *regresses*
+>   on, suggesting v3 has residual value as a fallback when v4's spatial
+>   inputs hurt rather than help. v3 is otherwise dominated by both v4
+>   (aggregate) and flat (minorities).
+>
+> **Deployment recommendation**: e2e v4 + targeted fix-model cascade.
+> The cascade specifically rescues Endothelial / Mac1 / Mac2 / Periv —
+> the classes flat does well on but v4 regresses on. Flat v2 is reported
+> alongside as the simpler baseline that sets a hard floor on minority
+> recall.
+
+---
+
 ## File References
 
 | Source | Path |
 |---|---|
-| flat v2 metrics | `results/flat/vit_b128_v2_weights/evaluation_summary.txt` |
-| e2e v3 metrics | `results/e2e/vit_b128_v3_defer/evaluation_summary.txt` |
+| flat v2 val metrics | `results/flat/vit_b128_v2_weights/evaluation_summary.txt` |
+| flat v2 **test** metrics | `results/flat/vit_b128_v2_test/evaluation_summary.txt` |
+| e2e v3 val metrics | `results/e2e/vit_b128_v3_defer/evaluation_summary.txt` |
+| e2e v3 **test** metrics | `results/e2e/vit_b128_v3_test/evaluation_summary.txt` |
+| e2e v4 val metrics | `results/e2e/vit_b128_v4_aux/evaluation_summary.txt` |
+| e2e v4 **test** metrics | `results/e2e/vit_b128_v4_test/evaluation_summary.txt` |
 | flat experiment plan | `results/flat/FLAT_PLAN_13CLS.md` |
 | e2e experiment plan | `results/e2e/E2E_PLAN_13CLS.md` |
-| Per-prediction error analyses (drove the fix-model design) | `results/e2e/{vit_b128_v3_defer,vit_b128_v4_aux}/error_analysis.txt` |
+| Per-prediction error analyses (drove the fix-model design) | `results/e2e/{vit_b128_v3_defer,vit_b128_v4_aux}/error_analysis.txt` and `results/flat/vit_b128_v2_weights/error_analysis.txt` |

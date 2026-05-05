@@ -291,8 +291,19 @@ class CellTypePredictor:
             self._load_fix_models()
 
     def _load_fix_models(self):
-        """Scan fix_dir for saved_models/fix/<name>_<backbone>/best_checkpoint.pt files."""
+        """Scan fix_dir for saved_models/fix/<name>_<backbone>/best_checkpoint.pt files.
+
+        Plan A multi-trigger support: configs.py is the source of truth for which
+        main-prediction classes route to which fix model. A single trained fix
+        checkpoint can serve multiple triggers (e.g. fix_invasive_tumor handles
+        both "Invasive_Tumor" and "Prolif_Invasive_Tumor" main predictions).
+        """
         from pipeline.fix.model import create_fix_model
+        try:
+            from pipeline.fix.configs import FIX_CONFIGS
+        except ImportError:
+            FIX_CONFIGS = {}
+
         if not self.fix_dir.exists():
             print(f"WARNING: fix_dir {self.fix_dir} does not exist — no cascade.",
                   file=sys.stderr)
@@ -305,27 +316,43 @@ class CellTypePredictor:
                 continue
             payload = torch.load(ckpt, map_location=self.device)
             # Saved checkpoint has metadata: fix_name, fix_classes, trigger, backbone, head.
-            trigger = payload.get("trigger")
+            primary_trigger = payload.get("trigger")
             fix_classes = payload.get("fix_classes")
             backbone = payload.get("backbone", "vit")
             head = payload.get("head", "linear")
-            if trigger is None or not fix_classes:
+            fix_name = payload.get("fix_name", sub.name)
+            if primary_trigger is None or not fix_classes:
                 print(f"WARNING: {ckpt} is missing trigger/fix_classes metadata — skipping.",
                       file=sys.stderr)
                 continue
+
+            # Source-of-truth lookup: configs.py may register additional triggers
+            # for this fix beyond the one stored in the checkpoint. Falls back to
+            # the checkpoint's primary trigger if configs entry is missing.
+            cfg_entry = FIX_CONFIGS.get(fix_name, {})
+            cfg_trigger = cfg_entry.get("trigger", primary_trigger)
+            triggers = [cfg_trigger] if isinstance(cfg_trigger, str) else list(cfg_trigger)
+            if primary_trigger not in triggers:
+                triggers.insert(0, primary_trigger)
+
             fix_model = create_fix_model(
                 backbone, num_classes=len(fix_classes), mlp_head=(head == "mlp"),
             ).to(self.device)
             fix_model.load_state_dict(payload["model_state"])
             fix_model.eval()
-            self._fix_models[trigger] = {
+            bundle = {
                 "model": fix_model,
                 "class_names": fix_classes,
-                "fix_name": payload.get("fix_name", sub.name),
+                "fix_name": fix_name,
                 "weights": ckpt,
+                "triggers": triggers,
             }
-            print(f"Loaded fix model '{payload.get('fix_name', sub.name)}' "
-                  f"(trigger='{trigger}') from {ckpt}", file=sys.stderr)
+            for t in triggers:
+                self._fix_models[t] = bundle
+            extra = f" (+{len(triggers)-1} aliased trigger{'s' if len(triggers) > 2 else ''})" \
+                if len(triggers) > 1 else ""
+            print(f"Loaded fix model '{fix_name}' triggers={triggers}{extra} from {ckpt}",
+                  file=sys.stderr)
 
     # ----------------------------- public API -----------------------------
 
