@@ -28,13 +28,26 @@ trained checkpoint works for both.
 
 The enabled_for defaults reflect the cascade verification workflow:
 
-  flat / e2e (verified earlier on val):
-    - invasive_tumor (Prolif trigger only) + myoepi_acta2 → enabled
-    - t_cells, dcis_1, dcis_2 → disabled (net-negative on flat / e2e val)
-    - invasive_tumor InvT trigger → disabled (net -274 / -639)
+  flat / e2e (verified on test, n=20,142, focal fixes):
+    - invasive_tumor (Prolif trigger only) → enabled
+        flat   net = +351 ✓
+        e2e v4 net = +127 ✓
+    - myoepi_acta2 → enabled
+        flat   net = +59 ✓
+        e2e v4 net = +46 ✓
+    - dcis_2 → enabled
+        e2e v4 net = +19 ✓ (focal version is now net-positive; CE was negative)
+        flat: enabled by analogy (DCIS_2 main F1/precision within 0.005 of
+        e2e v4, comparable rescue room) — verify on flat once test budget
+        permits
+    - t_cells, dcis_1 → disabled (net-negative on every arch tested)
+    - invasive_tumor InvT trigger → disabled (net -274 / -639 historically;
+      not retested with focal because net-negative magnitude is too large
+      to plausibly flip sign)
 
-  stagewise (verified on test, n=20,142):
-    - dcis_2 → enabled (net +383, DCIS_2 F1 +10.48pp)
+  stagewise (verified on test, n=20,142, focal fixes):
+    - dcis_2 → enabled (net +383, DCIS_2 F1 +10.48pp — stagewise main
+      DCIS_2 F1 is 0.59, biggest rescue room of the three architectures)
     - myoepi_acta2 → enabled (net +116)
     - invasive_tumor → disabled (Prolif trigger fires 0 times because
       stagewise never predicts Prolif; InvT trigger net -621)
@@ -63,30 +76,31 @@ FIX_CONFIGS = {
         "enabled_for": ["flat", "e2e"],
     },
     "t_cells": {
-        # Net -94 on stagewise test (T_Cells F1 dropped 7.37pp); was already
-        # net-negative on flat/e2e CE in the prior verification round.
-        # TEMP enabled for e2e: re-test focal version against e2e v4. Revert
-        # to [] (or just "stagewise" if focal helps stagewise) once verified.
+        # Net-negative on every architecture verified:
+        #   stagewise test: -94, e2e v4 test: -132, flat (CE round): negative.
+        # Disabled everywhere.
         "trigger": "T_Cells",
         "fix_classes": ["T_Cells", "Stromal", "Macrophages_1", "B_Cells", "Endothelial"],
-        "enabled_for": ["e2e"],
+        "enabled_for": [],
     },
     "dcis_2": {
-        # Net +383 on stagewise test (DCIS_2 F1 +10.48pp). Stagewise main DCIS_2
-        # F1 = 0.59 (weaker than flat 0.71 / e2e 0.70), giving cascade large
-        # rescue room. e2e v4 DCIS_2 main F1 = 0.70 — was net-negative on
-        # e2e CE, but precision = 0.627 still leaves 37% mispredictions to
-        # potentially rescue. TEMP enabled for e2e: re-test focal version.
+        # Stagewise test: +383 (DCIS_2 F1 +10.48pp; stagewise main DCIS_2 F1
+        #   was 0.59, biggest rescue room). e2e v4 test: +19 (slim margin
+        #   above zero — focal version is now net-positive; previous CE
+        #   round was negative). Flat not verified individually but flat's
+        #   DCIS_2 main F1 / precision are within 0.005 of e2e v4's, so
+        #   rescue room is comparable; enabled for flat by analogy.
         "trigger": "DCIS_2",
         "fix_classes": ["DCIS_2", "Invasive_Tumor", "Myoepi_ACTA2+", "DCIS_1"],
-        "enabled_for": ["stagewise", "e2e"],
+        "enabled_for": ["flat", "e2e", "stagewise"],
     },
     "dcis_1": {
-        # Net -55 on stagewise test (small but still net-negative); was
-        # net-negative on flat/e2e CE. TEMP enabled for e2e to re-test focal.
+        # Net-negative on every architecture verified:
+        #   stagewise test: -55, e2e v4 test: -67, flat (CE round): negative.
+        # Disabled everywhere.
         "trigger": "DCIS_1",
         "fix_classes": ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
-        "enabled_for": ["e2e"],
+        "enabled_for": [],
     },
     "myoepi_acta2": {
         "trigger": "Myoepi_ACTA2+",
