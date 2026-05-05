@@ -1,0 +1,46 @@
+==============================================================================
+Cascade evaluation  (test split)
+Main weights: saved_models/flat/vit_b128_v2_weights/best_checkpoint.pt
+Fix dir:      saved_models/fix  (6 fix models loaded)
+Total samples: 20142
+==============================================================================
+
+Aggregate metrics:
+  metric                 main-only     cascade         Δ
+  accuracy                  0.5427      0.5296    -1.31pp
+  macro F1                  0.3357      0.3369    +0.12pp
+  weighted F1               0.5279      0.5180    -0.99pp
+
+Per-class F1 (main-only → cascade):
+  class                       support   main F1    cas F1         Δ   main P    cas P   main R    cas R
+  Invasive_Tumor                 4760    0.7117    0.6774    -3.43pp    0.760    0.759    0.669    0.612 ←
+  Prolif_Invasive_Tumor           536    0.1310    0.1603    +2.93pp    0.114    0.129    0.155    0.213 ←
+  DCIS_1                         1889    0.6368    0.6325    -0.43pp    0.556    0.559    0.745    0.728
+  DCIS_2                         1521    0.7066    0.7062    -0.04pp    0.624    0.635    0.815    0.795
+  T_Cells                        1469    0.3574    0.3210    -3.63pp    0.421    0.473    0.310    0.243 ←
+  B_Cells                         562    0.1014    0.1385    +3.71pp    0.138    0.156    0.080    0.125 ←
+  Macrophages_1                  1174    0.0879    0.0995    +1.16pp    0.137    0.134    0.065    0.079 ←
+  Macrophages_2                   215    0.0785    0.0785    +0.00pp    0.071    0.071    0.088    0.088
+  Endothelial                    1147    0.1983    0.1986    +0.03pp    0.208    0.204    0.189    0.194
+  Myoepi_ACTA2+                   856    0.3215    0.3143    -0.72pp    0.306    0.336    0.339    0.296
+  Myoepi_KRT15+                   476    0.2845    0.3102    +2.57pp    0.460    0.345    0.206    0.282 ←
+  Perivascular-Like               111    0.0946    0.0946    +0.00pp    0.189    0.189    0.063    0.063
+  Stromal                        5426    0.6537    0.6480    -0.57pp    0.611    0.589    0.702    0.719
+
+==============================================================================
+Per-fix-model breakdown:
+==============================================================================
+  trigger class               triggered   flipped   rescued    broken       net
+  Invasive_Tumor                   4188       798       112       575      -463  ✗ harmful
+  DCIS_1                           2530       247        50       109       -59  ✗ harmful
+  DCIS_2                           1986       202        72        58       +14  ✓ helpful
+  T_Cells                          1083       328        69        99       -30  ✗ harmful
+  Myoepi_ACTA2+                     948       379       116        85       +31  ✓ helpful
+  Prolif_Invasive_Tumor             731       425       283        40      +243  ✓ helpful
+
+Where:
+  triggered = # samples on which main predicted the fix-trigger class
+  flipped   = # of those where the fix model produced a different class
+  rescued   = # main was wrong AND cascade is correct (a true save)
+  broken    = # main was correct AND cascade is wrong (a regression)
+  net       = rescued − broken (positive = fix is doing net good)
