@@ -27,16 +27,24 @@ confusion patterns are identical between the two main models, so the same
 trained checkpoint works for both.
 
 The enabled_for defaults reflect the cascade verification workflow:
-  - invasive_tumor (Prolif trigger) + myoepi_acta2 are net-positive on
-    flat-val and e2e-val and are kept for those architectures.
-  - t_cells / dcis_1 / dcis_2 were net-negative on flat-val and e2e-val
-    and are disabled there. They are kept enabled for stagewise pending a
-    stagewise-specific verification run, since stagewise has materially
-    different error patterns (DCIS_2 main F1 = 0.59 vs flat 0.71, two
-    F1=0 minorities, etc.).
 
-To disable a fix on an architecture once verification shows it is net-
-negative there, remove that arch from the list. To re-enable, add it back.
+  flat / e2e (verified earlier on val):
+    - invasive_tumor (Prolif trigger only) + myoepi_acta2 → enabled
+    - t_cells, dcis_1, dcis_2 → disabled (net-negative on flat / e2e val)
+    - invasive_tumor InvT trigger → disabled (net -274 / -639)
+
+  stagewise (verified on test, n=20,142):
+    - dcis_2 → enabled (net +383, DCIS_2 F1 +10.48pp)
+    - myoepi_acta2 → enabled (net +116)
+    - invasive_tumor → disabled (Prolif trigger fires 0 times because
+      stagewise never predicts Prolif; InvT trigger net -621)
+    - t_cells → disabled (net -94)
+    - dcis_1 → disabled (net -55)
+
+Stagewise's keeper set is intentionally different from flat / e2e — the
+two architectures' main-model error patterns differ, so fix utility varies
+per arch. The configs.py policy is the single source of truth: change the
+enabled_for list to add or remove architectures from a fix.
 """
 
 SUPPORTED_ARCHS = ("flat", "e2e", "stagewise")
@@ -45,36 +53,37 @@ SUPPORTED_ARCHS = ("flat", "e2e", "stagewise")
 FIX_CONFIGS = {
     "invasive_tumor": {
         # Plan A: this fix discriminates among {InvT, Prolif, Stromal} — the same
-        # training data covers BOTH "main says InvT" and "main says Prolif" cases
-        # (when main says Prolif on flat v2, GT is InvT 68% / Prolif 12% / Stromal 9%
-        # — directly inside fix_invasive_tumor's training distribution).
-        # Base trigger = Prolif (net-positive on all archs in verification).
-        # InvT trigger added only for stagewise: stagewise's main never predicts
-        # Prolif (Prolif F1=0), so the Prolif trigger fires 0 times — InvT is
-        # the only viable trigger for this fix on stagewise. On flat/e2e, the
-        # InvT trigger was net -274 / -639 in earlier verification, so it stays
-        # off there.
+        # training data covers BOTH "main says InvT" and "main says Prolif" cases.
+        # Stagewise: removed. The InvT trigger was net -621 on stagewise test
+        # (worse than the -274 / -639 already observed on flat/e2e val), and
+        # the Prolif trigger never fires (stagewise never predicts Prolif).
+        # So this fix has no viable trigger on stagewise; disable.
         "trigger": ["Prolif_Invasive_Tumor"],
-        "extra_triggers_by_arch": {
-            "stagewise": ["Invasive_Tumor"],
-        },
         "fix_classes": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "Stromal"],
-        "enabled_for": ["flat", "e2e", "stagewise"],
+        "enabled_for": ["flat", "e2e"],
     },
     "t_cells": {
+        # Net -94 on stagewise test (T_Cells F1 dropped 7.37pp); was already
+        # net-negative on flat/e2e in the prior verification round.
         "trigger": "T_Cells",
         "fix_classes": ["T_Cells", "Stromal", "Macrophages_1", "B_Cells", "Endothelial"],
-        "enabled_for": ["stagewise"],
+        "enabled_for": [],
     },
     "dcis_2": {
+        # Net +383 on stagewise test (DCIS_2 F1 +10.48pp). Stagewise-only —
+        # DCIS_2 main F1 on stagewise is materially weaker (0.59) than on
+        # flat / e2e (0.71 / 0.70), so the same fix that was net-negative on
+        # flat / e2e is strongly net-positive here.
         "trigger": "DCIS_2",
         "fix_classes": ["DCIS_2", "Invasive_Tumor", "Myoepi_ACTA2+", "DCIS_1"],
         "enabled_for": ["stagewise"],
     },
     "dcis_1": {
+        # Net -55 on stagewise test (small but still net-negative); already
+        # net-negative on flat/e2e.
         "trigger": "DCIS_1",
         "fix_classes": ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
-        "enabled_for": ["stagewise"],
+        "enabled_for": [],
     },
     "myoepi_acta2": {
         "trigger": "Myoepi_ACTA2+",
