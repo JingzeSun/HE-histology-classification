@@ -1,61 +1,60 @@
-"""(SKELETON — TO BE IMPLEMENTED)
+"""Gene-baseline model.
 
-Three model variants for the gene-only / multimodal experiments.
+A small MLP head that maps a (log1p, z-scored) gene-count vector to the
+flat 13-class label space. The same class is used for both the headline
+12-marker subset experiment and the full 300-gene panel sanity-bound
+experiment — only `n_genes` differs.
 
-  GeneMLP            — full panel (~313 genes) → MLP → 13 classes.
-                        Expected accuracy ~0.95 (upper bound — labels were
-                        derived from these counts so this is near-trivial).
-
-  MarkerSubsetMLP    — 12-gene subset → smaller MLP → 13 classes.
-                        Expected accuracy ~0.85. **The headline experiment**:
-                        a routine IHC panel (12 markers) outperforms H&E ViT
-                        by ~25 pp. Quantifies the H&E information gap.
-
-  MultimodalFusion   — concat(ViT-CLS embedding, gene_vec) → MLP → 13 classes.
-                        Expected accuracy ≈ GeneMLP. Demonstrates that once
-                        gene counts are present, H&E adds negligible signal.
-
-All three use a small MLP head; backbone (when applicable) is a frozen
-ViT identical to the e2e v4 model so we're not measuring backbone capacity.
+`MultimodalFusion` is intentionally NOT included here: that experiment
+requires loading a frozen ViT backbone and producing image features at
+training time; it lives in `pipeline.gene_baseline.fusion` if/when we
+get around to it. For the H&E information-ceiling claim the gene-only
+MLP is sufficient.
 """
-# import torch
-# from torch import nn
+from __future__ import annotations
+
+from typing import Sequence
+
+import torch.nn as nn
 
 
-# class GeneMLP(nn.Module):
-#     def __init__(self, n_genes: int, num_classes: int = 13,
-#                  hidden_dims=(256, 128), dropout: float = 0.3):
-#         super().__init__()
-#         layers = []
-#         prev = n_genes
-#         for h in hidden_dims:
-#             layers += [nn.Linear(prev, h), nn.GELU(), nn.Dropout(dropout)]
-#             prev = h
-#         layers.append(nn.Linear(prev, num_classes))
-#         self.net = nn.Sequential(*layers)
-#
-#     def forward(self, x):
-#         return self.net(x)
+class GeneMLP(nn.Module):
+    """Small MLP: gene_vec → 13-class softmax.
+
+    For the 12-marker subset, the default `hidden_dims=(64, 32)` keeps the
+    parameter count tiny (~3k); for the 300-gene panel, set
+    `hidden_dims=(256, 128)` to give the model room to over-fit (which is
+    expected since labels were derived from these counts).
+    """
+
+    def __init__(self, n_genes: int, num_classes: int = 13,
+                 hidden_dims: Sequence[int] = (64, 32),
+                 dropout: float = 0.2):
+        super().__init__()
+        layers = []
+        prev = n_genes
+        for h in hidden_dims:
+            layers += [nn.Linear(prev, h), nn.GELU(), nn.Dropout(dropout)]
+            prev = h
+        layers.append(nn.Linear(prev, num_classes))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x):
+        return self.net(x)
 
 
-# class MarkerSubsetMLP(nn.Module):
-#     """Same as GeneMLP but with smaller hidden dims since input is small."""
-#     def __init__(self, n_markers: int = 12, num_classes: int = 13,
-#                  hidden_dims=(64, 32), dropout: float = 0.2):
-#         ...
+def create_gene_model(n_genes: int, num_classes: int = 13,
+                      variant: str = "marker") -> GeneMLP:
+    """Factory that picks reasonable defaults per variant.
 
-
-# class MultimodalFusion(nn.Module):
-#     """ViT-CLS feature (768) + gene vector → fusion MLP → classes.
-#
-#     Backbone is frozen / loaded from saved e2e v4 checkpoint (we only
-#     train the fusion head; this isolates the contribution of gene
-#     information from any backbone fine-tuning).
-#     """
-#     def __init__(self, n_genes: int, num_classes: int = 13,
-#                  vit_dim: int = 768, fusion_dim: int = 256, dropout: float = 0.3):
-#         ...
-#     def forward(self, image, gene_vec):
-#         vit_feat = self.backbone(image)            # (B, 768)
-#         fused = torch.cat([vit_feat, gene_vec], dim=1)
-#         return self.head(fused)
+    `variant`:
+      "marker"  — small MLP for the 12-marker headline experiment
+      "full"    — wider MLP for the 300-gene upper-bound experiment
+    """
+    if variant == "marker":
+        return GeneMLP(n_genes=n_genes, num_classes=num_classes,
+                       hidden_dims=(64, 32), dropout=0.2)
+    if variant == "full":
+        return GeneMLP(n_genes=n_genes, num_classes=num_classes,
+                       hidden_dims=(256, 128), dropout=0.3)
+    raise ValueError(f"Unknown variant: {variant}")
