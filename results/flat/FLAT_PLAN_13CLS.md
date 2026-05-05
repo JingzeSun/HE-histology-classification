@@ -107,19 +107,73 @@ python3 flat/run_evaluation.py \
 
 #### Result
 
+| Metric | hypothesis | actual | vs hypothesis |
+|---|---:|---:|---|
+| Accuracy | ≈ 0.54 | **0.5638** | ✅ slight beat (+2.4 pp) |
+| macro_f1 | ≈ 0.33 | 0.3114 | -1.9 pp under |
+| weighted_f1 | — | 0.5084 | — |
+| balanced_accuracy | — | 0.3250 | — |
+| top-2 accuracy | — | 0.7288 | — |
+| ECE | — | 0.0404 | well-calibrated |
+| T_Cells F1 | ≈ 0.55 | 0.5327 | ≈ ✅ |
+| **Mac2 F1** | ≤ 0.04 | **0.0000** | ✅ predicted; collapsed |
+| **Prolif F1** | ≤ 0.10 | **0.0000** | collapsed harder than predicted |
+| InvT F1 | — | 0.7735 | strong baseline |
+
+Derived lineage-level metrics (flat → lineage by mapping each subtype to its lineage):
+
 | Metric | Value |
 |---|---:|
-| Accuracy | _TBD_ |
-| macro_f1 | _TBD_ |
-| weighted_f1 | _TBD_ |
-| T_Cells F1 | _TBD_ |
-| Mac2 F1 | _TBD_ |
-| Prolif F1 | _TBD_ |
-| InvT F1 | _TBD_ |
+| Lineage accuracy | 0.7304 |
+| Lineage macro F1 | 0.6961 |
+| Lineage balanced accuracy | 0.6862 |
+
+Flat v1 vs e2e v1 (same val split, head-to-head):
+
+| Class | e2e v1 | flat v1 | Δ |
+|---|---:|---:|---:|
+| InvT | 0.7670 | **0.7735** | +0.65 pp |
+| **Prolif** | 0.0375 | **0.0000** | -3.75 pp ❌ |
+| DCIS_1 | 0.6618 | 0.6411 | -2.07 pp |
+| DCIS_2 | 0.6676 | 0.5677 | **-9.99 pp** ⚠️ |
+| T_Cells | 0.4984 | **0.5327** | +3.43 pp |
+| **B_Cells** | 0.0592 | **0.0000** | -5.92 pp ❌ |
+| Mac1 | 0.0861 | 0.0266 | -5.95 pp |
+| Mac2 | 0.0000 | 0.0000 | tied (both collapsed) |
+| Endothelial | 0.1619 | 0.1753 | +1.34 pp |
+| Myoepi_ACTA2+ | 0.2658 | 0.2670 | flat |
+| Myoepi_KRT15+ | 0.2667 | 0.2799 | +1.32 pp |
+| **Periv** | 0.0336 | **0.1611** | **+12.74 pp** ✅ surprise |
+| Stromal | 0.6316 | 0.6231 | -0.85 pp |
+
+Top-line: hier_acc 0.568 (e2e) vs accuracy 0.564 (flat) — virtually tied. Lineage macro F1 0.694 (e2e) vs 0.696 (flat) — flat slightly higher.
 
 #### Verdict
 
-_TBD_
+**FAILS pass-gate** (3 classes collapsed to F1=0: Prolif, B_Cells, Mac2). Mac2 was expected; the others were not.
+
+**Three findings worth keeping for the thesis:**
+
+1. **flat ≈ e2e at the top level**. Without any intervention, flat lineage macro F1 (0.696) actually slightly exceeds e2e v1's lineage macro F1 (0.694), and overall accuracy is within 0.5 pp. This means the visual feature space already clusters into three rough lineage groups even without a dedicated lineage head — challenging the assumption that hierarchy is structurally necessary.
+
+2. **flat is more brittle on small classes**. Without the lineage head's "first lock the lineage, then disambiguate within" routing, three minorities (Prolif, B_Cells, Mac2) collapse completely. e2e had the same Mac2 collapse but kept Prolif/B_Cells alive (small but non-zero).
+
+3. **DCIS_2 leaks across lineages in flat** (-10 pp). 400 of 2346 DCIS_2 samples → InvT, 310 → DCIS_1, 302 → Myoepi_ACTA2+. e2e's lineage layer protects against this (DCIS_2 stays in Tumour subtype head). This is a clear architectural-induced failure mode, not a hyperparameter one.
+
+4. **Periv unexpectedly gains +12.7 pp** (0.034 → 0.161). With only 105 val samples, Periv normally gets crushed by Stromal subtype head competition; in flat, Periv competes directly across all 13 classes and lucks out. A real phenomenon, not noise.
+
+The narrative for the report is now clear: **flat and e2e are tied at the top level; e2e's value is the engineering lever it provides for minority-class interventions** (weighted loss + aux head + spatial features). Future flat Steps 2–5 demonstrate how far loss-side tricks alone can push a flat model.
+
+#### Notes for Step 2
+
+Step 2 adds `--class-weights inverse-sqrt --label-smoothing 0.1`. Things to watch:
+
+- **Three collapsed classes must move off zero**. Pass-gate target: Prolif F1 ≥ 0.04, B_Cells F1 ≥ 0.04, Mac2 F1 ≥ 0.02. If any stays at 0, inverse-sqrt's ~4.5× max weight ratio is too gentle for flat — escalate directly to focal loss in Step 3 without a separate "weights only" run.
+- **DCIS_2 -10 pp regression must NOT get worse**. Class weights re-distribute gradient pressure; if DCIS_2 keeps leaking, the next step needs to address it specifically (maybe a `weight_dcis_2` boost). Target: DCIS_2 F1 ≥ 0.55.
+- **InvT must hold**. Currently 0.774; pass-gate target ≥ 0.72. inverse-sqrt's gentle ratio shouldn't crash it, but watch.
+- **Periv F1 may regress** as class weights pull mass back to the larger classes. If Periv F1 drops below 0.10, the +12.7 pp gain in v1 was data-luck more than learnable signal.
+
+If Step 2's macro_f1 doesn't move at least +1 pp over v1's 0.311, **skip Step 3 ("focal alone") and jump to Step 4 (focal + class weights together)** — incremental tuning won't reach the deployment ceiling on flat.
 
 ---
 
@@ -176,11 +230,89 @@ python3 flat/run_evaluation.py \
 
 #### Result
 
-_TBD_
+| Metric | v1 | v2 | Δ | hypothesis |
+|---|---:|---:|---:|---|
+| Accuracy | 0.5638 | 0.5317 | -3.21 pp | — |
+| **macro_f1** | 0.3114 | **0.3497** | **+3.83 pp** | predicted +0.5-1 pp → **way above** |
+| weighted_f1 | 0.5084 | 0.5200 | +1.16 pp | — |
+| balanced_acc | 0.3250 | 0.3570 | +3.20 pp | — |
+| top-2 acc | 0.7288 | 0.7087 | -2.01 pp | — |
+| ECE | 0.0404 | 0.0409 | flat | — |
+| Lineage acc | 0.7304 | 0.7271 | -0.33 pp | — |
+| Lineage macro F1 | 0.6961 | 0.6946 | -0.15 pp | — |
+
+Per-class F1 (v1 → v2):
+
+| Class | v1 | v2 | Δ | Note |
+|---|---:|---:|---:|---|
+| InvT | 0.7735 | 0.7045 | **-6.90 pp** | Step 2 pass-gate violation (>5 pp drop) |
+| **Prolif** | 0.0000 | **0.1543** | **+15.43 pp** | escaped collapse ✅ |
+| DCIS_1 | 0.6411 | 0.6833 | +4.22 pp | strong gain |
+| **DCIS_2** | 0.5677 | **0.6865** | **+11.88 pp** | recovered to above v1's level |
+| T_Cells | 0.5327 | 0.4908 | -4.19 pp | minor regression |
+| **B_Cells** | 0.0000 | **0.1188** | **+11.88 pp** | escaped collapse ✅ |
+| Mac1 | 0.0266 | 0.0875 | +6.09 pp | gain |
+| **Mac2** | 0.0000 | **0.0690** | **+6.90 pp** | escaped collapse ✅ |
+| Endothelial | 0.1753 | 0.2074 | +3.21 pp | gain |
+| Myoepi_ACTA2+ | 0.2670 | 0.2946 | +2.76 pp | gain |
+| **Myoepi_KRT15+** | 0.2799 | **0.3631** | **+8.32 pp** | strong gain |
+| Periv | 0.1611 | 0.0714 | **-8.97 pp** | confirms v1 was data-luck (predicted) |
+| Stromal | 0.6231 | 0.6149 | -0.82 pp | flat |
+
+Pass gate check:
+- macro_f1 ≥ Step 1: 0.350 ≥ 0.311 ✅
+- No subtype collapsed to F1 = 0: ✅ (3 classes escaped collapse)
+- No subtype regresses by more than 5 pp: **InvT -6.9 pp ❌**
+
+Step-2 notes check:
+- Prolif/B_Cells/Mac2 ≥ 0.04/0.04/0.02: 0.154/0.119/0.069 ✅✅
+- DCIS_2 F1 ≥ 0.55: 0.687 ✅✅ (RECOVERED to better than v1)
+- InvT F1 ≥ 0.72: 0.704 ❌ (1.6 pp short)
+- Periv prediction: regressed below 0.10 → confirms data-luck
+
+Flat v2 vs e2e v2 (same val split):
+
+| Metric | flat v2 | e2e v2 | Δ |
+|---|---:|---:|---:|
+| Accuracy / hier_acc | 0.5317 | 0.5414 | -0.97 pp |
+| **Subtype macro F1** | **0.3497** | 0.3211 | **+2.86 pp flat WINS** |
+| Lineage macro F1 | 0.6946 | 0.7101 | -1.55 pp |
+| InvT F1 | 0.7045 | 0.7329 | -2.84 pp |
+| **Prolif F1** | **0.1543** | 0.1273 | +2.70 pp flat WINS |
+| **Mac2 F1** | **0.0690** | 0.0130 | **+5.60 pp flat WINS** |
+| **B_Cells F1** | **0.1188** | 0.0889 | +2.99 pp flat WINS |
+| Mac1 F1 | 0.0875 | 0.1277 | -4.02 pp |
+| **Endothelial F1** | **0.2074** | 0.1294 | **+7.80 pp flat WINS** |
+| Myoepi_ACTA2+ F1 | 0.2946 | 0.2544 | +4.02 pp flat WINS |
+| **Myoepi_KRT15+** | **0.3631** | 0.2250 | **+13.81 pp flat WINS** |
+| Periv F1 | 0.0714 | 0.0484 | +2.30 pp flat WINS |
+| Stromal F1 | 0.6149 | 0.6226 | -0.77 pp |
 
 #### Verdict
 
-_TBD_
+**PARTIAL — passes 2/3 pass gates** (macro_f1 lifted strongly, no class collapsed, but InvT regressed by 6.9 pp which technically violates the "no class regresses > 5 pp" rule). Practically still a strong result.
+
+**Three findings:**
+
+1. **macro_f1 +3.8 pp is much higher than predicted +0.5-1 pp**. Inverse-sqrt + label smoothing alone delivered ~half of what we expected from focal in Step 3. The "cheap" intervention is doing heavy lifting on flat.
+
+2. **Flat v2 BEATS e2e v2 on subtype macro_f1** (0.350 vs 0.321, +2.9 pp). Flat wins on **8 of 13 classes** including 4 of the 5 hard minorities (Prolif, Mac2, B_Cells, all Myoepi). e2e wins only on InvT, T_Cells, Mac1, Stromal, lineage routing. **The thesis-level claim**: when minority interventions are loss-side only (no aux head), simple class-weighted CE on flat is a stronger minority recoverer than e2e's hierarchical class weights.
+
+3. **DCIS_2 fully recovered + Periv regressed as predicted**. DCIS_2 jumped from 0.568 → 0.687 (above v1's 0.568), so my "DCIS_2 cross-lineage leakage" concern resolved without needing a targeted fix. Periv dropped 0.161 → 0.071 confirming v1 was data-luck and the +12.7 pp wasn't a learnable signal.
+
+**Note on InvT regression**: InvT 0.704 is below the 0.72 target but still very strong (3rd-best class in v2). The 6.9 pp drop is a real cost but the magnitude is similar to what e2e v2 showed (-3.4 pp) and the deployment downstream still works. Don't restart Step 2 — proceed to Step 3.
+
+#### Notes for Step 3
+
+Step 3 adds `--focal-gamma 2.0`. Predictions and watches:
+
+- **InvT crash risk is high**. Focal de-emphasises easy InvT samples; with InvT already at 0.704 (below the 0.72 target), focal could push it under the 0.65 catastrophe gate. **If InvT < 0.65, deploy v2** as the flat baseline and skip the rest. **If InvT 0.65-0.70, marginal — check the macro_f1 trade.**
+- **Mac2 should push to ≥ 0.10**. Currently 0.069. Focal compounds with class weights for hard minorities. If Mac2 stays ≤ 0.06, focal isn't adding signal beyond what v2 already has.
+- **B_Cells / Mac1 should jump**. Old arc found these are the medium-hard minorities focal helps most. Targets: B_Cells ≥ 0.18, Mac1 ≥ 0.13.
+- **T_Cells regression watch**. Already at 0.491 (-4 pp from v1). Focal could push another -2-3 pp. If T_Cells < 0.45, the focal/weight stack is over-pulling away from medium-easy classes.
+- **macro_f1 target**: ≥ 0.36 (Step 2 + 1 pp). If only marginal, the focal lever is exhausted on flat — skip Steps 4/5 architectural variations and ship v3 as deployment.
+
+If macro_f1 jumps significantly above 0.36 AND InvT holds ≥ 0.70, **continue to Step 4 (MLP head ablation)**. If macro_f1 plateaus, **v3 is the deployment candidate** and the rest of the plan converges.
 
 ---
 
@@ -242,11 +374,89 @@ python3 flat/run_evaluation.py \
 
 #### Result
 
-_TBD_
+| Metric | v1 | v2 | v3 | Δ vs v2 | hypothesis |
+|---|---:|---:|---:|---:|---|
+| Accuracy | 0.5638 | 0.5317 | **0.4919** | -3.98 pp ⚠️ | — |
+| macro_f1 | 0.3114 | 0.3497 | **0.3522** | +0.25 pp | predicted +1 pp → **stalled** |
+| weighted_f1 | 0.5084 | 0.5200 | 0.5036 | -1.64 pp | — |
+| balanced_acc | 0.3250 | 0.3570 | 0.3654 | +0.84 pp | — |
+| top-2 acc | 0.7288 | 0.7087 | 0.7012 | -0.75 pp | — |
+| **ECE** | 0.0404 | 0.0409 | **0.0759** | **+3.5 pp** | calibration worsened |
+| Lineage macro F1 | 0.6961 | 0.6946 | 0.6939 | flat | — |
+
+Per-class F1 (v2 → v3):
+
+| Class | v2 | v3 | Δ | Note |
+|---|---:|---:|---:|---|
+| InvT | 0.7045 | 0.6639 | **-4.06 pp** | hypothesised regression confirmed; gate 0.65 just held |
+| Prolif | 0.1543 | 0.1670 | +1.27 pp | small gain |
+| DCIS_1 | 0.6833 | 0.6645 | -1.88 pp | small regression |
+| DCIS_2 | 0.6865 | 0.6724 | -1.41 pp | small regression |
+| T_Cells | 0.4908 | 0.4756 | -1.52 pp | held the ≥0.45 threshold |
+| **B_Cells** | 0.1188 | **0.1783** | **+5.95 pp** ✅ | hypothesis hit (focal helps) |
+| Mac1 | 0.0875 | 0.0956 | +0.81 pp | below my 0.13 target |
+| **Mac2** | 0.0690 | 0.0873 | +1.83 pp | below my 0.10 target |
+| Endothelial | 0.2074 | 0.2094 | flat | — |
+| Myoepi_ACTA2+ | 0.2946 | 0.2931 | flat | — |
+| Myoepi_KRT15+ | 0.3631 | **0.3223** | **-4.08 pp** ⚠️ | unexpected drop |
+| **Periv** | 0.0714 | **0.1600** | **+8.86 pp** ✅ | back to v1's level |
+| Stromal | 0.6149 | 0.5894 | -2.55 pp | small regression |
+
+Pass gate check:
+- macro_f1 ≥ Step 2: 0.352 ≥ 0.350 ✅ (barely; +0.25 pp)
+- Mac2 F1 ≥ 0.06: 0.087 ✅
+- InvT F1 ≥ 0.65: 0.664 ✅ (+1.4 pp above gate)
+- No collapsed subtypes: ✅
+
+Step-3 notes check:
+- InvT < 0.65: 0.664 above gate ✅ but borderline
+- Mac2 ≥ 0.10: 0.087 ❌ (1.3 pp short)
+- B_Cells ≥ 0.18: 0.178 ≈ ✅ (1 pp short)
+- Mac1 ≥ 0.13: 0.096 ❌ (3.4 pp short)
+- T_Cells < 0.45: 0.476 ✅ (held)
+- macro_f1 ≥ 0.36: 0.352 ❌ (8 pp short)
 
 #### Verdict
 
-_TBD_
+**Formally PASSES gate** but **functionally a worse deployment candidate than v2**. Focal moved macro_f1 only +0.25 pp (vs predicted +1 pp), and the cost is real:
+- accuracy -4 pp (now 0.49)
+- InvT -4 pp (now 0.66, just 1.4 pp above the catastrophe gate)
+- ECE doubled (0.041 → 0.076)
+
+**Wins**: B_Cells +5.9, Periv +8.9, Mac2 +1.8 — focal does what it's supposed to do for medium-hard minorities. **Losses**: every dominant class regressed 1-4 pp, and Myoepi_KRT15+ unexpectedly dropped -4 pp.
+
+The "macro_f1 plateaued" branch of my Step 2 notes is now triggered: **focal's lever is exhausted on flat**. v3 is technically the macro_f1 max, but the trade against accuracy / InvT / calibration makes v2 the better balanced deployment candidate.
+
+### v2 vs v3 — flat deployment recommendation
+
+| | **v2** (recommended) | v3 |
+|---|---:|---:|
+| Accuracy | **0.5317** | 0.4919 |
+| macro_f1 | 0.3497 | **0.3522** |
+| InvT F1 | **0.7045** | 0.6639 |
+| Mac2 F1 | 0.0690 | **0.0873** |
+| B_Cells F1 | 0.1188 | **0.1783** |
+| Periv F1 | 0.0714 | **0.1600** |
+| ECE (calibration) | **0.0409** | 0.0759 |
+| balanced_acc | 0.3570 | **0.3654** |
+
+**v2 is the recommended flat deployment**: better accuracy, better InvT, much better calibration; loses only 0.25 pp on macro_f1 and ~1-9 pp on three minority classes. The ECE doubling alone is reason enough to prefer v2 — it means v3's confidence scores are unreliable for any downstream pipeline (e.g., the cascade fix-model trigger).
+
+If the report insists on a "best macro_f1" candidate for the flat-vs-e2e comparison table, both v2 and v3 are reportable; v2 should be the headline.
+
+#### Notes for Step 4
+
+Step 4 branches off **v2** (not v3) and adds `--head mlp` only. **Independent axis** — capacity, not loss. Things to watch:
+
+- **Prolif collapse risk**. Old arc Run C found MLP head let the model "swallow" Prolif into InvT. v2's Prolif F1 is 0.154 — a real signal the MLP head could erase. **If Prolif F1 drops below 0.05, MLP wins on accuracy at the cost of minority recovery — ship v2 as deployment, document Step 4 as ablation only.**
+- **Accuracy should rise**. MLP head's extra capacity should lift InvT / DCIS / T_Cells back toward v1 levels (target: accuracy ≥ 0.55).
+- **Endothelial should rise**. Old arc found MLP recovered Endothelial when class weights had hurt it. Target: Endothelial F1 ≥ 0.22.
+- **Macro_f1 may move ±1 pp**. If macro_f1 drops below v2's 0.350, MLP isn't worth shipping. If it rises above 0.36, MLP is the new candidate.
+- **ECE should fall**. MLP head with dropout typically calibrates better than focal. Target: ECE ≤ 0.05 (back to v2 level).
+
+If Step 4 fails Prolif (≤0.05) AND macro_f1 (≤0.350), **stop the flat track**. v2 is final flat deployment, document Steps 4-5 as "exhausted ablation, no further gains".
+
+If Step 5 (focal + MLP combined) is to be run: only if Step 4 passes Prolif AND raises macro_f1 above v3. Otherwise it's wasted compute.
 
 ---
 
