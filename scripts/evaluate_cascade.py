@@ -285,20 +285,27 @@ def _flat_batch_preds(main_model, batch, device):
     return images, main_flat, gt_flat
 
 
-def _load_fix_models(fix_dir: Path, device):
+def _load_fix_models(fix_dir: Path, device, main_arch: str = "e2e"):
     """Returns: trigger_class_name -> {'model', 'fix_classes', 'fix_name', ...}
 
     Plan A multi-trigger: a single trained checkpoint can be registered under
     multiple trigger class names if pipeline.fix.configs.FIX_CONFIGS lists more
     than one trigger for that fix-name (e.g. fix_invasive_tumor handles both
     "Invasive_Tumor" and "Prolif_Invasive_Tumor").
+
+    Per-architecture filtering: a fix is loaded only if main_arch is in its
+    `enabled_for` list (see pipeline.fix.configs). main_arch is one of
+    "flat" / "e2e" / "stagewise" — defaults to "e2e" for legacy callers.
     """
     try:
-        from pipeline.fix.configs import FIX_CONFIGS
+        from pipeline.fix.configs import FIX_CONFIGS, is_enabled_for
     except ImportError:
         FIX_CONFIGS = {}
+        def is_enabled_for(_name, _arch):  # noqa: E306
+            return True
 
     out = {}
+    skipped_for_arch = []
     if not fix_dir.exists():
         print(f"WARNING: fix_dir {fix_dir} not found.", file=sys.stderr)
         return out
@@ -316,6 +323,11 @@ def _load_fix_models(fix_dir: Path, device):
         fix_name = payload.get("fix_name", sub.name)
         if not primary_trigger or not fix_classes:
             print(f"  skipping {ckpt} — missing trigger/fix_classes metadata", file=sys.stderr)
+            continue
+
+        # Per-architecture enable check (configs.py 'enabled_for' list).
+        if not is_enabled_for(fix_name, main_arch):
+            skipped_for_arch.append(fix_name)
             continue
 
         # Source-of-truth lookup for multi-trigger support.

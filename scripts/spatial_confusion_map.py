@@ -64,19 +64,31 @@ def _extract_cell_id(path: str):
 
 
 def _load_cell_centers(cbr_path: Path) -> dict:
-    """Parse cbr.csv and return cell_id -> (x, y)."""
+    """Parse cbr.csv and return cell_id -> (x, y).
+
+    Accepts two cbr.csv schema variants observed in this repo:
+      * (cell_id | x_centroid | y_centroid) — Xenium-native naming
+      * (index   | axis-0     | axis-1)     — napari/dataset-export naming
+        (this is what `pipeline.lib.data_utils.load_cell_centers` uses)
+    """
     import csv
+    id_aliases = ("cell_id", "index")
+    x_aliases = ("x_centroid", "x", "centroid_x", "axis-0")
+    y_aliases = ("y_centroid", "y", "centroid_y", "axis-1")
+
     centers = {}
     with cbr_path.open("r", encoding="utf-8") as fp:
         reader = csv.DictReader(fp)
-        # cbr.csv columns: cell_id, x_centroid, y_centroid (sometimes capitalised differently)
-        col_id = next((c for c in reader.fieldnames if "cell_id" in c.lower()), None)
-        col_x = next((c for c in reader.fieldnames
-                      if c.lower() in ("x_centroid", "x", "centroid_x")), None)
-        col_y = next((c for c in reader.fieldnames
-                      if c.lower() in ("y_centroid", "y", "centroid_y")), None)
+        col_id = next((c for c in reader.fieldnames
+                       if c.lower() in id_aliases or "cell_id" in c.lower()), None)
+        col_x = next((c for c in reader.fieldnames if c.lower() in x_aliases), None)
+        col_y = next((c for c in reader.fieldnames if c.lower() in y_aliases), None)
         if not (col_id and col_x and col_y):
-            raise ValueError(f"cbr.csv missing required columns; have {reader.fieldnames}")
+            raise ValueError(
+                f"cbr.csv missing required columns; have {reader.fieldnames}. "
+                f"Need one of {id_aliases} for cell_id, "
+                f"one of {x_aliases} for x, one of {y_aliases} for y."
+            )
         for row in reader:
             try:
                 cid = int(float(row[col_id]))
