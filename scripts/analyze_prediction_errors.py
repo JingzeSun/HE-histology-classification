@@ -79,8 +79,9 @@ def main():
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--top-k", type=int, default=5,
                     help="Show top-K GT classes per predicted class.")
-    ap.add_argument("--top-n-predicted", type=int, default=7,
-                    help="Show analysis for the N most-frequently-predicted classes.")
+    ap.add_argument("--top-n-predicted", type=int, default=None,
+                    help="Show analysis for the N most-frequently-predicted classes. "
+                         "Default: all 13 subtypes.")
     ap.add_argument("--output", default=None, help="Optional path to also write the report.")
     args = ap.parse_args()
 
@@ -157,7 +158,8 @@ def main():
     # ----- Per-prediction analysis -----
     pred_counts = cm.sum(axis=0)        # n_predicted per class
     rank = np.argsort(pred_counts)[::-1]
-    top_n = rank[:args.top_n_predicted]
+    n_to_show = args.top_n_predicted if args.top_n_predicted is not None else N_CLASSES
+    top_n = rank[:n_to_show]
 
     lines = []
     lines.append("=" * 78)
@@ -166,7 +168,10 @@ def main():
     lines.append(f"Total samples: {len(gt_flat)}")
     lines.append("=" * 78)
     lines.append("")
-    lines.append(f"Showing the top-{args.top_n_predicted} most-frequently-predicted subtypes:")
+    if args.top_n_predicted is None:
+        lines.append(f"Showing all {N_CLASSES} subtypes (sorted by prediction count, desc):")
+    else:
+        lines.append(f"Showing the top-{args.top_n_predicted} most-frequently-predicted subtypes:")
     lines.append("")
 
     fix_candidates = []
