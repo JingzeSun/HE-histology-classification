@@ -22,10 +22,17 @@ Three Datasets are needed:
 TODO:
   - Decide normalisation: log1p(count) or raw counts?
     (Janesick used log + scaling; for a baseline MLP either should work.)
-  - Decide marker-gene set; check gene_panel.json against this list:
-      MARKERS = ['CD3D', 'CD3E', 'MS4A1', 'CD79A', 'CD68', 'CD163',
-                 'KRT5', 'KRT14', 'ACTA2', 'PECAM1', 'KRT8', 'CDH1', 'COL1A1']
-    (subset to whichever exist in the actual panel)
+  - Marker-gene set (verified against gene_panel.json — all 12 present in
+    the 300-gene panel):
+      MARKERS = ['CD3E', 'MS4A1', 'CD68', 'CD163',
+                 'KRT5', 'KRT14', 'ACTA2', 'PECAM1',
+                 'KRT8', 'CDH1', 'POSTN', 'LUM']
+    Substitutions vs. the textbook IHC list:
+      CD3D  → CD3E   (CD3D not in panel; CD3E is the same receptor subunit)
+      COL1A1→ POSTN  (no collagen genes in panel; POSTN is the strongest
+                       CAF marker among available stromal genes)
+      LUM   added    (gives stromal a 2nd signal channel since fibroblast
+                       genes are sparse in this panel)
   - Hook into pipeline.lib.data_utils for the spatial split helper so
     train/val/test partitions are byte-identical to flat / e2e models.
 """
