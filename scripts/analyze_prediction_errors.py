@@ -145,8 +145,20 @@ def _run_e2e(state_dict, args, device, backbone, head, spatial_dim, use_spatial,
 
 def _run_flat(state_dict, args, device, backbone, head):
     """Inference loop for flat 13-class checkpoints. Returns (gt_flat, pred_flat) lists."""
-    from flat.data_utils import build_flat_loaders
-    from flat.models import create_flat_model
+    # flat/ uses bare imports (`import config`, `from data_utils import ...`, `from models import ...`)
+    # mirroring the sys.path bootstrap that flat/run_train.py does. We must replicate that
+    # before importing flat's modules, otherwise flat/data_utils.py:20 fails with
+    # `ModuleNotFoundError: No module named 'config'`.
+    flat_dir = _PROJECT_ROOT / "flat"
+    flat_str = str(flat_dir)
+    sys.path = [p for p in sys.path if Path(p).resolve() != flat_dir]
+    sys.path.insert(0, flat_str)
+
+    # The three imports below resolve to flat/config.py, flat/data_utils.py,
+    # flat/models/__init__.py because flat/ was just pushed onto sys.path[0].
+    import config as flat_cfg  # noqa: E402
+    from data_utils import build_flat_loaders  # noqa: E402
+    from models import create_flat_model  # noqa: E402
 
     _, val_loader, test_loader, _ = build_flat_loaders(
         batch_size=args.batch_size,
@@ -157,12 +169,7 @@ def _run_flat(state_dict, args, device, backbone, head):
     loader = val_loader if args.split == "val" else test_loader
     print(f"Loader (flat): {args.split} | {len(loader)} batches", file=sys.stderr)
 
-    # flat config exposes FLAT_NUM_CLASSES; fall back to len(ALL_SUBTYPES) if absent.
-    try:
-        from flat import config as flat_cfg
-        num_classes = flat_cfg.FLAT_NUM_CLASSES
-    except (ImportError, AttributeError):
-        num_classes = N_CLASSES
+    num_classes = getattr(flat_cfg, "FLAT_NUM_CLASSES", N_CLASSES)
 
     model = create_flat_model(backbone, num_classes=num_classes,
                               mlp_head=(head == "mlp")).to(device)
