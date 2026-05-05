@@ -219,16 +219,25 @@ class CellTypePredictor:
     Auto-detects everything from the .pt file. The only thing the caller
     must supply at predict-time is the spatial vector (or the cell_id +
     cbr_path) IF the model was trained with spatial / shape features.
+
+    Cascade refinement (optional): pass `fix_dir=` pointing at a directory
+    such as saved_models/fix/. Any best_checkpoint.pt under
+    fix_dir/<fix_name>_<backbone>/ is loaded as a sub-classifier; when the
+    main model predicts the trigger class for that fix, the fix model is
+    called to refine the answer.
     """
 
     def __init__(self, weights_path: str | Path, device: Optional[str] = None,
-                 image_size: int = 224, strict: bool = True):
+                 image_size: int = 224, strict: bool = True,
+                 fix_dir: Optional[str | Path] = None):
         self.weights_path = Path(weights_path)
         if not self.weights_path.exists():
             raise FileNotFoundError(f"Weights not found: {self.weights_path}")
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.image_size = image_size
         self.transform = _build_eval_transform(image_size)
+        self.fix_dir = Path(fix_dir) if fix_dir else None
+        self._fix_models: dict[str, dict] = {}      # trigger_class_name -> {model, class_names, ...}
 
         payload = torch.load(self.weights_path, map_location=self.device)
         state_dict = _extract_state_dict(payload)
@@ -277,6 +286,47 @@ class CellTypePredictor:
         )
         self._spatial_lookup_cache: dict[Path, dict] = {}
 
+        # Optional: load fix models for cascade refinement.
+        if self.fix_dir is not None:
+            self._load_fix_models()
+
+    def _load_fix_models(self):
+        """Scan fix_dir for saved_models/fix/<name>_<backbone>/best_checkpoint.pt files."""
+        from pipeline.fix.model import create_fix_model
+        if not self.fix_dir.exists():
+            print(f"WARNING: fix_dir {self.fix_dir} does not exist — no cascade.",
+                  file=sys.stderr)
+            return
+        for sub in sorted(self.fix_dir.iterdir()):
+            if not sub.is_dir():
+                continue
+            ckpt = sub / "best_checkpoint.pt"
+            if not ckpt.exists():
+                continue
+            payload = torch.load(ckpt, map_location=self.device)
+            # Saved checkpoint has metadata: fix_name, fix_classes, trigger, backbone, head.
+            trigger = payload.get("trigger")
+            fix_classes = payload.get("fix_classes")
+            backbone = payload.get("backbone", "vit")
+            head = payload.get("head", "linear")
+            if trigger is None or not fix_classes:
+                print(f"WARNING: {ckpt} is missing trigger/fix_classes metadata — skipping.",
+                      file=sys.stderr)
+                continue
+            fix_model = create_fix_model(
+                backbone, num_classes=len(fix_classes), mlp_head=(head == "mlp"),
+            ).to(self.device)
+            fix_model.load_state_dict(payload["model_state"])
+            fix_model.eval()
+            self._fix_models[trigger] = {
+                "model": fix_model,
+                "class_names": fix_classes,
+                "fix_name": payload.get("fix_name", sub.name),
+                "weights": ckpt,
+            }
+            print(f"Loaded fix model '{payload.get('fix_name', sub.name)}' "
+                  f"(trigger='{trigger}') from {ckpt}", file=sys.stderr)
+
     # ----------------------------- public API -----------------------------
 
     def summary(self) -> str:
@@ -287,12 +337,34 @@ class CellTypePredictor:
         if i.use_shape:
             extra.append(f"shape features ({SHAPE_FEATURE_DIM}-dim)")
         extra_s = " + ".join(extra) if extra else "no spatial/shape features"
+        fix_info = f", fix_models={list(self._fix_models)}" if self._fix_models else ""
         return (
             f"CellTypePredictor("
             f"architecture={i.architecture}, backbone={i.backbone}, head={i.head}, "
             f"num_classes={i.num_classes}, device={self.device}, "
-            f"extras=[{extra_s}])"
+            f"extras=[{extra_s}]{fix_info})"
         )
+
+    def _refine_with_fix(self, image_tensor: torch.Tensor, trigger_class: str) -> Optional[dict]:
+        """If a fix model exists for `trigger_class`, run it on the image and return
+        a refined result; otherwise return None.
+        """
+        if trigger_class not in self._fix_models:
+            return None
+        bundle = self._fix_models[trigger_class]
+        model = bundle["model"]
+        class_names = bundle["class_names"]
+        with torch.no_grad():
+            logits = model(image_tensor)
+            probs = F.softmax(logits, dim=1)[0].cpu().numpy()
+        idx = int(probs.argmax())
+        return {
+            "fix_name": bundle["fix_name"],
+            "trigger": trigger_class,
+            "refined_class": class_names[idx],
+            "refined_confidence": float(probs[idx]),
+            "fix_class_probs": {class_names[i]: float(probs[i]) for i in range(len(class_names))},
+        }
 
     def predict(
         self,
@@ -321,26 +393,41 @@ class CellTypePredictor:
                 logits = self.model(x)                       # (1, num_classes)
                 probs = F.softmax(logits, dim=1)[0].cpu().numpy()
                 pred_idx = int(probs.argmax())
-                return self._flat_result(probs, pred_idx, return_top_k)
+                main_pred_class = self.info.class_names[pred_idx]
+                result = self._flat_result(probs, pred_idx, return_top_k)
+            else:
+                # e2e_hierarchical
+                outputs = self.model(x, spatial=spatial_tensor)  # dict
+                lineage_logits = outputs["lineage"][0]
+                lineage_probs = F.softmax(lineage_logits, dim=0).cpu().numpy()
+                lineage_idx = int(lineage_probs.argmax())
+                lineage_name = cfg.LINEAGES[lineage_idx]
 
-            # e2e_hierarchical
-            outputs = self.model(x, spatial=spatial_tensor)  # dict
-            lineage_logits = outputs["lineage"][0]
-            lineage_probs = F.softmax(lineage_logits, dim=0).cpu().numpy()
-            lineage_idx = int(lineage_probs.argmax())
-            lineage_name = cfg.LINEAGES[lineage_idx]
+                head_name = f"lineage_{lineage_idx}"
+                sub_logits = outputs["subtype_logits"][head_name][0]
+                sub_probs = F.softmax(sub_logits, dim=0).cpu().numpy()
+                sub_local_idx = int(sub_probs.argmax())
 
-            head_name = f"lineage_{lineage_idx}"
-            sub_logits = outputs["subtype_logits"][head_name][0]
-            sub_probs = F.softmax(sub_logits, dim=0).cpu().numpy()
-            sub_local_idx = int(sub_probs.argmax())
+                main_pred_class = cfg.SUBTYPE_MAP[lineage_name][sub_local_idx]
+                result = self._e2e_result(
+                    lineage_probs, lineage_idx, lineage_name,
+                    sub_probs, sub_local_idx, main_pred_class,
+                    return_top_k,
+                )
 
-            sub_name = cfg.SUBTYPE_MAP[lineage_name][sub_local_idx]
-            return self._e2e_result(
-                lineage_probs, lineage_idx, lineage_name,
-                sub_probs, sub_local_idx, sub_name,
-                return_top_k,
-            )
+        # Cascade refinement: if a fix model exists for the main prediction,
+        # run it and replace the headline prediction.
+        fix_result = self._refine_with_fix(x, main_pred_class) if self._fix_models else None
+        if fix_result is not None:
+            result["main_predicted_class"] = main_pred_class
+            result["main_confidence"] = result["confidence"]
+            result["predicted_class"] = fix_result["refined_class"]
+            result["confidence"] = fix_result["refined_confidence"]
+            result["fix_applied"] = fix_result
+        else:
+            result["fix_applied"] = None
+
+        return result
 
     # ---------------------------- internals ----------------------------
 
@@ -472,10 +559,13 @@ def main():
                    help="Cell id (must match cbr.csv) for auto-computed spatial features.")
     p.add_argument("--cbr-path", default=None,
                    help="Path to cbr.csv (defaults to Data/metadata_code/cbr.csv).")
+    p.add_argument("--fix-dir", default=None,
+                   help="Directory containing fix-model checkpoints "
+                        "(e.g. saved_models/fix). When set, enables cascade refinement.")
     p.add_argument("--json", action="store_true", help="Emit JSON instead of human-readable text.")
     args = p.parse_args()
 
-    pred = CellTypePredictor(args.weights, device=args.device)
+    pred = CellTypePredictor(args.weights, device=args.device, fix_dir=args.fix_dir)
     print(pred.summary(), file=sys.stderr)
 
     out = pred.predict(
@@ -494,6 +584,13 @@ def main():
         return
 
     print(f"\nPredicted: {out['predicted_class']}  (confidence={out['confidence']:.3f})")
+    if out.get("fix_applied"):
+        fa = out["fix_applied"]
+        print(f"  ↳ refined by fix model '{fa['fix_name']}' (trigger='{fa['trigger']}')")
+        print(f"    main predicted: {out['main_predicted_class']} (conf={out['main_confidence']:.3f})")
+        print("    fix-class probs:")
+        for k, v in fa["fix_class_probs"].items():
+            print(f"      {k:<25s}  {v:.3f}")
     if "lineage" in out:
         print(f"Lineage:   {out['lineage']}  (confidence={out['lineage_confidence']:.3f})")
         print("\nLineage probabilities:")
