@@ -326,14 +326,17 @@ class CellTypePredictor:
                       file=sys.stderr)
                 continue
 
-            # Source-of-truth lookup: configs.py may register additional triggers
-            # for this fix beyond the one stored in the checkpoint. Falls back to
-            # the checkpoint's primary trigger if configs entry is missing.
-            cfg_entry = FIX_CONFIGS.get(fix_name, {})
-            cfg_trigger = cfg_entry.get("trigger", primary_trigger)
-            triggers = [cfg_trigger] if isinstance(cfg_trigger, str) else list(cfg_trigger)
-            if primary_trigger not in triggers:
-                triggers.insert(0, primary_trigger)
+            # Source-of-truth lookup: configs.py is authoritative for which
+            # triggers route to this fix model. This lets users disable a
+            # trigger by removing it from the configs list (e.g. drop
+            # "Invasive_Tumor" to keep only Plan A's Prolif trigger).
+            # Only fall back to the checkpoint's primary_trigger when configs
+            # has no entry for this fix_name.
+            if fix_name in FIX_CONFIGS:
+                cfg_trigger = FIX_CONFIGS[fix_name]["trigger"]
+                triggers = [cfg_trigger] if isinstance(cfg_trigger, str) else list(cfg_trigger)
+            else:
+                triggers = [primary_trigger]
 
             fix_model = create_fix_model(
                 backbone, num_classes=len(fix_classes), mlp_head=(head == "mlp"),

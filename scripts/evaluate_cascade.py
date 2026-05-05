@@ -218,11 +218,15 @@ def _load_fix_models(fix_dir: Path, device):
             continue
 
         # Source-of-truth lookup for multi-trigger support.
-        cfg_entry = FIX_CONFIGS.get(fix_name, {})
-        cfg_trigger = cfg_entry.get("trigger", primary_trigger)
-        triggers = [cfg_trigger] if isinstance(cfg_trigger, str) else list(cfg_trigger)
-        if primary_trigger not in triggers:
-            triggers.insert(0, primary_trigger)
+        # If configs.py has an entry for this fix_name, configs is authoritative
+        # (so users can disable a trigger by removing it from the list, e.g. drop
+        # "Invasive_Tumor" to keep only Plan A's Prolif trigger). Only fall back
+        # to the checkpoint's stored primary_trigger if configs has no entry.
+        if fix_name in FIX_CONFIGS:
+            cfg_trigger = FIX_CONFIGS[fix_name]["trigger"]
+            triggers = [cfg_trigger] if isinstance(cfg_trigger, str) else list(cfg_trigger)
+        else:
+            triggers = [primary_trigger]
 
         model = create_fix_model(backbone, num_classes=len(fix_classes),
                                  mlp_head=(head == "mlp")).to(device)
