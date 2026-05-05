@@ -298,11 +298,11 @@ def _load_fix_models(fix_dir: Path, device, main_arch: str = "e2e"):
     "flat" / "e2e" / "stagewise" — defaults to "e2e" for legacy callers.
     """
     try:
-        from pipeline.fix.configs import FIX_CONFIGS, is_enabled_for
+        from pipeline.fix.configs import FIX_CONFIGS, get_triggers_for
     except ImportError:
         FIX_CONFIGS = {}
-        def is_enabled_for(_name, _arch):  # noqa: E306
-            return True
+        def get_triggers_for(_name, _arch):  # noqa: E306
+            return None  # signal "no configs override; fall back to checkpoint trigger"
 
     out = {}
     skipped_for_arch = []
@@ -325,19 +325,15 @@ def _load_fix_models(fix_dir: Path, device, main_arch: str = "e2e"):
             print(f"  skipping {ckpt} — missing trigger/fix_classes metadata", file=sys.stderr)
             continue
 
-        # Per-architecture enable check (configs.py 'enabled_for' list).
-        if not is_enabled_for(fix_name, main_arch):
-            skipped_for_arch.append(fix_name)
-            continue
-
-        # Source-of-truth lookup for multi-trigger support.
-        # If configs.py has an entry for this fix_name, configs is authoritative
-        # (so users can disable a trigger by removing it from the list, e.g. drop
-        # "Invasive_Tumor" to keep only Plan A's Prolif trigger). Only fall back
-        # to the checkpoint's stored primary_trigger if configs has no entry.
+        # Per-architecture trigger resolution (handles both enabled_for + extra
+        # triggers in one call). Empty list = disabled for this arch. None means
+        # the configs.py import failed; fall back to the checkpoint's saved
+        # trigger for backwards compatibility.
         if fix_name in FIX_CONFIGS:
-            cfg_trigger = FIX_CONFIGS[fix_name]["trigger"]
-            triggers = [cfg_trigger] if isinstance(cfg_trigger, str) else list(cfg_trigger)
+            triggers = get_triggers_for(fix_name, main_arch)
+            if not triggers:
+                skipped_for_arch.append(fix_name)
+                continue
         else:
             triggers = [primary_trigger]
 
@@ -358,6 +354,10 @@ def _load_fix_models(fix_dir: Path, device, main_arch: str = "e2e"):
             if len(triggers) > 1 else ""
         print(f"  loaded fix model '{fix_name}' triggers={triggers}"
               f" best_f1={payload.get('best_f1', 'nan'):.4f}{extra}",
+              file=sys.stderr)
+    if skipped_for_arch:
+        print(f"  skipped (disabled for main_arch={main_arch}): "
+              f"{sorted(skipped_for_arch)}",
               file=sys.stderr)
     return out
 
@@ -560,8 +560,9 @@ def main():
     mode, loader, main_obj, head_class_names = _setup_main_model(args, device)
     print(f"Loader: {args.split} | {len(loader)} batches", file=sys.stderr)
 
-    fix_models = _load_fix_models(Path(args.fix_dir), device)
-    print(f"Loaded {len(fix_models)} fix models: {sorted(fix_models)}", file=sys.stderr)
+    fix_models = _load_fix_models(Path(args.fix_dir), device, main_arch=mode)
+    print(f"Loaded {len(fix_models)} fix-trigger entries (main_arch={mode}): "
+          f"{sorted(fix_models)}", file=sys.stderr)
 
     gt_flat, main_pred, cascade_pred, fix_stats = _run_cascade_inference(
         mode, loader, main_obj, head_class_names, fix_models, device)
