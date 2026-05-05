@@ -5,12 +5,21 @@ model when the main model predicts a low-precision class. It discriminates
 among the actual GT labels that frequently get predicted as that class.
 
 Each entry maps a fix-name (used as CLI flag and saved-model directory) to:
-    "trigger":     the main prediction(s) that activate the fix model
-    "fix_classes": the GT labels the fix model is trained to distinguish
-                   (the trigger class is always the first entry)
-    "enabled_for": which main-model architectures this fix runs against
-                   when the cascade evaluator loads --fix-dir. Empty list
-                   disables the fix entirely.
+    "trigger":      the main prediction(s) that activate the fix model on
+                    every enabled architecture (base/default trigger set)
+    "fix_classes":  the GT labels the fix model is trained to distinguish
+                    (the first entry is the canonical "primary" trigger;
+                    used for run_train.py checkpoint metadata)
+    "enabled_for":  which main-model architectures this fix runs against
+                    when the cascade evaluator loads --fix-dir. Empty list
+                    disables the fix entirely.
+    "extra_triggers_by_arch":  optional, dict of {arch: [extra trigger
+                    class names]} that ADD to the base trigger set for
+                    specific architectures. Used when a fix has a wider
+                    operating envelope on one arch than another (e.g.
+                    invasive_tumor activates on Prolif everywhere but
+                    additionally on InvT for stagewise — InvT trigger was
+                    net-negative on flat/e2e in the verification run).
 
 Fix-classes were derived from per-prediction GT distribution analysis on
 v3_defer and v4_aux (results/e2e/*/error_analysis.txt) — the structural
@@ -39,7 +48,16 @@ FIX_CONFIGS = {
         # training data covers BOTH "main says InvT" and "main says Prolif" cases
         # (when main says Prolif on flat v2, GT is InvT 68% / Prolif 12% / Stromal 9%
         # — directly inside fix_invasive_tumor's training distribution).
+        # Base trigger = Prolif (net-positive on all archs in verification).
+        # InvT trigger added only for stagewise: stagewise's main never predicts
+        # Prolif (Prolif F1=0), so the Prolif trigger fires 0 times — InvT is
+        # the only viable trigger for this fix on stagewise. On flat/e2e, the
+        # InvT trigger was net -274 / -639 in earlier verification, so it stays
+        # off there.
         "trigger": ["Prolif_Invasive_Tumor"],
+        "extra_triggers_by_arch": {
+            "stagewise": ["Invasive_Tumor"],
+        },
         "fix_classes": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "Stromal"],
         "enabled_for": ["flat", "e2e", "stagewise"],
     },
@@ -79,9 +97,31 @@ def get_config(fix_name: str) -> dict:
 
 
 def get_triggers(fix_name: str) -> list[str]:
-    """Return the list of main-prediction class names that activate this fix model."""
+    """Base trigger set (architecture-agnostic). For arch-aware triggers use
+    `get_triggers_for(fix_name, main_arch)`."""
     trig = get_config(fix_name)["trigger"]
     return [trig] if isinstance(trig, str) else list(trig)
+
+
+def get_triggers_for(fix_name: str, main_arch: str) -> list[str]:
+    """Effective trigger set for this fix on the given main architecture.
+
+    Returns base triggers plus any `extra_triggers_by_arch[main_arch]` entries.
+    Returns an empty list if the fix is disabled for this arch.
+    """
+    if not is_enabled_for(fix_name, main_arch):
+        return []
+    cfg = get_config(fix_name)
+    base = cfg["trigger"]
+    base_list = [base] if isinstance(base, str) else list(base)
+    extras = cfg.get("extra_triggers_by_arch", {}).get(main_arch, [])
+    seen = set()
+    out = []
+    for t in list(base_list) + list(extras):
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
 
 
 def trigger_to_fix_name(predicted_class: str) -> str | None:
