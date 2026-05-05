@@ -1,10 +1,11 @@
 """End-to-end cascade evaluation: main model + fix-model refinement.
 
-Auto-detects whether the main checkpoint is e2e hierarchical or flat
-13-class and routes inference accordingly. The fix-model cascade is
-identical regardless of main architecture — fix models operate on raw
-images and are blind to whether the trigger came from a flat softmax
-or an e2e lineage→subtype routing.
+Auto-detects whether the main checkpoint is e2e hierarchical, flat
+13-class, or stagewise (4 chained heads) and routes inference
+accordingly. The fix-model cascade is identical regardless of main
+architecture — fix models operate on raw images and are blind to
+whether the trigger came from a flat softmax, e2e lineage→subtype
+routing, or stagewise L1→L2 chaining.
 
 Compares:
   * main-only predictions
@@ -36,6 +37,16 @@ Usage:
         --split val \
         --metadata-dir Data/metadata_code \
         --output results/flat/vit_b128_v2_weights/cascade_report.txt
+
+    # stagewise + cascade — point --weights at the parent dir holding the
+    # 4 task subdirs, OR at any single stagewise checkpoint (siblings auto-
+    # discovered from its parent's parent).
+    python scripts/evaluate_cascade.py \
+        --weights saved_models/stagewise \
+        --splits-dir pipeline/stagewise/splits \
+        --fix-dir saved_models/fix \
+        --split val \
+        --output results/stagewise/cascade_report.txt
 """
 import argparse
 import re
@@ -58,6 +69,9 @@ from pipeline.fix.model import create_fix_model  # noqa: E402
 ALL_SUBTYPES = [s for lin in cfg.LINEAGES for s in cfg.SUBTYPE_MAP[lin]]
 N_CLASSES = len(ALL_SUBTYPES)
 SUBTYPE_TO_FLAT = {name: i for i, name in enumerate(ALL_SUBTYPES)}
+
+STAGEWISE_TASKS = ("l1_lineage", "l2_tumour", "l2_immune", "l2_stromal")
+STAGEWISE_L2_BY_LINEAGE = {"Tumour": "l2_tumour", "Immune": "l2_immune", "Stromal": "l2_stromal"}
 
 
 def _flat_label(lineage_idx: int, sub_local_idx: int) -> int:
@@ -100,6 +114,93 @@ def _detect_head(state_dict, architecture: str) -> str:
         if re.match(r"^classifier\.0\.weight$", k):
             return "mlp"
     return "linear"
+
+
+def _resolve_stagewise_dir(weights_path: Path) -> "Path | None":
+    """Return the directory holding the 4 stagewise task subdirs, or None."""
+    if weights_path.is_dir():
+        if all((weights_path / t).is_dir() for t in STAGEWISE_TASKS):
+            return weights_path
+        return None
+    try:
+        payload = torch.load(weights_path, map_location="cpu")
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("architecture") != "stagewise":
+        return None
+    parent = weights_path.parent.parent
+    if all((parent / t).is_dir() for t in STAGEWISE_TASKS):
+        return parent
+    return None
+
+
+def _setup_stagewise_main(args, device, stagewise_dir: Path):
+    """Load 4 stagewise heads + build a DataLoader from pipeline/stagewise/splits.
+
+    Returns (loader, models_dict, head_class_names_dict).
+    The dataset yields (image_tensor, gt_flat_idx) so it slots into the
+    same cascade routing logic as flat / e2e batches.
+    """
+    import pandas as pd  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+    from torch.utils.data import DataLoader, Dataset  # noqa: PLC0415
+    from torchvision import transforms  # noqa: PLC0415
+    from pipeline.stagewise.model import create_stagewise_model  # noqa: PLC0415
+
+    splits_dir = Path(args.splits_dir or "pipeline/stagewise/splits")
+    csv_path = splits_dir / f"{args.split}.csv"
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Stagewise eval needs {csv_path}; run pipeline.stagewise.split first.")
+    df = pd.read_csv(csv_path)
+    df = df[df["class_name"].isin(SUBTYPE_TO_FLAT)].reset_index(drop=True)
+    df["gt_flat_idx"] = df["class_name"].map(SUBTYPE_TO_FLAT).astype(int)
+
+    eval_tf = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+
+    class _DS(Dataset):
+        def __init__(self, frame): self.df = frame
+        def __len__(self): return len(self.df)
+        def __getitem__(self, idx):
+            row = self.df.iloc[idx]
+            with Image.open(row["filepath"]) as pil:
+                img = pil.convert("RGB")
+            return eval_tf(img), int(row["gt_flat_idx"])
+
+    loader = DataLoader(_DS(df), batch_size=args.batch_size, shuffle=False, num_workers=0)
+
+    models, head_class_names = {}, {}
+    for task in STAGEWISE_TASKS:
+        ckpt = torch.load(stagewise_dir / task / "best_checkpoint.pt", map_location=device)
+        m = create_stagewise_model(num_classes=ckpt["num_classes"]).to(device)
+        m.load_state_dict(ckpt["model_state"])
+        m.eval()
+        models[task] = m
+        head_class_names[task] = list(ckpt["class_names"])
+    return loader, models, head_class_names
+
+
+def _stagewise_batch_preds(stagewise_models, head_class_names, batch, device):
+    """Returns (images_on_device, main_flat_array, gt_flat_array) for stagewise batch."""
+    images, gt_idx = batch
+    images = images.to(device)
+    l1_pred = stagewise_models["l1_lineage"](images).argmax(dim=1).cpu().tolist()
+    l2_pred = {t: stagewise_models[t](images).argmax(dim=1).cpu().tolist()
+               for t in STAGEWISE_L2_BY_LINEAGE.values()}
+    l1_names = head_class_names["l1_lineage"]
+    B = images.size(0)
+    main_flat = np.empty(B, dtype=np.int64)
+    for i, lp in enumerate(l1_pred):
+        l2_task = STAGEWISE_L2_BY_LINEAGE[l1_names[lp]]
+        sub_name = head_class_names[l2_task][l2_pred[l2_task][i]]
+        main_flat[i] = SUBTYPE_TO_FLAT[sub_name]
+    gt_flat = (gt_idx.cpu().numpy() if torch.is_tensor(gt_idx)
+               else np.asarray(gt_idx)).astype(np.int64)
+    return images, main_flat, gt_flat
 
 
 def _setup_e2e_main(args, device, state_dict, backbone, head, spatial_dim, use_spatial, use_shape):
@@ -252,7 +353,12 @@ def _load_fix_models(fix_dir: Path, device):
 def parse_args():
     p = argparse.ArgumentParser(description="Evaluate cascade (main + fix models).")
     p.add_argument("--weights", required=True,
-                   help="Path to main best_checkpoint.pt (flat or e2e — auto-detected)")
+                   help="Path to main best_checkpoint.pt (flat / e2e auto-detected) — or, "
+                        "for stagewise, the parent directory holding l1_lineage/, l2_tumour/, "
+                        "l2_immune/, l2_stromal/.")
+    p.add_argument("--splits-dir", default=None,
+                   help="Stagewise only: directory with train.csv/val.csv/test.csv. "
+                        "Defaults to pipeline/stagewise/splits.")
     p.add_argument("--fix-dir", required=True, help="Directory containing fix-model subfolders")
     p.add_argument("--split", choices=["val", "test"], default="val")
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
@@ -262,15 +368,24 @@ def parse_args():
     return p.parse_args()
 
 
-def main():
-    args = parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}", file=sys.stderr)
+def _setup_main_model(args, device):
+    """Pick the right main-model setup path (stagewise / e2e / flat).
 
-    # ---- Load main checkpoint + auto-detect architecture ----
+    Returns (mode, loader, main_obj, head_class_names_or_None) where:
+      mode = "stagewise" | "e2e" | "flat"
+      main_obj is a single nn.Module for flat/e2e, or a dict of 4 nn.Modules
+      for stagewise.
+    """
     weights_path = Path(args.weights)
+    stagewise_dir = _resolve_stagewise_dir(weights_path)
+    if stagewise_dir is not None:
+        print(f"Main: arch=stagewise (4 heads under {stagewise_dir})", file=sys.stderr)
+        loader, models, head_class_names = _setup_stagewise_main(args, device, stagewise_dir)
+        return "stagewise", loader, models, head_class_names
+
     payload = torch.load(weights_path, map_location=device)
-    state_dict = payload["model_state"] if isinstance(payload, dict) and "model_state" in payload else payload
+    state_dict = (payload["model_state"]
+                  if isinstance(payload, dict) and "model_state" in payload else payload)
     architecture = _detect_architecture(state_dict)
     backbone = _detect_backbone(state_dict)
     head = _detect_head(state_dict, architecture)
@@ -283,138 +398,164 @@ def main():
               file=sys.stderr)
         loader, main_model = _setup_e2e_main(args, device, state_dict, backbone, head,
                                              spatial_dim, use_spatial, use_shape)
-    else:
-        print(f"Main: arch=flat, backbone={backbone}, head={head}", file=sys.stderr)
-        loader, main_model = _setup_flat_main(args, device, state_dict, backbone, head)
+        return "e2e", loader, main_model, None
 
-    print(f"Loader: {args.split} | {len(loader)} batches", file=sys.stderr)
+    print(f"Main: arch=flat, backbone={backbone}, head={head}", file=sys.stderr)
+    loader, main_model = _setup_flat_main(args, device, state_dict, backbone, head)
+    return "flat", loader, main_model, None
 
-    # ---- Load fix models ----
-    fix_models = _load_fix_models(Path(args.fix_dir), device)
-    print(f"Loaded {len(fix_models)} fix models: {sorted(fix_models)}", file=sys.stderr)
 
-    # ---- Inference loop with cascade ----
-    gt_flat, main_pred, cascade_pred = [], [], []
+def _apply_fix_to_batch(images, batch_main_flat, batch_gt_flat, fix_models, fix_stats):
+    """Run every loaded fix model on the matching subset of the batch and
+    return (cascade_pred_array). Mutates fix_stats in place."""
+    batch_cascade_flat = batch_main_flat.copy()
+    for trigger, bundle in fix_models.items():
+        trigger_idx = SUBTYPE_TO_FLAT[trigger]
+        mask = batch_main_flat == trigger_idx
+        if not mask.any():
+            continue
+        triggered_pos = np.nonzero(mask)[0]
+        triggered_imgs = images[triggered_pos]
+        fix_logits = bundle["model"](triggered_imgs)
+        fix_pred_local = fix_logits.argmax(dim=1).cpu().numpy()
+        refined = np.array([
+            SUBTYPE_TO_FLAT[bundle["fix_classes"][int(p)]] for p in fix_pred_local
+        ], dtype=np.int64)
+        batch_cascade_flat[triggered_pos] = refined
+
+        fix_stats[trigger]["triggered"] += int(mask.sum())
+        fix_stats[trigger]["flipped"] += int((refined != batch_main_flat[triggered_pos]).sum())
+        main_correct = batch_main_flat[triggered_pos] == batch_gt_flat[triggered_pos]
+        cascade_correct = refined == batch_gt_flat[triggered_pos]
+        fix_stats[trigger]["rescued"] += int((~main_correct & cascade_correct).sum())
+        fix_stats[trigger]["broken"] += int((main_correct & ~cascade_correct).sum())
+    return batch_cascade_flat
+
+
+def _run_cascade_inference(mode, loader, main_obj, head_class_names, fix_models, device):
+    """Drive the inference loop for any of the three architectures.
+
+    Returns (gt_flat, main_pred, cascade_pred, fix_stats) as numpy arrays.
+    """
     fix_stats = {trigger: {"triggered": 0, "flipped": 0, "rescued": 0, "broken": 0}
                  for trigger in fix_models}
+    gt_flat, main_pred, cascade_pred = [], [], []
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(loader, 1):
-            if architecture == "e2e":
-                images, batch_main_flat, batch_gt_flat = _e2e_batch_preds(main_model, batch, device)
+            if mode == "stagewise":
+                images, batch_main, batch_gt = _stagewise_batch_preds(
+                    main_obj, head_class_names, batch, device)
+            elif mode == "e2e":
+                images, batch_main, batch_gt = _e2e_batch_preds(main_obj, batch, device)
             else:
-                images, batch_main_flat, batch_gt_flat = _flat_batch_preds(main_model, batch, device)
+                images, batch_main, batch_gt = _flat_batch_preds(main_obj, batch, device)
 
-            # Cascade: for each fix trigger, find samples where main predicted that class
-            batch_cascade_flat = batch_main_flat.copy()
-            for trigger, bundle in fix_models.items():
-                trigger_idx = SUBTYPE_TO_FLAT[trigger]
-                mask = batch_main_flat == trigger_idx
-                if not mask.any():
-                    continue
-                triggered_pos = np.where(mask)[0]
-                triggered_imgs = images[triggered_pos]
-                fix_logits = bundle["model"](triggered_imgs)
-                fix_pred_local = fix_logits.argmax(dim=1).cpu().numpy()
-                # Map local fix_classes index → flat label
-                refined = np.array([
-                    SUBTYPE_TO_FLAT[bundle["fix_classes"][int(p)]]
-                    for p in fix_pred_local
-                ], dtype=np.int64)
-                batch_cascade_flat[triggered_pos] = refined
-
-                # Update fix stats
-                fix_stats[trigger]["triggered"] += int(mask.sum())
-                flipped = refined != batch_main_flat[triggered_pos]
-                fix_stats[trigger]["flipped"] += int(flipped.sum())
-                # Rescue / regression
-                main_correct = batch_main_flat[triggered_pos] == batch_gt_flat[triggered_pos]
-                cascade_correct = refined == batch_gt_flat[triggered_pos]
-                fix_stats[trigger]["rescued"] += int((~main_correct & cascade_correct).sum())
-                fix_stats[trigger]["broken"] += int((main_correct & ~cascade_correct).sum())
-
-            gt_flat.extend(batch_gt_flat.tolist())
-            main_pred.extend(batch_main_flat.tolist())
-            cascade_pred.extend(batch_cascade_flat.tolist())
+            batch_cascade = _apply_fix_to_batch(images, batch_main, batch_gt,
+                                                fix_models, fix_stats)
+            gt_flat.extend(batch_gt.tolist())
+            main_pred.extend(batch_main.tolist())
+            cascade_pred.extend(batch_cascade.tolist())
 
             if batch_idx % 20 == 0 or batch_idx == len(loader):
                 print(f"  batch {batch_idx}/{len(loader)}  (samples={len(gt_flat)})",
                       file=sys.stderr)
+    return (np.array(gt_flat), np.array(main_pred), np.array(cascade_pred), fix_stats)
 
-    gt_flat = np.array(gt_flat)
-    main_pred = np.array(main_pred)
-    cascade_pred = np.array(cascade_pred)
 
-    # ---- Build the report ----
+def _aggregate_metrics(gt, pred):
     labels_list = list(range(N_CLASSES))
-    main_acc = accuracy_score(gt_flat, main_pred)
-    cascade_acc = accuracy_score(gt_flat, cascade_pred)
-    main_macro = f1_score(gt_flat, main_pred, labels=labels_list, average="macro", zero_division=0)
-    cascade_macro = f1_score(gt_flat, cascade_pred, labels=labels_list, average="macro", zero_division=0)
-    main_weighted = f1_score(gt_flat, main_pred, labels=labels_list, average="weighted", zero_division=0)
-    cascade_weighted = f1_score(gt_flat, cascade_pred, labels=labels_list, average="weighted", zero_division=0)
-    main_per = f1_score(gt_flat, main_pred, labels=labels_list, average=None, zero_division=0)
-    cascade_per = f1_score(gt_flat, cascade_pred, labels=labels_list, average=None, zero_division=0)
-    main_prec = precision_score(gt_flat, main_pred, labels=labels_list, average=None, zero_division=0)
-    cascade_prec = precision_score(gt_flat, cascade_pred, labels=labels_list, average=None, zero_division=0)
-    main_rec = recall_score(gt_flat, main_pred, labels=labels_list, average=None, zero_division=0)
-    cascade_rec = recall_score(gt_flat, cascade_pred, labels=labels_list, average=None, zero_division=0)
-    supports = [int((gt_flat == c).sum()) for c in labels_list]
+    return {
+        "acc": accuracy_score(gt, pred),
+        "macro": f1_score(gt, pred, labels=labels_list, average="macro", zero_division=0),
+        "weighted": f1_score(gt, pred, labels=labels_list, average="weighted", zero_division=0),
+        "per_f1": f1_score(gt, pred, labels=labels_list, average=None, zero_division=0),
+        "per_p": precision_score(gt, pred, labels=labels_list, average=None, zero_division=0),
+        "per_r": recall_score(gt, pred, labels=labels_list, average=None, zero_division=0),
+    }
 
-    lines = []
-    lines.append("=" * 78)
-    lines.append(f"Cascade evaluation  ({args.split} split)")
-    lines.append(f"Main weights: {weights_path}")
-    lines.append(f"Fix dir:      {args.fix_dir}  ({len(fix_models)} fix models loaded)")
-    lines.append(f"Total samples: {len(gt_flat)}")
-    lines.append("=" * 78)
-    lines.append("")
 
-    # Aggregate metrics
-    lines.append("Aggregate metrics:")
-    lines.append(f"  {'metric':<20s}  {'main-only':>10s}  {'cascade':>10s}  {'Δ':>8s}")
-    lines.append(f"  {'accuracy':<20s}  {main_acc:>10.4f}  {cascade_acc:>10.4f}  {(cascade_acc-main_acc)*100:>+7.2f}pp")
-    lines.append(f"  {'macro F1':<20s}  {main_macro:>10.4f}  {cascade_macro:>10.4f}  {(cascade_macro-main_macro)*100:>+7.2f}pp")
-    lines.append(f"  {'weighted F1':<20s}  {main_weighted:>10.4f}  {cascade_weighted:>10.4f}  {(cascade_weighted-main_weighted)*100:>+7.2f}pp")
-    lines.append("")
+def _build_report(args, weights_path, n_fix_loaded,
+                  gt_flat, main_pred, cascade_pred, fix_stats):
+    main_m = _aggregate_metrics(gt_flat, main_pred)
+    casc_m = _aggregate_metrics(gt_flat, cascade_pred)
+    supports = [int((gt_flat == c).sum()) for c in range(N_CLASSES)]
 
-    # Per-class F1 delta
-    lines.append("Per-class F1 (main-only → cascade):")
-    lines.append(f"  {'class':<25s}  {'support':>8s}  {'main F1':>8s}  {'cas F1':>8s}  {'Δ':>8s}  {'main P':>7s}  {'cas P':>7s}  {'main R':>7s}  {'cas R':>7s}")
+    lines = [
+        "=" * 78,
+        f"Cascade evaluation  ({args.split} split)",
+        f"Main weights: {weights_path}",
+        f"Fix dir:      {args.fix_dir}  ({n_fix_loaded} fix models loaded)",
+        f"Total samples: {len(gt_flat)}",
+        "=" * 78,
+        "",
+        "Aggregate metrics:",
+        f"  {'metric':<20s}  {'main-only':>10s}  {'cascade':>10s}  {'Δ':>8s}",
+        f"  {'accuracy':<20s}  {main_m['acc']:>10.4f}  {casc_m['acc']:>10.4f}  "
+        f"{(casc_m['acc']-main_m['acc'])*100:>+7.2f}pp",
+        f"  {'macro F1':<20s}  {main_m['macro']:>10.4f}  {casc_m['macro']:>10.4f}  "
+        f"{(casc_m['macro']-main_m['macro'])*100:>+7.2f}pp",
+        f"  {'weighted F1':<20s}  {main_m['weighted']:>10.4f}  {casc_m['weighted']:>10.4f}  "
+        f"{(casc_m['weighted']-main_m['weighted'])*100:>+7.2f}pp",
+        "",
+        "Per-class F1 (main-only → cascade):",
+        f"  {'class':<25s}  {'support':>8s}  {'main F1':>8s}  {'cas F1':>8s}  {'Δ':>8s}  "
+        f"{'main P':>7s}  {'cas P':>7s}  {'main R':>7s}  {'cas R':>7s}",
+    ]
     for c, name in enumerate(ALL_SUBTYPES):
-        delta = (cascade_per[c] - main_per[c]) * 100
+        delta = (casc_m["per_f1"][c] - main_m["per_f1"][c]) * 100
         marker = " ←" if abs(delta) >= 1.0 else ""
         lines.append(
             f"  {name:<25s}  {supports[c]:>8d}  "
-            f"{main_per[c]:>8.4f}  {cascade_per[c]:>8.4f}  {delta:>+7.2f}pp  "
-            f"{main_prec[c]:>7.3f}  {cascade_prec[c]:>7.3f}  "
-            f"{main_rec[c]:>7.3f}  {cascade_rec[c]:>7.3f}{marker}"
+            f"{main_m['per_f1'][c]:>8.4f}  {casc_m['per_f1'][c]:>8.4f}  {delta:>+7.2f}pp  "
+            f"{main_m['per_p'][c]:>7.3f}  {casc_m['per_p'][c]:>7.3f}  "
+            f"{main_m['per_r'][c]:>7.3f}  {casc_m['per_r'][c]:>7.3f}{marker}"
         )
-    lines.append("")
 
-    # Per-fix breakdown
-    lines.append("=" * 78)
-    lines.append("Per-fix-model breakdown:")
-    lines.append("=" * 78)
-    lines.append(f"  {'trigger class':<25s}  {'triggered':>10s}  {'flipped':>8s}  "
-                 f"{'rescued':>8s}  {'broken':>8s}  {'net':>8s}")
-    for trigger, stats in sorted(fix_stats.items(),
-                                  key=lambda kv: -kv[1]["triggered"]):
+    lines += ["",
+              "=" * 78,
+              "Per-fix-model breakdown:",
+              "=" * 78,
+              f"  {'trigger class':<25s}  {'triggered':>10s}  {'flipped':>8s}  "
+              f"{'rescued':>8s}  {'broken':>8s}  {'net':>8s}"]
+    for trigger, stats in sorted(fix_stats.items(), key=lambda kv: -kv[1]["triggered"]):
         net = stats["rescued"] - stats["broken"]
-        marker = "  ✓ helpful" if net > 0 else ("  ✗ harmful" if net < 0 else "")
+        if net > 0:
+            marker = "  ✓ helpful"
+        elif net < 0:
+            marker = "  ✗ harmful"
+        else:
+            marker = ""
         lines.append(
             f"  {trigger:<25s}  {stats['triggered']:>10d}  {stats['flipped']:>8d}  "
             f"{stats['rescued']:>8d}  {stats['broken']:>8d}  {net:>+8d}{marker}"
         )
-    lines.append("")
-    lines.append("Where:")
-    lines.append("  triggered = # samples on which main predicted the fix-trigger class")
-    lines.append("  flipped   = # of those where the fix model produced a different class")
-    lines.append("  rescued   = # main was wrong AND cascade is correct (a true save)")
-    lines.append("  broken    = # main was correct AND cascade is wrong (a regression)")
-    lines.append("  net       = rescued − broken (positive = fix is doing net good)")
+    lines += ["",
+              "Where:",
+              "  triggered = # samples on which main predicted the fix-trigger class",
+              "  flipped   = # of those where the fix model produced a different class",
+              "  rescued   = # main was wrong AND cascade is correct (a true save)",
+              "  broken    = # main was correct AND cascade is wrong (a regression)",
+              "  net       = rescued − broken (positive = fix is doing net good)"]
+    return "\n".join(lines)
 
-    report = "\n".join(lines)
+
+def main():
+    args = parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}", file=sys.stderr)
+
+    mode, loader, main_obj, head_class_names = _setup_main_model(args, device)
+    print(f"Loader: {args.split} | {len(loader)} batches", file=sys.stderr)
+
+    fix_models = _load_fix_models(Path(args.fix_dir), device)
+    print(f"Loaded {len(fix_models)} fix models: {sorted(fix_models)}", file=sys.stderr)
+
+    gt_flat, main_pred, cascade_pred, fix_stats = _run_cascade_inference(
+        mode, loader, main_obj, head_class_names, fix_models, device)
+
+    report = _build_report(args, Path(args.weights), len(fix_models),
+                           gt_flat, main_pred, cascade_pred, fix_stats)
     print(report)
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)

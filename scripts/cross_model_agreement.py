@@ -21,14 +21,19 @@ Outputs:
   - {output_dir}/predictions_dump.npz          (saved arrays for downstream
                                                  spatial mapping by direction A)
 
+Different architectures (flat / e2e / stagewise) can be mixed freely.
+For stagewise, point --weights at the parent dir holding the 4 task
+subdirs (or any single stagewise checkpoint — siblings auto-discovered).
+
 Usage:
     python scripts/cross_model_agreement.py \
         --weights saved_models/flat/vit_b128_v2_weights/best_checkpoint.pt \
-                  saved_models/e2e/vit_b128_v3_defer/best_checkpoint.pt \
                   saved_models/e2e/vit_b128_v4_aux/best_checkpoint.pt \
-        --names   flat_v2 e2e_v3 e2e_v4 \
+                  saved_models/stagewise \
+        --names   flat_v2 e2e_v4 stagewise \
         --split   test \
         --metadata-dir Data/metadata_code \
+        --splits-dir pipeline/stagewise/splits \
         --output-dir results/findings/cross_model_agreement_test
 """
 import argparse
@@ -48,6 +53,10 @@ from pipeline.lib import config as cfg  # noqa: E402
 
 ALL_SUBTYPES = [s for lin in cfg.LINEAGES for s in cfg.SUBTYPE_MAP[lin]]
 N_CLASSES = len(ALL_SUBTYPES)
+SUBTYPE_TO_FLAT = {name: i for i, name in enumerate(ALL_SUBTYPES)}
+
+STAGEWISE_TASKS = ("l1_lineage", "l2_tumour", "l2_immune", "l2_stromal")
+STAGEWISE_L2_BY_LINEAGE = {"Tumour": "l2_tumour", "Immune": "l2_immune", "Stromal": "l2_stromal"}
 
 
 def _flat_label(lineage_idx: int, sub_local_idx: int) -> int:
@@ -196,10 +205,97 @@ def _predict_flat(weights_path: Path, args, device):
     return paths, np.array(gt_flat, dtype=np.int64), np.array(pred_flat, dtype=np.int64)
 
 
+def _resolve_stagewise_dir(weights_path: Path) -> "Path | None":
+    if weights_path.is_dir():
+        if all((weights_path / t).is_dir() for t in STAGEWISE_TASKS):
+            return weights_path
+        return None
+    try:
+        payload = torch.load(weights_path, map_location="cpu")
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("architecture") != "stagewise":
+        return None
+    parent = weights_path.parent.parent
+    if all((parent / t).is_dir() for t in STAGEWISE_TASKS):
+        return parent
+    return None
+
+
+def _predict_stagewise(stagewise_dir: Path, args, device):
+    """Returns (paths, gt_flat, pred_flat) using L1→L2 chained inference."""
+    import pandas as pd  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+    from torch.utils.data import DataLoader, Dataset  # noqa: PLC0415
+    from torchvision import transforms  # noqa: PLC0415
+    from pipeline.stagewise.model import create_stagewise_model  # noqa: PLC0415
+
+    splits_dir = Path(args.splits_dir or "pipeline/stagewise/splits")
+    csv_path = splits_dir / f"{args.split}.csv"
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            f"Stagewise eval needs {csv_path}; run pipeline.stagewise.split first.")
+    df = pd.read_csv(csv_path)
+    df = df[df["class_name"].isin(SUBTYPE_TO_FLAT)].reset_index(drop=True)
+    df["gt_flat_idx"] = df["class_name"].map(SUBTYPE_TO_FLAT).astype(int)
+
+    eval_tf = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+
+    class _DS(Dataset):
+        def __init__(self, frame): self.df = frame
+        def __len__(self): return len(self.df)
+        def __getitem__(self, idx):
+            row = self.df.iloc[idx]
+            with Image.open(row["filepath"]) as pil:
+                img = pil.convert("RGB")
+            return eval_tf(img), int(row["gt_flat_idx"])
+
+    loader = DataLoader(_DS(df), batch_size=args.batch_size, shuffle=False, num_workers=0)
+    paths = df["filepath"].tolist()
+    print(f"  stagewise: {len(paths)} samples from {csv_path}", file=sys.stderr)
+
+    heads, head_class_names = {}, {}
+    for task in STAGEWISE_TASKS:
+        ckpt = torch.load(stagewise_dir / task / "best_checkpoint.pt", map_location=device)
+        m = create_stagewise_model(num_classes=ckpt["num_classes"]).to(device)
+        m.load_state_dict(ckpt["model_state"])
+        m.eval()
+        heads[task] = m
+        head_class_names[task] = list(ckpt["class_names"])
+    l1_names = head_class_names["l1_lineage"]
+
+    gt_flat, pred_flat = [], []
+    with torch.no_grad():
+        for batch_idx, (images, gt_idx) in enumerate(loader, 1):
+            images = images.to(device)
+            l1_pred = heads["l1_lineage"](images).argmax(dim=1).cpu().tolist()
+            l2_pred = {t: heads[t](images).argmax(dim=1).cpu().tolist()
+                       for t in STAGEWISE_L2_BY_LINEAGE.values()}
+            for i, lp in enumerate(l1_pred):
+                l2_task = STAGEWISE_L2_BY_LINEAGE[l1_names[lp]]
+                sub_name = head_class_names[l2_task][l2_pred[l2_task][i]]
+                pred_flat.append(SUBTYPE_TO_FLAT[sub_name])
+                gt_flat.append(int(gt_idx[i].item()))
+            if batch_idx % 25 == 0 or batch_idx == len(loader):
+                print(f"    batch {batch_idx}/{len(loader)}  ({len(gt_flat)} done)",
+                      file=sys.stderr)
+    return paths, np.array(gt_flat, dtype=np.int64), np.array(pred_flat, dtype=np.int64)
+
+
 def _predict(weights_path: Path, args, device):
-    """Auto-route to flat or e2e helper, returns (paths, gt, pred)."""
+    """Auto-route to stagewise / e2e / flat helper. Returns (paths, gt, pred)."""
+    stagewise_dir = _resolve_stagewise_dir(weights_path)
+    if stagewise_dir is not None:
+        print(f"  arch=stagewise (4 heads under {stagewise_dir})", file=sys.stderr)
+        return _predict_stagewise(stagewise_dir, args, device)
+
     payload = torch.load(weights_path, map_location=device)
-    state_dict = payload["model_state"] if isinstance(payload, dict) and "model_state" in payload else payload
+    state_dict = (payload["model_state"]
+                  if isinstance(payload, dict) and "model_state" in payload else payload)
     architecture = _detect_architecture(state_dict)
     if architecture == "e2e":
         return _predict_e2e(weights_path, args, device)
@@ -224,9 +320,14 @@ def _categorise_row(gt: int, preds: np.ndarray) -> str:
 def parse_args():
     p = argparse.ArgumentParser(description="Cross-model agreement analysis.")
     p.add_argument("--weights", nargs="+", required=True,
-                   help="Paths to N model checkpoints (>= 2). Different architectures OK.")
+                   help="Paths to N model checkpoints (>= 2). flat / e2e / stagewise can be "
+                        "mixed freely; for stagewise pass the parent dir holding the 4 task "
+                        "subdirs (e.g. saved_models/stagewise) or any single task checkpoint.")
     p.add_argument("--names", nargs="+", default=None,
                    help="Short labels for each model (default: derived from path).")
+    p.add_argument("--splits-dir", default=None,
+                   help="Stagewise only: directory with train.csv/val.csv/test.csv. "
+                        "Defaults to pipeline/stagewise/splits.")
     p.add_argument("--split", choices=["val", "test"], default="test")
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
     p.add_argument("--metadata-dir", default=None)
@@ -245,7 +346,8 @@ def main():
         raise ValueError("Need at least 2 model checkpoints for agreement analysis.")
 
     if args.names is None:
-        args.names = [Path(w).parent.name for w in args.weights]
+        args.names = [(Path(w).name if Path(w).is_dir() else Path(w).parent.name)
+                      for w in args.weights]
     if len(args.names) != len(args.weights):
         raise ValueError("--names count must match --weights count.")
 
