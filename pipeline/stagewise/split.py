@@ -32,6 +32,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import random
 import sys
 from collections import Counter
 from pathlib import Path
@@ -225,13 +226,23 @@ def main():
     print("=" * 60)
 
     # _split_indices_spatial expects samples = list of (path, lineage_idx, sub_local_idx).
-    # Build that representation from df_clean — we use a temporary lineage_idx
-    # (alphabetical 0..2) and sub_local_idx within that lineage.
-    lin_to_idx = {lin: i for i, lin in enumerate(sorted(cfg.LINEAGES))}
+    # The lineage_idx MUST match cfg.LINEAGE_TO_INDEX (the encoding build_loaders
+    # uses); using a different mapping here makes sklearn's stratified
+    # train_test_split draw a different partition from the same seed, breaking
+    # the byte-identical-split invariant with the flat / e2e baselines.
+    lin_to_idx = cfg.LINEAGE_TO_INDEX
     sub_local_idx = {}
     for lin in cfg.LINEAGES:
         for j, sub in enumerate(sorted(cfg.SUBTYPE_MAP[lin])):
             sub_local_idx[sub] = j
+    # Match build_loaders: shuffle df_clean (and therefore samples) before the
+    # spatial split so any tile-majority-lineage tie is broken in the same
+    # order. random.sample(range(N), N) consumes the same RNG state as
+    # random.sample(samples, N), so this is byte-equivalent to the flat / e2e
+    # shuffle even though we operate on df_clean here.
+    random.seed(args.seed)
+    shuffle_order = random.sample(range(len(df_clean)), len(df_clean))
+    df_clean = df_clean.iloc[shuffle_order].reset_index(drop=True)
     samples = [
         (Path(row["filepath"]), lin_to_idx[row["lineage"]], sub_local_idx[row["class_name"]])
         for _, row in df_clean.iterrows()
