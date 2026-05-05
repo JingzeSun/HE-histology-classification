@@ -82,21 +82,42 @@ WEIGHTS=saved_models/e2e/vit_b128_v4_aux/best_checkpoint.pt
 
 ### Fill in (record what main predicted, what cascade refined to, whether fix fired)
 
-| # | GT | main pred | main conf | fix triggered? | refined pred | refined conf | correct after cascade? |
-|---|---|---|---|---|---|---|---|
-| 1 | Invasive_Tumor | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 2 | DCIS_1 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 3 | DCIS_2 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 4 | T_Cells | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 5 | Myoepi_ACTA2+ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 6 | Macrophages_2 | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 7 | Perivascular-Like | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+#### Flat v2
+
+| # | GT | main pred | main conf | fix triggered? | refined pred | refined conf | correct? |
+|---|---|---|---:|---|---|---:|:-:|
+| 1 | Invasive_Tumor | Invasive_Tumor | 0.304 | ✓ invasive_tumor | Invasive_Tumor | 0.620 | ✓ |
+| 2 | DCIS_1 | DCIS_1 | 0.912 | ✓ dcis_1 | DCIS_1 | 0.843 | ✓ |
+| 3 | DCIS_2 | DCIS_2 | 0.573 | ✓ dcis_2 | DCIS_2 | 0.484 | ✓ borderline (Myoepi 0.465) |
+| 4 | T_Cells | Endothelial | 0.287 | ✗ no trigger | Endothelial | — | ✗ |
+| 5 | Myoepi_ACTA2+ | Myoepi_ACTA2+ | 0.463 | ✓ myoepi_acta2 | Myoepi_ACTA2+ | 0.439 | ✓ |
+| 6 | Macrophages_2 | Stromal | 0.493 | ✗ no trigger | Stromal | — | ✗ |
+| 7 | Perivascular-Like | Invasive_Tumor | 0.239 | ✓ invasive_tumor | Invasive_Tumor | 0.522 | ✗ |
+
+#### E2E v4
+
+| # | GT | main pred | main conf | fix triggered? | refined pred | refined conf | correct? |
+|---|---|---|---:|---|---|---:|:-:|
+| 1 | Invasive_Tumor | Invasive_Tumor | 0.540 | ✓ invasive_tumor | Invasive_Tumor | 0.620 | ✓ |
+| 2 | DCIS_1 | DCIS_1 | 0.985 | ✓ dcis_1 | DCIS_1 | 0.843 | ✓ (soft regression on conf) |
+| 3 | DCIS_2 | DCIS_2 | 0.881 | ✓ dcis_2 | DCIS_2 | 0.484 | ✓ (soft regression on conf) |
+| 4 | T_Cells | **Prolif_Invasive_Tumor** | 0.517 | ✓ **Plan A** (Prolif trigger) | Stromal | 0.609 | ✗ |
+| 5 | Myoepi_ACTA2+ | DCIS_2 | 0.664 | ✓ dcis_2 | **Myoepi_ACTA2+** | 0.528 | ✓ **TRUE RESCUE** |
+| 6 | Macrophages_2 | Stromal | 0.968 | ✗ no trigger | Stromal | — | ✗ |
+| 7 | Perivascular-Like | Invasive_Tumor | 0.673 | ✓ invasive_tumor | Invasive_Tumor | 0.522 | ✗ |
 
 ### Pass criteria for Step 1
 
-- ✅ All 5 fix models load (stderr shows 5 "Loaded fix model" lines on the first run)
-- ✅ At least 4 of the 5 fix triggers fire across the 7 images (samples 1–5 should each fire their corresponding fix; samples 6–7 may or may not fire depending on what main predicts)
-- ✅ Cascade does not crash on any sample
+- ✅ **All 5 fix models loaded** for both flat v2 and e2e v4 (stderr showed 5 `Loaded fix model` lines per run)
+- ✅ **All 5 fix triggers fired across the 7 images** (samples 1, 2, 3, 5, 7 each fired the expected fix on at least one main; sample 4 e2e v4 additionally fired the Plan A Prolif trigger)
+- ✅ **Cascade did not crash on any sample**
+- ✅ **Plan A multi-trigger verified live** — sample 4 on e2e v4 saw `(trigger='Prolif_Invasive_Tumor')` in stderr, confirming the multi-trigger routing is wired correctly
+- ✅ **One true rescue** observed on e2e v4 sample 5: main misclassified Myoepi_ACTA2+ as DCIS_2, fix_dcis_2 looked at the image and correctly produced Myoepi_ACTA2+
+
+### Things to watch in Step 2 (predicted from Step 1)
+
+- **Soft regressions on already-correct samples** (e.g. v4 sample 3: main 0.881 → fix 0.484 same answer): macro F1 will not change but ECE will rise. These are not regressions in the rescue/broken sense.
+- **No coverage for**: Endothelial (sample 4 flat), Stromal (sample 6 both), Periv (sample 7 both). Cascade can't help when main predicts a non-trigger class. These cases set a hard ceiling on what the current 5-fix cascade can achieve.
 
 If any fix fails to load or the script crashes, debug before continuing to Step 2.
 
