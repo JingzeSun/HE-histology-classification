@@ -1,0 +1,40 @@
+Gene-baseline evaluation (test split)
+weights: saved_models/gene_baseline/marker_roi/holdout_DCIS2C/best_checkpoint.pt
+variant: marker
+n_genes: 12
+n_eval:  8720
+
+Lineage metrics:
+macro_f1: 0.8741730125822967
+balanced_accuracy: 0.8867954483383903
+top2_accuracy: 0.9913990825688074
+top2_accuracy: 0.9913990825688074
+
+Subtype metrics:
+macro_f1: 0.525176820373209
+precision_per_class: [0.024725274725274724, 0.0, 0.2556390977443609, 0.9544426494345719, 0.7171717171717171, 0.5238095238095238, 0.6487179487179487, 0.0, 0.843520782396088, 0.6828571428571428, 0.8427876823338736, 0.34831460674157305, 0.9021164021164021]
+recall_per_class: [0.4675324675324675, 0.0, 0.15560640732265446, 0.6651655032650304, 0.8377581120943953, 0.88, 0.6693121693121693, 0.0, 0.8778625954198473, 0.8356643356643356, 0.859504132231405, 0.47692307692307695, 0.8017241379310345]
+f1_per_class: [0.046966731898238745, 0.0, 0.1934566145092461, 0.7839702760084926, 0.7727891156462585, 0.6567164179104478, 0.6588541666666666, 0.0, 0.8603491271820449, 0.7515723270440252, 0.851063829787234, 0.4025974025974026, 0.8489626556016597]
+support_per_class: [77, 1, 437, 4441, 339, 100, 378, 36, 393, 572, 605, 65, 1276]
+
+Hierarchical metrics:
+lineage_acc: 0.9178899082568808
+subtype_acc: 0.7079128440366973
+hierarchical_accuracy: 0.6972477064220184
+
+ECE: 0.08471632260111495
+
+Lineage-level recall per subtype:
+  Tumour/Invasive_Tumor            (n=   77) -> recall=0.935  [Tumour=0.94, Immune=0.03, Stromal=0.04]
+  Tumour/Prolif_Invasive_Tumor     (n=    1) -> recall=1.000  [Tumour=1.00, Immune=0.00, Stromal=0.00]
+  Tumour/DCIS_1                    (n=  437) -> recall=0.918  [Tumour=0.92, Immune=0.04, Stromal=0.04]
+  Tumour/DCIS_2                    (n= 4441) -> recall=0.949  [Tumour=0.95, Immune=0.01, Stromal=0.04]
+  Immune/T_Cells                   (n=  339) -> recall=0.870  [Tumour=0.02, Immune=0.87, Stromal=0.11]
+  Immune/B_Cells                   (n=  100) -> recall=0.940  [Tumour=0.02, Immune=0.94, Stromal=0.04]
+  Immune/Macrophages_1             (n=  378) -> recall=0.733  [Tumour=0.08, Immune=0.73, Stromal=0.18]
+  Immune/Macrophages_2             (n=   36) -> recall=0.778  [Tumour=0.06, Immune=0.78, Stromal=0.17]
+  Stromal/Endothelial               (n=  393) -> recall=0.982  [Tumour=0.00, Immune=0.02, Stromal=0.98]
+  Stromal/Myoepi_ACTA2+             (n=  572) -> recall=0.942  [Tumour=0.03, Immune=0.03, Stromal=0.94]
+  Stromal/Myoepi_KRT15+             (n=  605) -> recall=0.894  [Tumour=0.09, Immune=0.01, Stromal=0.89]
+  Stromal/Perivascular-Like         (n=   65) -> recall=0.954  [Tumour=0.03, Immune=0.02, Stromal=0.95]
+  Stromal/Stromal                   (n= 1276) -> recall=0.858  [Tumour=0.01, Immune=0.13, Stromal=0.86]
