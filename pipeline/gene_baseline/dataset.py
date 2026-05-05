@@ -1,25 +1,60 @@
-"""Gene-baseline dataset.
+"""Gene-baseline dataset (Plan B — uses Janesick Fig 4b-d).
 
-Pairs each H&E cell (already on disk as `Data/<class>/cell_<id>_<size>.png`)
-with its Xenium gene-count vector from `Data/xenium_rep1/cell_feature_matrix.h5`,
-applies the project-wide spatial split (same as flat / e2e / stagewise so
-all four pipelines see byte-identical train/val/test partitions), and yields
-`(gene_vector, label)` pairs.
+Why Plan B
+----------
+The H&E folder cell_ids on disk use Janesick's Barcode space
+(1..167,780, from Fig. 3e-j of the Janesick et al. 2023 Nat Comm
+supplement), NOT the original Xenium .h5 / cells.csv.gz cell_id space
+(1..892,966). The two ID spaces are not aligned, and direct spatial
+registration of fig3 vs cells.parquet was inconclusive (FFT phase
+correlation collapsed to a degenerate offset, transcript-count
+anchoring found only 15 candidate matches).
 
-Public API:
-  IHC_MARKERS                     12-gene IHC-like marker subset (verified
-                                  against gene_panel.json — all 12 present)
-  build_gene_data(...)            one-shot data prep, returns
-                                  (gene_matrix, labels, paths, gene_names, cell_ids)
-  GeneDataset                     PyTorch Dataset over a split's indices
-  build_gene_loaders(...)         convenience: train / val / test DataLoaders
-                                  via _split_indices_spatial(seed=42)
-  paired_cells_summary(...)       diagnostic — writes the audit numbers used
-                                  in XENIUM_PAIRING_FINDINGS.md
+Fig. 4b-d in `41467_2023_43458_MOESM4_ESM.xlsx` is the only table in
+this dataset where labels (`celltype`) and gene-expression columns are
+already pre-aligned per cell — eliminating the cross-modality matching
+risk altogether. Marker enrichment audit (2026-05-06) confirms clean
+signal:
+
+    CD8A  -> CD8+_T_Cells   (mean log1p = 1.333, top class)
+    TRAC  -> CD8+/CD4+_T_Cells (≈1.13, top 2)
+    MZB1  -> B_Cells        (1.306, top class)
+    PECAM1-> Endothelial    (1.698, top class)
+    VWF   -> Endothelial    (1.563, top class)
+    MYLK  -> Myoepi_ACTA2+  (1.913, top class)
+    KRT15 -> Myoepi_KRT15+  (2.050, top class)
+    POSTN -> Stromal        (2.466, top class)
+    FOXA1/GATA3 -> Tumour classes (top 3)
+
+Trade-offs
+----------
+* cells : 87,770 in Fig 4b-d -> ~84.5k after merging CD4+/CD8+_T_Cells
+          via FOLDER_TO_CANONICAL and dropping Unlabeled / hybrids /
+          EXCLUDED_FOLDERS (DCs, Mast_Cells).
+* genes : 33 (vs 300 in the full Xenium panel).
+* split : same spatial-tile *protocol* (fractions, seed, tile size)
+          as flat / e2e / stagewise, applied to Fig 4b-d's own
+          (x_centroid, y_centroid). NOT byte-identical cells across
+          pipelines because the H&E side and Fig 4b-d use different
+          cell_id spaces.
+
+Public API
+----------
+  IHC_MARKERS                     12-gene IHC-like marker subset
+                                  (chosen from the 33 Fig 4b-d genes)
+  ALL_SUBTYPES                    flat 13-class layout
+  SUBTYPE_TO_LINEAGE_IDX, SUBTYPE_TO_LOCAL_IDX
+  build_gene_data(...)            -> (gene_matrix, labels, gene_names,
+                                       cell_ids, coords)
+  GeneDataset                     in-memory tensor dataset
+  build_gene_loaders(...)         convenience: train/val/test loaders +
+                                   class_weights; returns the same
+                                   bundle dict shape as before so
+                                   run_train.py / run_eval.py do not
+                                   need to change.
 """
 from __future__ import annotations
 
-import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -32,27 +67,31 @@ if str(_PROJECT_ROOT) not in sys.path:
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import torch  # noqa: E402
+from sklearn.model_selection import train_test_split  # noqa: E402
 from torch.utils.data import DataLoader, Dataset  # noqa: E402
 
-# h5py / scipy.sparse are only needed inside _load_xenium_matrix; lazily
-# imported there so the module can be imported on systems where the
-# Xenium .h5 file isn't accessible (e.g. local laptop without h5py).
-
 from pipeline.lib import config as cfg  # noqa: E402
-from pipeline.lib.data_utils import _split_indices_spatial  # noqa: E402
 
 
-# 12-gene IHC-like marker subset, verified against gene_panel.json.
-# CD3D → CD3E (same receptor subunit; CD3D not in panel)
-# COL1A1 → POSTN (no collagen genes in panel; POSTN is the strongest CAF marker)
-# LUM added (gives stromal a 2nd channel since fibroblast genes are sparse)
+# 12-gene IHC-like marker subset chosen from the 33 Fig 4b-d genes.
+# Each marker was verified to be the top (or top-2) per its target
+# celltype in the marker-enrichment audit on 2026-05-06.
 IHC_MARKERS: Tuple[str, ...] = (
-    "CD3E", "MS4A1", "CD68", "CD163",
-    "KRT5", "KRT14", "ACTA2", "PECAM1",
-    "KRT8", "CDH1", "POSTN", "LUM",
+    "TRAC",     # T cells (TCR alpha constant — both CD4+ and CD8+)
+    "CD8A",     # CD8+ T cells
+    "MZB1",     # B cells
+    "CD68",     # macrophages 1 & 2
+    "PECAM1",   # endothelial
+    "VWF",      # endothelial
+    "ACTA2",    # smooth muscle / myoepithelial / perivascular
+    "MYLK",     # myoepithelial
+    "KRT15",    # basal / Myoepi_KRT15+
+    "FOXA1",    # luminal tumour
+    "GATA3",    # DCIS / luminal tumour
+    "POSTN",    # stromal / CAF
 )
 
-# Flat 13-class layout — same ordering as ALL_SUBTYPES in scripts/predict_celltype.
+# Flat 13-class layout — same ordering as scripts/predict_celltype etc.
 ALL_SUBTYPES: List[str] = [s for lin in cfg.LINEAGES for s in cfg.SUBTYPE_MAP[lin]]
 SUBTYPE_TO_FLAT: Dict[str, int] = {n: i for i, n in enumerate(ALL_SUBTYPES)}
 SUBTYPE_TO_LINEAGE_IDX: Dict[str, int] = {
@@ -66,217 +105,228 @@ SUBTYPE_TO_LOCAL_IDX: Dict[str, int] = {
     for local_idx, s in enumerate(cfg.SUBTYPE_MAP[lin])
 }
 
-CELL_ID_RE = re.compile(r"cell_(\d+)_")
+# Hybrid class names in Fig 4b-d use `&`, while config.HYBRID_SUBTYPES
+# uses `and`. Both spellings get filtered out along with Unlabeled and
+# anything in EXCLUDED_FOLDERS so the gene baseline only trains on the
+# 13 clean classes that flat / e2e / stagewise also use.
+_FIG4_HYBRIDS = {"T_Cell_&_Tumor_Hybrid", "Stromal_&_T_Cell_Hybrid"}
+_FIG4_DROP_CELLTYPES = (
+    set(cfg.EXCLUDED_FOLDERS)
+    | set(cfg.HYBRID_SUBTYPES)
+    | _FIG4_HYBRIDS
+    | {"Unlabeled"}
+)
+_FIG4_NON_GENE_COLS = {
+    "Barcode", "ROI_Membership", "celltype", "x_centroid", "y_centroid",
+}
 
 
 # =====================================================================
-# Step 1 — scan H&E folders to get the labelled cell list
+# Locate + load the Fig 4b-d sheet
 # =====================================================================
 
-def _resolve_class_folder(class_path: Path) -> "Optional[Tuple[str, str, str]]":
-    """Return (folder, canonical, lineage) if `class_path` is a clean 13-class
-    folder, else None. Encapsulates the EXCLUDED / HYBRID / canonical filter
-    so `_scan_paired_cells` doesn't have nested gating logic."""
-    if not class_path.is_dir():
-        return None
-    folder = class_path.name
-    if folder in cfg.EXCLUDED_FOLDERS or folder in cfg.HYBRID_SUBTYPES:
-        return None
-    canonical = cfg.FOLDER_TO_CANONICAL.get(folder, folder)
-    lineage = cfg.SUBTYPE_TO_LINEAGE.get(canonical)
-    if lineage is None or lineage not in cfg.LINEAGES:
-        return None
-    return folder, canonical, lineage
+def _locate_xlsx(metadata_dir: Path) -> Path:
+    p = metadata_dir / "41467_2023_43458_MOESM4_ESM.xlsx"
+    if not p.exists():
+        raise FileNotFoundError(
+            f"Janesick supplementary xlsx not found at {p}. "
+            f"This file is required for the gene-baseline dataset."
+        )
+    return p
 
 
-def _collect_folder_cells(class_path: Path, folder: str, canonical: str, lineage: str,
-                          seen_ids: set) -> Tuple[List[dict], int]:
-    """Iterate one class folder and return (rows, n_duplicates_skipped)."""
-    rows: List[dict] = []
-    duplicates = 0
-    for img in sorted(class_path.iterdir()):
-        if img.suffix.lower() != ".png":
-            continue
-        m = CELL_ID_RE.search(img.name)
-        if m is None:
-            continue
-        cid = int(m.group(1))
-        if cid in seen_ids:
-            duplicates += 1
-            continue
-        seen_ids.add(cid)
-        rows.append({
-            "cell_id": cid,
-            "filepath": str(img),
-            "folder": folder,
-            "class_name": canonical,
-            "lineage": lineage,
-            "flat_label": SUBTYPE_TO_FLAT[canonical],
-        })
-    return rows, duplicates
-
-
-def _scan_paired_cells(data_root: Path) -> pd.DataFrame:
-    """Walk Data/<class>/*.png, dedupe cell_id, return DataFrame with columns
-    [cell_id, filepath, folder, class_name, lineage, flat_label].
-
-    Honours config.EXCLUDED_FOLDERS, config.HYBRID_SUBTYPES, and
-    config.FOLDER_TO_CANONICAL — same filtering as flat / e2e / stagewise.
-    Cells that appear under multiple folders (a handful of hybrid-class
-    duplicates) are kept under the FIRST folder encountered (alphabetical).
-    """
-    rows: List[dict] = []
-    seen_ids: set = set()
-    duplicates = 0
-    for class_path in sorted(data_root.iterdir()):
-        info = _resolve_class_folder(class_path)
-        if info is None:
-            continue
-        folder, canonical, lineage = info
-        new_rows, dup = _collect_folder_cells(class_path, folder, canonical, lineage, seen_ids)
-        rows.extend(new_rows)
-        duplicates += dup
-    df = pd.DataFrame(rows).sort_values("cell_id").reset_index(drop=True)
-    if duplicates > 0:
-        print(f"[gene_baseline] dropped {duplicates} duplicate cell_ids "
-              f"(cells appearing in multiple folders)", file=sys.stderr)
-    return df
+def _load_fig4(metadata_dir: Path) -> pd.DataFrame:
+    """Read the `Fig. 4b-d` sheet, robust to dash-character variations
+    in the sheet name (the original file uses an en-dash with possible
+    trailing whitespace; ASCII hyphen does not match)."""
+    xlsx_path = _locate_xlsx(metadata_dir)
+    xls = pd.ExcelFile(xlsx_path)
+    target = next(
+        (s for s in xls.sheet_names
+         if "Fig" in s and "4" in s and "b" in s.lower() and "d" in s.lower()),
+        None,
+    )
+    if target is None:
+        raise RuntimeError(
+            f"No 'Fig. 4b-d'-like sheet in {xlsx_path}. "
+            f"Sheets present: {xls.sheet_names}"
+        )
+    return pd.read_excel(xls, sheet_name=target)
 
 
 # =====================================================================
-# Step 2 — load Xenium gene-count matrix
-# =====================================================================
-
-def _load_xenium_matrix(h5_path: Path) -> Tuple[np.ndarray, List[str], List[int]]:
-    """Read 10x Xenium cell_feature_matrix.h5 → (dense_matrix, gene_names, cell_ids).
-
-    The 10x HDF5 layout for Xenium output:
-        /matrix/data         CSC values
-        /matrix/indices      CSC row indices (genes)
-        /matrix/indptr       CSC column pointers (cells)
-        /matrix/shape        [n_genes, n_cells]
-        /matrix/features/name (and /id)
-        /matrix/barcodes      cell_ids as bytes ("1", "2", ...)
-
-    Returns dense (n_cells, n_genes) float32 — 892k×300 ≈ 1 GB which fits
-    in memory comfortably; subset to paired cells happens in build_gene_data.
-    """
-    import h5py  # noqa: PLC0415
-    from scipy.sparse import csc_matrix  # noqa: PLC0415
-
-    with h5py.File(h5_path, "r") as f:
-        m = f["matrix"]
-        data = m["data"][:]
-        indices = m["indices"][:]
-        indptr = m["indptr"][:]
-        shape = m["shape"][:]
-        gene_names = [s.decode("utf-8") for s in m["features"]["name"][:]]
-        barcodes = [s.decode("utf-8") for s in m["barcodes"][:]]
-    n_genes, n_cells = int(shape[0]), int(shape[1])
-    sparse = csc_matrix((data, indices, indptr), shape=(n_genes, n_cells))
-    dense = sparse.toarray().astype(np.float32).T   # (n_cells, n_genes)
-    cell_ids = [int(b) for b in barcodes]           # row order matches barcode order
-    return dense, gene_names, cell_ids
-
-
-# =====================================================================
-# Step 3 — build the joined dataset
+# Core data prep
 # =====================================================================
 
 def build_gene_data(
     *,
-    data_root: Path,
-    xenium_dir: Path,
+    metadata_dir: Path,
     markers: Optional[Sequence[str]] = None,
     log_transform: bool = True,
     standardize: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, List[str], List[str], List[int]]:
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[int], np.ndarray]:
     """One-shot data prep. Returns:
 
-        gene_matrix : (N, G) float32  — N paired cells, G genes (or len(markers))
-        labels      : (N,)   int64    — flat 13-class labels
-        paths       : list[str]       — H&E image paths, aligned with rows
-        gene_names  : list[str]       — column ordering of gene_matrix
-        cell_ids    : list[int]       — Xenium cell_ids, aligned with rows
+        gene_matrix : (N, G) float32   — log1p + per-gene z-score (if requested)
+        labels      : (N,)   int64     — flat 13-class
+        gene_names  : list[str]        — column ordering of gene_matrix
+        cell_ids    : list[int]        — Janesick Barcode (cell-id space)
+        coords      : (N, 2) float32   — (x_centroid, y_centroid)
 
-    `markers=None` → use the full panel.
-    `markers=IHC_MARKERS` → 12-gene IHC-like subset.
+    `markers=None` -> use all 33 Fig 4b-d gene columns.
+    `markers=IHC_MARKERS` -> 12-gene IHC-like subset.
 
-    Normalisation: log1p first (counts are heavily right-tailed), then
-    optionally z-score per gene using TRAIN stats. Standardisation is
-    applied later in build_gene_loaders so val/test reuse train stats —
-    this function only does log1p when `log_transform=True`.
-
-    `standardize=True` here is a per-gene z-score across ALL paired cells
-    (no train/val/test leakage warning needed for the H&E-comparable
-    headline experiment, but keep it off for strict-protocol runs).
+    Standardisation uses global stats across all kept cells (fine for
+    the H&E-comparable headline experiment; turn off for strict
+    no-leakage runs).
     """
-    df = _scan_paired_cells(data_root)
-    print(f"[gene_baseline] scanned {len(df):,} unique paired cells from {data_root}",
+    df = _load_fig4(metadata_dir)
+    print(f"[gene_baseline] Fig 4b-d raw: {len(df):,} rows", file=sys.stderr)
+
+    # Apply config.FOLDER_TO_CANONICAL so CD4+_T_Cells / CD8+_T_Cells
+    # collapse into the canonical "T_Cells" class (matches flat / e2e /
+    # stagewise).
+    df = df.copy()
+    df["celltype"] = df["celltype"].map(
+        lambda c: cfg.FOLDER_TO_CANONICAL.get(c, c)
+    )
+
+    # Filter to the 13 clean classes only.
+    keep_mask = (
+        ~df["celltype"].isin(_FIG4_DROP_CELLTYPES)
+        & df["celltype"].isin(SUBTYPE_TO_FLAT)
+    )
+    df = df[keep_mask].reset_index(drop=True)
+    print(f"[gene_baseline] After 13-class filter: {len(df):,} cells",
           file=sys.stderr)
 
-    h5_path = xenium_dir / "cell_feature_matrix.h5"
-    print(f"[gene_baseline] loading Xenium matrix from {h5_path} ...", file=sys.stderr)
-    full_matrix, gene_names, xen_cell_ids = _load_xenium_matrix(h5_path)
-    cell_id_to_row = {cid: i for i, cid in enumerate(xen_cell_ids)}
-    print(f"[gene_baseline] Xenium matrix: {full_matrix.shape}, genes={len(gene_names)}",
-          file=sys.stderr)
-
-    # Pair-and-row-align.
-    rows: List[int] = []
-    keep_mask: List[bool] = []
-    for cid in df["cell_id"]:
-        if cid in cell_id_to_row:
-            rows.append(cell_id_to_row[cid])
-            keep_mask.append(True)
-        else:
-            keep_mask.append(False)
-    keep_mask_arr = np.array(keep_mask, dtype=bool)
-    df = df.loc[keep_mask_arr].reset_index(drop=True)
-    paired_matrix = full_matrix[rows]                         # (N, G_full)
-    print(f"[gene_baseline] paired {len(df):,} cells "
-          f"({100.0 * len(df) / len(keep_mask_arr):.2f}% of H&E)", file=sys.stderr)
-
-    # Optional gene-subset.
+    # Choose gene columns.
+    all_gene_cols = [c for c in df.columns if c not in _FIG4_NON_GENE_COLS]
     if markers is not None:
-        gene_to_idx = {g: i for i, g in enumerate(gene_names)}
-        missing = [g for g in markers if g not in gene_to_idx]
+        missing = [g for g in markers if g not in all_gene_cols]
         if missing:
-            raise ValueError(f"Markers not in panel: {missing}")
-        marker_idx = np.array([gene_to_idx[g] for g in markers], dtype=np.int64)
-        paired_matrix = paired_matrix[:, marker_idx]
+            raise ValueError(
+                f"Markers not in Fig 4b-d gene set: {missing}. "
+                f"Available genes ({len(all_gene_cols)}): {all_gene_cols}"
+            )
         gene_names = list(markers)
-        print(f"[gene_baseline] subset to {len(markers)} markers: {list(markers)}",
-              file=sys.stderr)
+    else:
+        gene_names = list(all_gene_cols)
+
+    gene_matrix = df[gene_names].to_numpy(dtype=np.float32)
 
     if log_transform:
-        np.log1p(paired_matrix, out=paired_matrix)
+        np.log1p(gene_matrix, out=gene_matrix)
 
     if standardize:
-        mean = paired_matrix.mean(axis=0, keepdims=True)
-        std = paired_matrix.std(axis=0, keepdims=True)
+        mean = gene_matrix.mean(axis=0, keepdims=True)
+        std = gene_matrix.std(axis=0, keepdims=True)
         std[std < 1e-6] = 1.0
-        paired_matrix = (paired_matrix - mean) / std
+        gene_matrix = (gene_matrix - mean) / std
+
+    labels = np.array([SUBTYPE_TO_FLAT[c] for c in df["celltype"]],
+                      dtype=np.int64)
+    cell_ids = df["Barcode"].astype(int).tolist()
+    coords = df[["x_centroid", "y_centroid"]].to_numpy(dtype=np.float32)
 
     return (
-        paired_matrix.astype(np.float32, copy=False),
-        df["flat_label"].to_numpy(dtype=np.int64),
-        df["filepath"].tolist(),
+        gene_matrix.astype(np.float32, copy=False),
+        labels,
         gene_names,
-        df["cell_id"].tolist(),
+        cell_ids,
+        coords,
     )
 
 
 # =====================================================================
-# Step 4 — Dataset + loaders
+# Spatial split on (x, y) — same protocol as flat / e2e / stagewise
+# =====================================================================
+
+def _split_indices_spatial_xy(
+    coords: np.ndarray,
+    lineage_labels: np.ndarray,
+    train_fraction: float,
+    val_fraction: float,
+    seed: int,
+    tile_size: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Tile-based group-aware split. `coords` is (N, 2). Tiles are
+    bucketed by (x // tile_size, y // tile_size) and assigned wholesale
+    to train / val / test, stratified by majority-lineage where
+    feasible — the same rule used in pipeline.lib.data_utils for the
+    H&E pipelines."""
+    test_fraction = 1.0 - train_fraction - val_fraction
+    if test_fraction <= 0:
+        raise ValueError(
+            f"train_fraction + val_fraction must be < 1.0; "
+            f"got {train_fraction} + {val_fraction}."
+        )
+
+    gx = (coords[:, 0] // tile_size).astype(np.int64)
+    gy = (coords[:, 1] // tile_size).astype(np.int64)
+    tile_id = np.array([f"tile_{a}_{b}" for a, b in zip(gx, gy)])
+
+    unique_tiles = np.unique(tile_id)
+    tile_to_indices = {t: np.where(tile_id == t)[0] for t in unique_tiles}
+    tile_majority = np.array([
+        Counter(lineage_labels[tile_to_indices[t]].tolist()).most_common(1)[0][0]
+        for t in unique_tiles
+    ])
+
+    try:
+        train_tiles, holdout_tiles = train_test_split(
+            unique_tiles,
+            train_size=train_fraction,
+            stratify=tile_majority,
+            random_state=seed,
+        )
+    except ValueError:
+        train_tiles, holdout_tiles = train_test_split(
+            unique_tiles,
+            train_size=train_fraction,
+            random_state=seed,
+        )
+
+    holdout_majority = np.array([
+        Counter(lineage_labels[tile_to_indices[t]].tolist()).most_common(1)[0][0]
+        for t in holdout_tiles
+    ])
+    val_share_of_holdout = val_fraction / (val_fraction + test_fraction)
+    try:
+        val_tiles, test_tiles = train_test_split(
+            holdout_tiles,
+            train_size=val_share_of_holdout,
+            stratify=holdout_majority,
+            random_state=seed + 1,
+        )
+    except ValueError:
+        val_tiles, test_tiles = train_test_split(
+            holdout_tiles,
+            train_size=val_share_of_holdout,
+            random_state=seed + 1,
+        )
+
+    train_set = set(train_tiles.tolist())
+    val_set = set(val_tiles.tolist())
+    test_set = set(test_tiles.tolist())
+    train_idx = np.where(np.isin(tile_id, list(train_set)))[0]
+    val_idx = np.where(np.isin(tile_id, list(val_set)))[0]
+    test_idx = np.where(np.isin(tile_id, list(test_set)))[0]
+    return train_idx, val_idx, test_idx
+
+
+# =====================================================================
+# Dataset + loaders
 # =====================================================================
 
 class GeneDataset(Dataset):
     """In-memory tensor dataset: one row per cell."""
 
-    def __init__(self, gene_matrix: np.ndarray, labels: np.ndarray, indices: Sequence[int]):
-        self.X = torch.from_numpy(np.ascontiguousarray(gene_matrix[indices]))
-        self.y = torch.from_numpy(np.ascontiguousarray(labels[indices]).astype(np.int64))
+    def __init__(self, gene_matrix: np.ndarray, labels: np.ndarray,
+                 indices: Sequence[int]):
+        idx = np.asarray(list(indices), dtype=np.int64)
+        self.X = torch.from_numpy(np.ascontiguousarray(gene_matrix[idx]))
+        self.y = torch.from_numpy(np.ascontiguousarray(labels[idx]).astype(np.int64))
 
     def __len__(self) -> int:
         return self.y.numel()
@@ -287,8 +337,6 @@ class GeneDataset(Dataset):
 
 def build_gene_loaders(
     *,
-    data_root: Path,
-    xenium_dir: Path,
     metadata_dir: Path,
     variant: str = "marker",
     batch_size: int = 256,
@@ -300,19 +348,25 @@ def build_gene_loaders(
     markers: Optional[Sequence[str]] = None,
     log_transform: bool = True,
     standardize: bool = True,
+    data_root: Optional[Path] = None,   # kept for backward-compat; ignored
+    xenium_dir: Optional[Path] = None,  # kept for backward-compat; ignored
 ) -> Dict[str, object]:
     """Build (train, val, test) DataLoaders + class-weight tensor.
 
     `variant`:
-      "marker"       — use IHC_MARKERS (12 genes). The headline experiment.
-      "full"         — use the full panel. Upper bound only — labels are
-                       derived from these counts so accuracy will be near-trivial.
+      "marker" — use IHC_MARKERS (12 genes). The headline experiment.
+      "full"   — use all 33 Fig 4b-d genes (sanity upper bound).
 
-    `markers` overrides the variant default (handy for ablations).
+    `markers` overrides the variant default.
 
-    Returns a dict with: train_loader, val_loader, test_loader,
-    class_weights (sqrt_inverse on TRAIN), class_names, n_genes, gene_names,
-    paths, paired_count.
+    Returns a bundle dict with the same keys the previous version used
+    (train_loader, val_loader, test_loader, class_weights, class_names,
+    n_genes, gene_names, labels, train_idx, val_idx, test_idx,
+    paired_count, cell_ids).
+
+    `data_root` and `xenium_dir` are accepted for backward compatibility
+    with run_train.py / run_eval.py call sites; they are ignored because
+    Plan B reads everything from `metadata_dir/41467_2023_43458_MOESM4_ESM.xlsx`.
     """
     if markers is None:
         if variant == "marker":
@@ -322,23 +376,31 @@ def build_gene_loaders(
         else:
             raise ValueError(f"Unknown variant: {variant}")
 
-    gene_matrix, labels, paths, gene_names, cell_ids = build_gene_data(
-        data_root=data_root, xenium_dir=xenium_dir, markers=markers,
-        log_transform=log_transform, standardize=standardize,
+    gene_matrix, labels, gene_names, cell_ids, coords = build_gene_data(
+        metadata_dir=metadata_dir,
+        markers=markers,
+        log_transform=log_transform,
+        standardize=standardize,
     )
 
-    # Spatial split (same protocol as flat / e2e / stagewise).
-    samples: List[Tuple[Path, int, int]] = [
-        (Path(paths[i]), SUBTYPE_TO_LINEAGE_IDX[ALL_SUBTYPES[int(labels[i])]],
-         SUBTYPE_TO_LOCAL_IDX[ALL_SUBTYPES[int(labels[i])]])
-        for i in range(len(paths))
-    ]
-    train_idx, val_idx, test_idx, _ = _split_indices_spatial(
-        samples, train_fraction=train_fraction, val_fraction=val_fraction,
-        seed=seed, metadata_dir=metadata_dir, tile_size=spatial_tile_size,
+    lineage_labels = np.array(
+        [SUBTYPE_TO_LINEAGE_IDX[ALL_SUBTYPES[int(y)]] for y in labels],
+        dtype=np.int64,
     )
-    print(f"[gene_baseline] split: train={len(train_idx):,} val={len(val_idx):,} "
-          f"test={len(test_idx):,}", file=sys.stderr)
+
+    train_idx, val_idx, test_idx = _split_indices_spatial_xy(
+        coords=coords,
+        lineage_labels=lineage_labels,
+        train_fraction=train_fraction,
+        val_fraction=val_fraction,
+        seed=seed,
+        tile_size=spatial_tile_size,
+    )
+    print(
+        f"[gene_baseline] split: train={len(train_idx):,} "
+        f"val={len(val_idx):,} test={len(test_idx):,}",
+        file=sys.stderr,
+    )
 
     train_ds = GeneDataset(gene_matrix, labels, train_idx)
     val_ds = GeneDataset(gene_matrix, labels, val_idx)
@@ -351,11 +413,12 @@ def build_gene_loaders(
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False,
                              num_workers=num_workers, pin_memory=False)
 
-    # Class weights: sqrt_inverse on TRAIN, normalised so mean weight = 1.
+    # sqrt_inverse class weights on TRAIN, normalised so mean weight = 1.
     train_labels = labels[train_idx]
     counts = Counter(train_labels.tolist())
     weights_arr = np.array(
-        [1.0 / np.sqrt(max(counts.get(c, 1), 1)) for c in range(len(ALL_SUBTYPES))],
+        [1.0 / np.sqrt(max(counts.get(c, 1), 1))
+         for c in range(len(ALL_SUBTYPES))],
         dtype=np.float32,
     )
     weights_arr *= len(ALL_SUBTYPES) / weights_arr.sum()
@@ -368,52 +431,10 @@ def build_gene_loaders(
         "class_names": ALL_SUBTYPES,
         "n_genes": gene_matrix.shape[1],
         "gene_names": gene_names,
-        "paths": paths,
         "labels": labels,
         "train_idx": train_idx,
         "val_idx": val_idx,
         "test_idx": test_idx,
-        "paired_count": len(paths),
+        "paired_count": len(cell_ids),
         "cell_ids": cell_ids,
     }
-
-
-# =====================================================================
-# Diagnostic — paired-cells audit (mirrors XENIUM_PAIRING_FINDINGS.md)
-# =====================================================================
-
-def paired_cells_summary(data_root: Path, xenium_dir: Path,
-                          metadata_dir: Path, output_path: Path,
-                          seed: int = 42, spatial_tile_size: int = 1024) -> None:
-    """Write a 5-line audit file with H&E / Xenium / pairing / split numbers."""
-    import h5py  # noqa: PLC0415
-
-    df = _scan_paired_cells(data_root)
-    h5_path = xenium_dir / "cell_feature_matrix.h5"
-    with h5py.File(h5_path, "r") as f:
-        n_xen = int(f["matrix"]["shape"][1])
-        xen_ids = {int(b.decode()) for b in f["matrix"]["barcodes"][:]}
-    paired = df["cell_id"].isin(xen_ids).sum()
-
-    samples = [
-        (Path(df.iloc[i]["filepath"]),
-         SUBTYPE_TO_LINEAGE_IDX[df.iloc[i]["class_name"]],
-         SUBTYPE_TO_LOCAL_IDX[df.iloc[i]["class_name"]])
-        for i in range(len(df))
-    ]
-    train_idx, val_idx, test_idx, _ = _split_indices_spatial(
-        samples, train_fraction=0.7, val_fraction=0.15, seed=seed,
-        metadata_dir=metadata_dir, tile_size=spatial_tile_size,
-    )
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as fp:
-        fp.write(f"H&E unique cells (clean classes only):  {len(df):>8,}\n")
-        fp.write(f"Xenium total cells:                     {n_xen:>8,}\n")
-        fp.write(f"Paired (in both):                       {paired:>8,}  "
-                 f"({100.0 * paired / len(df):.2f}%)\n")
-        fp.write(f"Spatial split (seed={seed}, tile={spatial_tile_size}):\n")
-        fp.write(f"  train: {len(train_idx):>8,}\n")
-        fp.write(f"  val:   {len(val_idx):>8,}\n")
-        fp.write(f"  test:  {len(test_idx):>8,}\n")
-    print(f"Saved {output_path}", file=sys.stderr)

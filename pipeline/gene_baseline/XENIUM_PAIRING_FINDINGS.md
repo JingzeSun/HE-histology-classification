@@ -4,7 +4,38 @@ Memo capturing the data-alignment audit done on 2026-05-05 to confirm that
 the gene-baseline experiment is rigorously comparable to the H&E models
 (flat / e2e / stagewise) on this dataset.
 
-## TL;DR
+## ⚠️ 2026-05-06 correction
+
+The TL;DR below ("pairing is perfect") was **wrong** — the H&E
+folder cell_ids on disk use Janesick's *Barcode* space (1..167,780,
+from `Fig. 3e-j Xenium` of the Janesick supplementary xlsx), NOT the
+Xenium `.h5` / `cells.csv.gz` cell_id space (1..892,966). The two
+ID spaces are unrelated, and direct spatial registration of the two
+coordinate systems was inconclusive (FFT phase correlation collapsed,
+transcript-count anchoring found only 15 candidates).
+
+**Verification:** marker-enrichment audit on the original join showed
+*zero* signal — CD3E mean log1p was 0.030 in CD8+_T_Cells vs 0.037 in
+Invasive_Tumor; ACTA2 was not the top class for `Myoepi_ACTA2+` (which
+is literally named after high ACTA2). After re-mapping via fig3↔cells
+spatial NN, the signal was still absent.
+
+**Resolution (Plan B):** the gene-baseline pipeline now reads gene
+counts and labels directly from the **`Fig. 4b-d`** sheet of the
+Janesick xlsx, where 87,770 cells × 33 genes × `celltype` are
+pre-aligned in a single table. Marker enrichment is now clean
+(MZB1→B_Cells=1.31, PECAM1→Endothelial=1.70, KRT15→Myoepi_KRT15+=2.05,
+POSTN→Stromal=2.47, etc.). Trade-offs: 33 genes instead of 300, ~84.5k
+cells (after applying EXCLUDED_FOLDERS / canonical T_Cells merge), and
+a comparable-but-not-byte-identical spatial split vs flat/e2e/stagewise.
+
+See `pipeline/gene_baseline/dataset.py` for the implementation.
+
+The original (now-incorrect) memo is preserved below for reference.
+
+---
+
+## TL;DR (incorrect — see correction above)
 
 Pairing is **perfect**: every H&E cell has a matching Xenium gene vector,
 because the H&E and Xenium were imaged on the **same physical slice**
