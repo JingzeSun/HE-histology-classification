@@ -1,0 +1,45 @@
+========================================================================
+Cross-pipeline split leakage report
+========================================================================
+
+Sizes:
+  stagewise: train=108,494  val=23,301  test=25,276  total=157,071
+  flat/e2e:  train=113,228  val=23,721  test=20,122  total=157,071
+
+Stagewise total - flat/e2e total = +0
+  (positive => Data/ was larger when stagewise was trained, or vice-versa)
+
+=== Apples-to-apples test set ===
+(How many test cells are *the same cell* on both sides?)
+  stagewise.test  vs  flat_e2e.test:     440 cells (  1.7% of stagewise.test,   2.2% of flat_e2e.test)
+
+=== LEAKAGE: stagewise checkpoint sees flat/e2e test cells? ===
+(Non-zero numbers below mean evaluating stagewise on flat/e2e test would be unfair.)
+  flat_e2e.test  vs  stagewise.train:  18,420 cells ( 91.5% of flat_e2e.test,  17.0% of stagewise.train)
+  flat_e2e.test  vs  stagewise.val:   1,262 cells (  6.3% of flat_e2e.test,   5.4% of stagewise.val)
+
+=== LEAKAGE: flat/e2e checkpoints see stagewise test cells? ===
+(Non-zero numbers below mean evaluating flat/e2e on stagewise test would be unfair.)
+  stagewise.test  vs  flat_e2e.train:  19,839 cells ( 78.5% of stagewise.test,  17.5% of flat_e2e.train)
+  stagewise.test  vs  flat_e2e.val:   4,997 cells ( 19.8% of stagewise.test,  21.1% of flat_e2e.val)
+
+=== Per-split overlaps (sanity) ===
+  stagewise.train  vs  flat_e2e.train:  73,886 cells ( 68.1% of stagewise.train,  65.3% of flat_e2e.train)
+  stagewise.val  vs  flat_e2e.val:   2,536 cells ( 10.9% of stagewise.val,  10.7% of flat_e2e.val)
+
+=== Cells assigned to *different* splits across pipelines ===
+  total: 80,209
+    stagewise.test  -> flat_e2e.train: 19,839
+    stagewise.val   -> flat_e2e.train: 19,503
+    stagewise.train -> flat_e2e.test : 18,420
+    stagewise.train -> flat_e2e.val  : 16,188
+    stagewise.test  -> flat_e2e.val  :  4,997
+    stagewise.val   -> flat_e2e.test :  1,262
+
+=== Label disagreements (same cell, different class_name) ===
+  total relabelled cells: 0
+
+=== Recommendation ===
+  Both directions show leakage. Cleanest path is to retrain
+  one pipeline on a unified split (or filter overlapping cells
+  before reporting cross-evaluation numbers).
