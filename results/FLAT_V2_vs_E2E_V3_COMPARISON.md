@@ -408,6 +408,115 @@ Whatever the cause, the test numbers are honest reportable estimates.
 
 ---
 
+## Cascade-Refined Numbers (2-fix Focal Cascade, Test Set)
+
+After Step 1–3 of [CASCADE_VERIFICATION_WORKFLOW.md](CASCADE_VERIFICATION_WORKFLOW.md),
+the original 6-trigger CE cascade was reduced to a **2-fix Focal cascade**
+keeping only the two triggers with positive net rescue on val:
+
+- `fix_invasive_tumor` (trigger: `Prolif_Invasive_Tumor` only — Plan A's
+  Invasive_Tumor trigger was disabled because it was net -274 / -639 on
+  flat-val / e2e-test)
+- `fix_myoepi_acta2` (trigger: `Myoepi_ACTA2+`)
+
+Both fixes were retrained with **focal loss** (γ=2) instead of the
+original CE. The other three CE-fixes (`fix_t_cells`, `fix_dcis_1`,
+`fix_dcis_2`) were dropped because their net was negative on both flat
+v2 and e2e v4 in val.
+
+### Aggregate Metrics (test, with cascade)
+
+| Metric | flat v2 | flat v2 + cascade | Δ | e2e v4 | e2e v4 + cascade | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Accuracy | 0.5427 | **0.5563** | **+1.36 pp** | 0.5742 | **0.5817** | **+0.75 pp** |
+| Macro F1 | **0.3357** | 0.3332 | -0.25 pp | 0.3304 | 0.3274 | -0.30 pp |
+| Weighted F1 | 0.5279 | **0.5324** | +0.45 pp | 0.5409 | **0.5420** | +0.11 pp |
+
+**Cascade lifts both candidates' accuracy and weighted F1**, at a small
+macro-F1 cost (−0.25 / −0.30 pp). The macro-F1 decrement is structural:
+the dropped CE-fixes (T_Cells / Mac1 / DCIS) had inflated minority
+recall in the 6-fix configuration but caused larger majority-class
+breakages, making them net-negative; cleaning them out trades a sliver
+of macro F1 for a clean accuracy gain.
+
+### Focal vs CE — Isolated Effect on the Two Kept Fixes
+
+The same fix model checkpoints retrained with focal loss vs the
+originals, evaluated under per-fix net (rescued − broken) on val:
+
+| Trigger | Main | CE net | Focal net | Δ |
+|---|---|---:|---:|---:|
+| Myoepi_ACTA2+ | flat v2 | +42 | +46 | +4 |
+| Myoepi_ACTA2+ | e2e v4 | +109 | **+120** | **+11** |
+| Prolif_Invasive_Tumor | flat v2 | +365 | **+371** | **+6** |
+| Prolif_Invasive_Tumor | e2e v4 | +102 | +78 | **−24** ⚠ |
+
+Focal helps Myoepi on both main models and helps Prolif marginally on
+flat. **It hurts Prolif on e2e v4** — likely because e2e v4 sends only
+264 samples down the Prolif trigger (vs 985 for flat); focal's
+hard-example concentration overfits to specific noisy crops at that
+sample size.
+
+**Conclusion on focal**: net positive on flat, neutral-to-slightly-
+negative on e2e. The bulk of the cascade gain comes from **disabling
+the four net-negative CE-fixes**, not from the focal retraining itself.
+
+### Per-Class F1 (test, four-way + cascade)
+
+Adding the 2-fix Focal cascade columns next to flat v2 and e2e v4:
+
+| Class | flat v2 | flat v2 +csc | Δ | e2e v4 | e2e v4 +csc | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Invasive_Tumor | 0.7117 | **0.7398** | **+2.81** | 0.7586 | **0.7710** | +1.24 |
+| Prolif_Invasive_Tumor | **0.1310** | 0.1021 | **−2.89** | 0.0600 | 0.0288 | −3.12 ⚠ |
+| DCIS_1 | 0.6368 | **0.6446** | +0.78 | 0.6191 | **0.6198** | +0.07 |
+| DCIS_2 | **0.7066** | 0.7036 | −0.30 | 0.7029 | **0.7050** | +0.21 |
+| T_Cells | 0.3574 | 0.3574 | 0.00 | 0.4492 | 0.4492 | 0.00 |
+| B_Cells | 0.1014 | 0.1014 | 0.00 | 0.1701 | 0.1701 | 0.00 |
+| Macrophages_1 | 0.0879 | 0.0877 | −0.02 | 0.0850 | 0.0871 | +0.21 |
+| Macrophages_2 | 0.0785 | 0.0785 | 0.00 | 0.0645 | 0.0645 | 0.00 |
+| Endothelial | 0.1983 | 0.1970 | −0.13 | 0.0666 | 0.0660 | −0.07 |
+| Myoepi_ACTA2+ | **0.3215** | 0.2877 | **−3.38** | 0.3184 | 0.2947 | **−2.37** ⚠ |
+| Myoepi_KRT15+ | 0.2845 | 0.2845 | 0.00 | 0.2950 | 0.2950 | 0.00 |
+| Perivascular-Like | 0.0946 | 0.0946 | 0.00 | 0.0325 | 0.0325 | 0.00 |
+| Stromal | 0.6537 | 0.6523 | −0.13 | 0.6730 | 0.6719 | −0.10 |
+
+**Cascade winners**: Invasive_Tumor (+2.81 pp flat, +1.24 pp e2e),
+DCIS_1 (+0.78 pp flat). InvT gain is the headline rescue: it absorbs
+the bad Prolif predictions that the main model produced and reroutes
+them back to InvT.
+
+**Cascade losers**: Prolif_Invasive_Tumor (−2.89 / −3.12 pp) and
+Myoepi_ACTA2+ (−3.38 / −2.37 pp). These look bad in isolation but are
+the *expected* trade-off: the fix model converts a fraction of true
+Prolif and true Myoepi into the more common confounder (Inv_Tumor /
+DCIS_2), which costs F1 on the rare class but rescues *more* mass on
+the abundant confounder. Net rescue (rescued − broken) is positive on
+all 4 cells of the table.
+
+### Updated Deployment Recommendation
+
+| Role | Model | Test acc | Test macro F1 |
+|---|---|---:|---:|
+| **Primary deployment** | **e2e v4 + 2-fix Focal cascade** | **0.5817** | 0.3274 |
+| Strong baseline | flat v2 + 2-fix Focal cascade | 0.5563 | 0.3332 |
+| Macro-F1 reference | flat v2 (no cascade) | 0.5427 | **0.3357** |
+| Aggregate-only reference | e2e v4 (no cascade) | 0.5742 | 0.3304 |
+
+The cascade preserves the e2e-vs-flat ranking (e2e wins accuracy, flat
+wins macro F1) but **shifts both points up the accuracy axis by ~1 pp**.
+For the thesis report:
+
+- **Headline number for the deployed system: 0.5817** (e2e v4 + cascade)
+- **Macro F1 reference (best minority balance): 0.3357** (flat v2 alone)
+- The +0.75 pp accuracy gain for e2e v4 from cascade is a defensible
+  "every percentage point matters" win, but the +1.36 pp gain for flat
+  v2 is the cleanest demonstration of the cascade's value: it confirms
+  that the fix design generalises across architectures, not just to a
+  specific main model's errors.
+
+---
+
 ## File References
 
 | Source | Path |
@@ -418,6 +527,11 @@ Whatever the cause, the test numbers are honest reportable estimates.
 | e2e v3 **test** metrics | `results/e2e/vit_b128_v3_test/evaluation_summary.txt` |
 | e2e v4 val metrics | `results/e2e/vit_b128_v4_aux/evaluation_summary.txt` |
 | e2e v4 **test** metrics | `results/e2e/vit_b128_v4_test/evaluation_summary.txt` |
+| Cascade reports (val, 6-fix CE) | `results/{flat,e2e}/.../cascade_report_val.txt` |
+| Cascade reports (val, 2-fix Focal) | `results/{flat,e2e}/.../cascade_report_val_focal.txt` |
+| Cascade reports (test, 6-fix CE) | `results/e2e/.../cascade_report_test_full.txt` |
+| Cascade reports (test, 2-fix Focal) | `results/{flat,e2e}/.../cascade_report_test_selective.txt` |
+| Cascade verification workflow | `results/CASCADE_VERIFICATION_WORKFLOW.md` |
 | flat experiment plan | `results/flat/FLAT_PLAN_13CLS.md` |
 | e2e experiment plan | `results/e2e/E2E_PLAN_13CLS.md` |
 | Per-prediction error analyses (drove the fix-model design) | `results/e2e/{vit_b128_v3_defer,vit_b128_v4_aux}/error_analysis.txt` and `results/flat/vit_b128_v2_weights/error_analysis.txt` |

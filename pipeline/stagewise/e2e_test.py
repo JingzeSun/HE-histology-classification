@@ -167,19 +167,39 @@ def _load_all_stagewise(model_dir: Path, device: torch.device):
 # Inference
 # =====================================================================
 
-def _run_inference(loader, l1_model, l2_models, l2_names, device,
+def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device,
                     l1_bias: Optional[np.ndarray] = None):
     """Returns:
-      lineage_logits: (n, 3)   — L1 logits, optionally + bias
+      lineage_logits: (n, 3)   — L1 logits PERMUTED to cfg.LINEAGES order
+                                 (col i = logit for cfg.LINEAGES[i]). Optionally
+                                 with the calibration bias added.
       subtype_logits_per_sample: list of dicts {head_name: np.ndarray(n_classes,)}
-                                 keyed by `lineage_<idx>` for compatibility with
-                                 pipeline.lib.evaluation.metrics helpers.
+                                 keyed by `lineage_<idx>` where idx is the
+                                 cfg.LINEAGES index. Each per-head logit array is
+                                 PERMUTED to cfg.SUBTYPE_MAP[lineage] order.
       n_total: int
+
+    The model heads are trained on alphabetically-sorted classes
+    (split.py uses `sorted(cfg.LINEAGES)` for L1 and
+    `sorted(cfg.SUBTYPE_MAP[lin])` for L2); the eval-time targets and
+    helper functions expect cfg-order. We reconcile by permuting the
+    output columns here, so the rest of the file can assume cfg-order
+    everywhere.
     """
+    # Permutation index: `l1_perm[i] = position of cfg.LINEAGES[i] in alphabetical order`.
+    # After applying, lineage_logits[:, i] = original alphabetical logit for cfg.LINEAGES[i].
+    l1_perm = np.array([l1_class_names.index(lin) for lin in cfg.LINEAGES], dtype=np.int64)
+    # Per-lineage subtype permutation: alphabetical → cfg.SUBTYPE_MAP[lineage] order.
+    l2_perm = {
+        lineage: np.array(
+            [l2_names[lineage].index(s) for s in cfg.SUBTYPE_MAP[lineage]], dtype=np.int64,
+        )
+        for lineage in cfg.LINEAGES
+    }
+
     all_l1_logits = []
-    # Pre-allocate L2 logits per lineage to gather them in one pass.
     n_total = len(loader.dataset)
-    n_l2 = {lineage: len(l2_names[lineage]) for lineage in cfg.LINEAGES}
+    n_l2 = {lineage: len(cfg.SUBTYPE_MAP[lineage]) for lineage in cfg.LINEAGES}
     l2_logits_buf = {lineage: np.zeros((n_total, n_l2[lineage]), dtype=np.float32)
                      for lineage in cfg.LINEAGES}
 
@@ -190,30 +210,26 @@ def _run_inference(loader, l1_model, l2_models, l2_names, device,
         for bidx, images in enumerate(loader, 1):
             images = images.to(device)
             B = images.size(0)
-            # L1
-            l1_logits = l1_model(images)            # (B, 3)
-            all_l1_logits.append(l1_logits.cpu().numpy())
-            # All 3 L2s — we run all of them on every image so we have logits
-            # available regardless of L1's chosen lineage. The metrics helper
-            # then picks the L2 head based on the *predicted* L1.
+            # L1 — permute alphabetical model output columns to cfg.LINEAGES order.
+            l1_logits_alpha = l1_model(images).cpu().numpy()      # (B, 3) alphabetical
+            all_l1_logits.append(l1_logits_alpha[:, l1_perm])     # (B, 3) cfg-order
+            # All 3 L2s — same permutation per lineage.
             for lineage in cfg.LINEAGES:
-                logits = l2_models[lineage](images).cpu().numpy()
-                l2_logits_buf[lineage][sample_offset:sample_offset + B] = logits
+                logits_alpha = l2_models[lineage](images).cpu().numpy()
+                l2_logits_buf[lineage][sample_offset:sample_offset + B] = (
+                    logits_alpha[:, l2_perm[lineage]])
             sample_offset += B
 
             if bidx % 25 == 0 or bidx == n_batches:
                 print(f"  batch {bidx}/{n_batches}  ({sample_offset} / {n_total} samples)",
                       flush=True)
 
-    lineage_logits = np.concatenate(all_l1_logits, axis=0)   # (n, 3)
+    lineage_logits = np.concatenate(all_l1_logits, axis=0)   # (n, 3) in cfg.LINEAGES order
     if l1_bias is not None:
         lineage_logits = lineage_logits + l1_bias.reshape(1, -1)
 
-    # Reshape l2_logits_buf into the per-sample dict format that
-    # pipeline.lib.evaluation.metrics.compute_subtype_metrics expects.
-    # Key = "lineage_<idx>" where idx is the LINEAGE_ORDER index (Immune=0, Stromal=1, Tumour=2).
-    # But cfg.LINEAGES is the canonical order (Tumour, Immune, Stromal) — to stay consistent
-    # with pipeline.lib.evaluation.metrics, we use cfg.LINEAGES indexing.
+    # Per-sample dict format for pipeline.lib.evaluation.metrics. Key is
+    # "lineage_<idx>" where idx is the cfg.LINEAGES index.
     cfg_idx_for_lineage = {lin: i for i, lin in enumerate(cfg.LINEAGES)}
     subtype_logits_per_sample: List[Dict[str, np.ndarray]] = []
     for i in range(n_total):
@@ -472,7 +488,8 @@ def main():
                                 shuffle=False, num_workers=args.num_workers)
         val_lineage_t, val_subtype_t = _df_targets(df_val)
         val_lineage_logits, val_subtype_ps, _ = _run_inference(
-            val_loader, l1_model, l2_models, l2_class_names, device, l1_bias=None)
+            val_loader, l1_model, l1_class_names, l2_models, l2_class_names,
+            device, l1_bias=None)
         l1_bias = _calibrate_l1_bias(
             val_lineage_logits, val_subtype_ps, val_lineage_t, val_subtype_t,
             target_metric=args.target,
@@ -488,7 +505,8 @@ def main():
 
     lineage_targets, subtype_targets = _df_targets(df_eval)
     lineage_logits, subtype_logits_ps, _ = _run_inference(
-        eval_loader, l1_model, l2_models, l2_class_names, device, l1_bias=l1_bias)
+        eval_loader, l1_model, l1_class_names, l2_models, l2_class_names,
+        device, l1_bias=l1_bias)
 
     # ---- Metrics (reusing pipeline.lib.evaluation helpers — same as pipeline/e2e) ----
     lineage_metrics = compute_lineage_metrics(lineage_logits, lineage_targets)

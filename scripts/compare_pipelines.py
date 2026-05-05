@@ -1,15 +1,35 @@
 """
-Compare baseline (end-to-end) vs hierarchical (stagewise) evaluation outputs.
+Compare any two pipelines' evaluation outputs head-to-head.
 
-Both pipelines write evaluation_summary.txt with the same field names; this
-script parses both, joins them on metric name, and produces a Markdown +
-CSV table plus a side-by-side confusion-matrix image.
+All three deployment-candidate pipelines (flat / e2e / stagewise) write an
+`evaluation_summary.txt` with the same field names, plus a matching set of
+plots (`confusion_lineage.png`, etc.). This script parses any two such
+summary files, joins them on metric name, and produces a Markdown + CSV
+table plus a side-by-side confusion-matrix image.
+
+The arg names are `--baseline-eval` and `--stagewise-eval` for historical
+reasons (the original use case was e2e vs stagewise); in practice either
+side can be any pipeline's eval directory.
 
 Usage:
+    # e2e vs stagewise (the original)
     python scripts/compare_pipelines.py \
-        --baseline-eval results/eval_vit \
-        --stagewise-eval results/stagewise_eval_vit \
-        --output results/comparison/vit_compare.md
+        --baseline-eval  results/e2e/vit_b128_v4_aux \
+        --stagewise-eval results/stagewise/test_calibrated \
+        --output         results/comparison/e2e_v4_vs_stagewise.md
+
+    # flat vs stagewise
+    python scripts/compare_pipelines.py \
+        --baseline-eval  results/flat/vit_b128_v2_weights \
+        --stagewise-eval results/stagewise/test_calibrated \
+        --output         results/comparison/flat_v2_vs_stagewise.md
+
+    # flat vs e2e (despite the arg names, this works)
+    python scripts/compare_pipelines.py \
+        --baseline-eval  results/flat/vit_b128_v2_weights \
+        --stagewise-eval results/e2e/vit_b128_v4_aux \
+        --output         results/comparison/flat_v2_vs_e2e_v4.md \
+        --title          "flat v2 vs e2e v4"
 """
 
 import argparse
