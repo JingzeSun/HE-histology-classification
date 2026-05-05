@@ -1,20 +1,20 @@
 ==============================================================================
 Cascade evaluation  (test split)
 Main weights: saved_models/flat/vit_b128_v2_weights/best_checkpoint.pt
-Fix dir:      saved_models/fix  (3 fix models loaded)
+Fix dir:      saved_models/fix  (2 fix models loaded)
 Total samples: 20142
 ==============================================================================
 
 Aggregate metrics:
   metric                 main-only     cascade         Δ
-  accuracy                  0.5427      0.5334    -0.94pp
-  macro F1                  0.3357      0.3322    -0.35pp
-  weighted F1               0.5279      0.5171    -1.08pp
+  accuracy                  0.5427      0.5563    +1.36pp
+  macro F1                  0.3357      0.3332    -0.25pp
+  weighted F1               0.5279      0.5324    +0.45pp
 
 Per-class F1 (main-only → cascade):
   class                       support   main F1    cas F1         Δ   main P    cas P   main R    cas R
-  Invasive_Tumor                 4760    0.7117    0.6743    -3.74pp    0.760    0.760    0.669    0.606 ←
-  Prolif_Invasive_Tumor           536    0.1310    0.1603    +2.93pp    0.114    0.129    0.155    0.213 ←
+  Invasive_Tumor                 4760    0.7117    0.7398    +2.81pp    0.760    0.754    0.669    0.726 ←
+  Prolif_Invasive_Tumor           536    0.1310    0.1021    -2.89pp    0.114    0.141    0.155    0.080 ←
   DCIS_1                         1889    0.6368    0.6446    +0.78pp    0.556    0.548    0.745    0.782
   DCIS_2                         1521    0.7066    0.7036    -0.30pp    0.624    0.610    0.815    0.831
   T_Cells                        1469    0.3574    0.3574    +0.00pp    0.421    0.421    0.310    0.310
@@ -25,13 +25,12 @@ Per-class F1 (main-only → cascade):
   Myoepi_ACTA2+                   856    0.3215    0.2877    -3.38pp    0.306    0.360    0.339    0.239 ←
   Myoepi_KRT15+                   476    0.2845    0.2845    +0.00pp    0.460    0.460    0.206    0.206
   Perivascular-Like               111    0.0946    0.0946    +0.00pp    0.189    0.189    0.063    0.063
-  Stromal                        5426    0.6537    0.6473    -0.64pp    0.611    0.591    0.702    0.715
+  Stromal                        5426    0.6537    0.6523    -0.13pp    0.611    0.605    0.702    0.708
 
 ==============================================================================
 Per-fix-model breakdown:
 ==============================================================================
   trigger class               triggered   flipped   rescued    broken       net
-  Invasive_Tumor                   4188       798       112       575      -463  ✗ harmful
   Myoepi_ACTA2+                     948       379       116        85       +31  ✓ helpful
   Prolif_Invasive_Tumor             731       425       283        40      +243  ✓ helpful
 
