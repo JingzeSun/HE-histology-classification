@@ -41,7 +41,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -145,6 +145,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42,
                    help="Same default as flat/e2e/stagewise so the spatial "
                         "split is byte-identical.")
+    p.add_argument("--split-mode", choices=["spatial", "roi-holdout"],
+                   default="spatial",
+                   help="'spatial' = 70/15/15 spatial-tile split (default); "
+                        "'roi-holdout' = hold one Janesick ROI out as test, "
+                        "spatial-split rest into train/val. Used for "
+                        "leave-one-ROI-out CV (run_roi_holdout.py).")
+    p.add_argument("--test-roi", type=str, default=None,
+                   help="ROI to hold out as test when --split-mode=roi-holdout. "
+                        "One of: InvasiveA, DCIS1A, DCIS1B, DCIS1C, DCIS1D, "
+                        "DCIS1E, DCIS2A, DCIS2B, DCIS2C.")
     return p.parse_args()
 
 
@@ -158,7 +168,8 @@ def _resolve_paths(args) -> dict:
 
 
 def _save_ckpt(path: Path, *, epoch: int, model, variant: str, gene_names,
-                class_names, history, best_macro_f1=None):
+                class_names, history, split_mode: str, test_roi: Optional[str],
+                best_macro_f1=None):
     payload = {
         "epoch": epoch,
         "model_state": model.state_dict(),
@@ -168,6 +179,8 @@ def _save_ckpt(path: Path, *, epoch: int, model, variant: str, gene_names,
         "class_names": list(class_names),
         "num_classes": len(class_names),
         "history": history,
+        "split_mode": split_mode,
+        "test_roi": test_roi,
     }
     if best_macro_f1 is not None:
         payload["best_macro_f1"] = best_macro_f1
@@ -200,6 +213,8 @@ def main():
     log(f"Metadata dir: {paths['metadata_dir']}")
     log(f"Output: {output_dir}")
     log(f"Variant: {args.variant}")
+    log(f"Split mode: {args.split_mode}"
+        + (f"  test_roi={args.test_roi}" if args.split_mode == "roi-holdout" else ""))
 
     markers = tuple(args.markers) if args.markers else None
 
@@ -208,6 +223,8 @@ def main():
         xenium_dir=paths["xenium_dir"],
         metadata_dir=paths["metadata_dir"],
         variant=args.variant,
+        split_mode=args.split_mode,
+        test_roi=args.test_roi,
         batch_size=args.batch_size,
         seed=args.seed,
         num_workers=args.num_workers,
@@ -264,7 +281,8 @@ def main():
         _save_ckpt(output_dir / "last_checkpoint.pt",
                    epoch=epoch, model=model, variant=args.variant,
                    gene_names=gene_names, class_names=bundle["class_names"],
-                   history=history)
+                   history=history,
+                   split_mode=args.split_mode, test_roi=args.test_roi)
 
         if val_f1 > best_f1:
             best_f1 = val_f1
@@ -273,7 +291,8 @@ def main():
             _save_ckpt(output_dir / "best_checkpoint.pt",
                        epoch=epoch, model=model, variant=args.variant,
                        gene_names=gene_names, class_names=bundle["class_names"],
-                       history=history, best_macro_f1=best_f1)
+                       history=history, best_macro_f1=best_f1,
+                       split_mode=args.split_mode, test_roi=args.test_roi)
             log(f"  ✓ new best macro_f1={best_f1:.4f}  → saved best_checkpoint.pt")
         else:
             no_improve += 1

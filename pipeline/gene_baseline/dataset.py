@@ -164,7 +164,7 @@ def build_gene_data(
     markers: Optional[Sequence[str]] = None,
     log_transform: bool = True,
     standardize: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, List[str], List[int], np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[int], np.ndarray, np.ndarray]:
     """One-shot data prep. Returns:
 
         gene_matrix : (N, G) float32   — log1p + per-gene z-score (if requested)
@@ -172,6 +172,7 @@ def build_gene_data(
         gene_names  : list[str]        — column ordering of gene_matrix
         cell_ids    : list[int]        — Janesick Barcode (cell-id space)
         coords      : (N, 2) float32   — (x_centroid, y_centroid)
+        roi_labels  : (N,)   object    — ROI_Membership values (e.g. "InvasiveA")
 
     `markers=None` -> use all 33 Fig 4b-d gene columns.
     `markers=IHC_MARKERS` -> 12-gene IHC-like subset.
@@ -230,6 +231,7 @@ def build_gene_data(
                       dtype=np.int64)
     cell_ids = df["Barcode"].astype(int).tolist()
     coords = df[["x_centroid", "y_centroid"]].to_numpy(dtype=np.float32)
+    roi_labels = df["ROI_Membership"].astype(str).to_numpy()
 
     return (
         gene_matrix.astype(np.float32, copy=False),
@@ -237,6 +239,7 @@ def build_gene_data(
         gene_names,
         cell_ids,
         coords,
+        roi_labels,
     )
 
 
@@ -318,6 +321,66 @@ def _split_indices_spatial_xy(
 
 
 # =====================================================================
+# ROI-holdout split — hold one Janesick ROI as test, spatial-split rest
+# into train / val. Stricter generalisation check than spatial-tile alone.
+# =====================================================================
+
+def _split_indices_roi_holdout(
+    coords: np.ndarray,
+    lineage_labels: np.ndarray,
+    roi_labels: np.ndarray,
+    test_roi: str,
+    val_fraction: float,
+    seed: int,
+    tile_size: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Hold one ROI as test; spatial-tile-split the remaining pool into
+    train/val. `val_fraction` is the proportion of the (train+val) pool
+    used as val (within-pool, not whole-dataset)."""
+    available = sorted(set(roi_labels.tolist()))
+    if test_roi not in available:
+        raise ValueError(
+            f"test_roi={test_roi!r} not in dataset. Available: {available}"
+        )
+    test_idx = np.where(roi_labels == test_roi)[0]
+    pool_idx = np.where(roi_labels != test_roi)[0]
+    if len(test_idx) == 0:
+        raise ValueError(f"test_roi={test_roi!r} has 0 cells.")
+
+    pool_coords = coords[pool_idx]
+    pool_lineage = lineage_labels[pool_idx]
+    gx = (pool_coords[:, 0] // tile_size).astype(np.int64)
+    gy = (pool_coords[:, 1] // tile_size).astype(np.int64)
+    tile_id = np.array([f"tile_{a}_{b}" for a, b in zip(gx, gy)])
+    unique_tiles = np.unique(tile_id)
+    tile_to_indices = {t: np.where(tile_id == t)[0] for t in unique_tiles}
+    tile_majority = np.array([
+        Counter(pool_lineage[tile_to_indices[t]].tolist()).most_common(1)[0][0]
+        for t in unique_tiles
+    ])
+
+    try:
+        train_tiles, val_tiles = train_test_split(
+            unique_tiles,
+            train_size=1.0 - val_fraction,
+            stratify=tile_majority,
+            random_state=seed,
+        )
+    except ValueError:
+        train_tiles, val_tiles = train_test_split(
+            unique_tiles, train_size=1.0 - val_fraction, random_state=seed,
+        )
+
+    train_set = set(train_tiles.tolist())
+    val_set = set(val_tiles.tolist())
+    train_local = np.where(np.isin(tile_id, list(train_set)))[0]
+    val_local = np.where(np.isin(tile_id, list(val_set)))[0]
+    train_idx = pool_idx[train_local]
+    val_idx = pool_idx[val_local]
+    return train_idx, val_idx, test_idx
+
+
+# =====================================================================
 # Dataset + loaders
 # =====================================================================
 
@@ -341,6 +404,8 @@ def build_gene_loaders(
     *,
     metadata_dir: Path,
     variant: str = "marker",
+    split_mode: str = "spatial",
+    test_roi: Optional[str] = None,
     batch_size: int = 256,
     train_fraction: float = 0.7,
     val_fraction: float = 0.15,
@@ -359,12 +424,18 @@ def build_gene_loaders(
       "marker" — use IHC_MARKERS (12 genes). The headline experiment.
       "full"   — use all 33 Fig 4b-d genes (sanity upper bound).
 
+    `split_mode`:
+      "spatial"     — 70/15/15 spatial-tile split on (x, y). Default;
+                      same protocol as flat / e2e / stagewise.
+      "roi-holdout" — hold the ROI named in `test_roi` out as test;
+                      spatial-tile-split the remaining cells into
+                      train (1 - val_fraction) / val (val_fraction).
+                      Used for leave-one-ROI-out CV (run_roi_holdout.py).
+
     `markers` overrides the variant default.
 
-    Returns a bundle dict with the same keys the previous version used
-    (train_loader, val_loader, test_loader, class_weights, class_names,
-    n_genes, gene_names, labels, train_idx, val_idx, test_idx,
-    paired_count, cell_ids).
+    Returns a bundle dict with the same keys the previous version used,
+    plus `roi_labels` (per-cell ROI_Membership, aligned with `labels`).
 
     `data_root` and `xenium_dir` are accepted for backward compatibility
     with run_train.py / run_eval.py call sites; they are ignored because
@@ -378,7 +449,7 @@ def build_gene_loaders(
         else:
             raise ValueError(f"Unknown variant: {variant}")
 
-    gene_matrix, labels, gene_names, cell_ids, coords = build_gene_data(
+    gene_matrix, labels, gene_names, cell_ids, coords, roi_labels = build_gene_data(
         metadata_dir=metadata_dir,
         markers=markers,
         log_transform=log_transform,
@@ -390,17 +461,38 @@ def build_gene_loaders(
         dtype=np.int64,
     )
 
-    train_idx, val_idx, test_idx = _split_indices_spatial_xy(
-        coords=coords,
-        lineage_labels=lineage_labels,
-        train_fraction=train_fraction,
-        val_fraction=val_fraction,
-        seed=seed,
-        tile_size=spatial_tile_size,
-    )
+    if split_mode == "spatial":
+        train_idx, val_idx, test_idx = _split_indices_spatial_xy(
+            coords=coords,
+            lineage_labels=lineage_labels,
+            train_fraction=train_fraction,
+            val_fraction=val_fraction,
+            seed=seed,
+            tile_size=spatial_tile_size,
+        )
+    elif split_mode == "roi-holdout":
+        if not test_roi:
+            raise ValueError(
+                "split_mode='roi-holdout' requires test_roi (one of: "
+                f"{sorted(set(roi_labels.tolist()))})"
+            )
+        train_idx, val_idx, test_idx = _split_indices_roi_holdout(
+            coords=coords,
+            lineage_labels=lineage_labels,
+            roi_labels=roi_labels,
+            test_roi=test_roi,
+            val_fraction=val_fraction,
+            seed=seed,
+            tile_size=spatial_tile_size,
+        )
+    else:
+        raise ValueError(f"Unknown split_mode: {split_mode!r} "
+                         f"(expected 'spatial' or 'roi-holdout')")
+
     print(
-        f"[gene_baseline] split: train={len(train_idx):,} "
-        f"val={len(val_idx):,} test={len(test_idx):,}",
+        f"[gene_baseline] split_mode={split_mode}"
+        + (f" test_roi={test_roi}" if split_mode == "roi-holdout" else "")
+        + f" -> train={len(train_idx):,} val={len(val_idx):,} test={len(test_idx):,}",
         file=sys.stderr,
     )
 
@@ -434,9 +526,12 @@ def build_gene_loaders(
         "n_genes": gene_matrix.shape[1],
         "gene_names": gene_names,
         "labels": labels,
+        "roi_labels": roi_labels,
         "train_idx": train_idx,
         "val_idx": val_idx,
         "test_idx": test_idx,
         "paired_count": len(cell_ids),
         "cell_ids": cell_ids,
+        "split_mode": split_mode,
+        "test_roi": test_roi,
     }

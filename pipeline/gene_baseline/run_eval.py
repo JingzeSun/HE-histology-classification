@@ -237,6 +237,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--split-mode", choices=["spatial", "roi-holdout", "auto"],
+                   default="auto",
+                   help="'auto' (default) reads split_mode from the checkpoint "
+                        "metadata. Pass 'spatial' or 'roi-holdout' to override.")
+    p.add_argument("--test-roi", type=str, default=None,
+                   help="Override the test_roi stored in the checkpoint "
+                        "(only used when --split-mode resolves to roi-holdout).")
     return p.parse_args()
 
 
@@ -319,13 +326,26 @@ def main():
           f"best_macro_f1={payload.get('best_macro_f1', float('nan')):.4f}",
           flush=True)
 
-    # Rebuild loaders with the SAME genes/markers as training.
+    # Resolve split_mode and test_roi: CLI overrides checkpoint, else fall back
+    # to the values saved in the checkpoint, else default to "spatial".
+    if args.split_mode == "auto":
+        split_mode = payload.get("split_mode", "spatial")
+    else:
+        split_mode = args.split_mode
+    test_roi = args.test_roi if args.test_roi is not None else payload.get("test_roi")
+    print(f"Split mode: {split_mode}"
+          + (f"  test_roi={test_roi}" if split_mode == "roi-holdout" else ""),
+          flush=True)
+
+    # Rebuild loaders with the SAME genes/markers and split as training.
     paths = _resolve_paths(args)
     bundle = build_gene_loaders(
         data_root=paths["data_root"],
         xenium_dir=paths["xenium_dir"],
         metadata_dir=paths["metadata_dir"],
         variant=variant,
+        split_mode=split_mode,
+        test_roi=test_roi,
         batch_size=args.batch_size,
         seed=args.seed,
         num_workers=args.num_workers,
