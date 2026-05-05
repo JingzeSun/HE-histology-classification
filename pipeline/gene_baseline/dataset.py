@@ -213,10 +213,12 @@ def build_gene_data(
     else:
         gene_names = list(all_gene_cols)
 
-    gene_matrix = df[gene_names].to_numpy(dtype=np.float32)
+    gene_matrix = np.ascontiguousarray(
+        df[gene_names].to_numpy(dtype=np.float32, copy=True)
+    )
 
     if log_transform:
-        np.log1p(gene_matrix, out=gene_matrix)
+        gene_matrix = np.log1p(gene_matrix)
 
     if standardize:
         mean = gene_matrix.mean(axis=0, keepdims=True)
