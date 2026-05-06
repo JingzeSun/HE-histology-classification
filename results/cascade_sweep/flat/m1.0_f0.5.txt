@@ -1,0 +1,50 @@
+==============================================================================
+Cascade evaluation  (val split)
+Main weights: saved_models/flat/vit_b128_v2_weights/best_checkpoint.pt
+Fix dir:      saved_models/fix  (5 fix models loaded)
+Total samples: 23721
+==============================================================================
+
+Aggregate metrics:
+  metric                 main-only     cascade         Δ
+  accuracy                  0.5317      0.5308    -0.09pp
+  macro F1                  0.3497      0.3441    -0.56pp
+  weighted F1               0.5200      0.5185    -0.16pp
+
+Per-class F1 (main-only → cascade):
+  class                       support   main F1    cas F1         Δ   main P    cas P   main R    cas R
+  Invasive_Tumor                 5029    0.7045    0.7237    +1.92pp    0.734    0.726    0.677    0.721 ←
+  Prolif_Invasive_Tumor           596    0.1543    0.1262    -2.81pp    0.124    0.112    0.205    0.144 ←
+  DCIS_1                         2087    0.6833    0.6606    -2.27pp    0.643    0.645    0.729    0.677 ←
+  DCIS_2                         2346    0.6865    0.6601    -2.64pp    0.663    0.659    0.711    0.662 ←
+  T_Cells                        2309    0.4908    0.4872    -0.36pp    0.480    0.482    0.502    0.493
+  B_Cells                         830    0.1188    0.1203    +0.15pp    0.165    0.167    0.093    0.094
+  Macrophages_1                  1736    0.0875    0.0881    +0.05pp    0.167    0.162    0.059    0.060
+  Macrophages_2                   203    0.0690    0.0690    +0.00pp    0.059    0.059    0.084    0.084
+  Endothelial                    1332    0.2074    0.2074    +0.00pp    0.206    0.205    0.209    0.209
+  Myoepi_ACTA2+                  1006    0.2946    0.3033    +0.87pp    0.294    0.290    0.295    0.318
+  Myoepi_KRT15+                   359    0.3631    0.3419    -2.13pp    0.359    0.304    0.368    0.390 ←
+  Perivascular-Like               105    0.0714    0.0714    +0.00pp    0.143    0.143    0.048    0.048
+  Stromal                        5783    0.6149    0.6145    -0.04pp    0.574    0.573    0.662    0.662
+
+==============================================================================
+Per-fix-model breakdown:
+  Confidence gates: main_conf_threshold=1.0  fix_conf_threshold=0.5
+==============================================================================
+  trigger class               cands  mainSk  fixAbs    trig    flip  rescue  broken     net
+  DCIS_2                       2516       0     170    2346     385     127     175     -48  ✗ harmful
+  DCIS_1                       2365       0     290    2075     212      26     128    -102  ✗ harmful
+  T_Cells                      2410       0    1627     783      47       5      20     -15  ✗ harmful
+  Myoepi_ACTA2+                1010       0     692     318     141      53      35     +18  ✓ helpful
+  Prolif_Invasive_Tumor         985       0     740     245     218     161      36    +125  ✓ helpful
+
+Where:
+  cands     = # samples on which main predicted the fix-trigger class
+  mainSk    = # cands skipped because main_conf >= main_conf_threshold
+              (main was already 'sure', no need to consult the fix)
+  fixAbs    = # fix abstained (fix's top-1 softmax < fix_conf_threshold)
+  trig      = # actual cascade overrides applied (cands - mainSk - fixAbs)
+  flip      = # of trig where fix produced a different flat class than main
+  rescue    = # of trig where main was WRONG and cascade is CORRECT
+  broken    = # of trig where main was CORRECT and cascade is WRONG
+  net       = rescue − broken  (positive ⇒ fix is doing net good)
