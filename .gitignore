@@ -26,6 +26,7 @@ pca/features/**/image_paths.npy
 
 # OS
 .DS_Store
+.claude
 Thumbs.db
 
 # Markdown

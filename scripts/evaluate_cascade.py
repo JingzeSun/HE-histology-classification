@@ -185,22 +185,32 @@ def _setup_stagewise_main(args, device, stagewise_dir: Path):
 
 
 def _stagewise_batch_preds(stagewise_models, head_class_names, batch, device):
-    """Returns (images_on_device, main_flat_array, gt_flat_array) for stagewise batch."""
+    """Returns (images_on_device, main_flat_array, gt_flat_array, main_conf_array)
+    for stagewise batch. main_conf is the joint softmax P(L1)*P(L2|L1) for the
+    argmax-routed prediction — the natural confidence the cascade gate uses."""
     images, gt_idx = batch
     images = images.to(device)
-    l1_pred = stagewise_models["l1_lineage"](images).argmax(dim=1).cpu().tolist()
-    l2_pred = {t: stagewise_models[t](images).argmax(dim=1).cpu().tolist()
+    l1_softmax = F.softmax(stagewise_models["l1_lineage"](images), dim=1)
+    l1_pred_t = l1_softmax.argmax(dim=1)
+    l1_pred = l1_pred_t.cpu().tolist()
+    l2_softmax = {t: F.softmax(stagewise_models[t](images), dim=1)
+                  for t in STAGEWISE_L2_BY_LINEAGE.values()}
+    l2_pred = {t: l2_softmax[t].argmax(dim=1).cpu().tolist()
                for t in STAGEWISE_L2_BY_LINEAGE.values()}
     l1_names = head_class_names["l1_lineage"]
     B = images.size(0)
     main_flat = np.empty(B, dtype=np.int64)
+    main_conf = np.empty(B, dtype=np.float32)
     for i, lp in enumerate(l1_pred):
         l2_task = STAGEWISE_L2_BY_LINEAGE[l1_names[lp]]
-        sub_name = head_class_names[l2_task][l2_pred[l2_task][i]]
+        sub_local = l2_pred[l2_task][i]
+        sub_name = head_class_names[l2_task][sub_local]
         main_flat[i] = SUBTYPE_TO_FLAT[sub_name]
+        main_conf[i] = float(l1_softmax[i, lp].item()
+                              * l2_softmax[l2_task][i, sub_local].item())
     gt_flat = (gt_idx.cpu().numpy() if torch.is_tensor(gt_idx)
                else np.asarray(gt_idx)).astype(np.int64)
-    return images, main_flat, gt_flat
+    return images, main_flat, gt_flat, main_conf
 
 
 def _setup_e2e_main(args, device, state_dict, backbone, head, spatial_dim, use_spatial, use_shape):
@@ -258,31 +268,46 @@ def _setup_flat_main(args, device, state_dict, backbone, head):
 
 
 def _e2e_batch_preds(main_model, batch, device):
-    """Returns (images_on_device, main_flat_array, gt_flat_array) for e2e batch."""
+    """Returns (images_on_device, main_flat_array, gt_flat_array, main_conf_array)
+    for e2e batch. main_conf is the joint softmax P(lineage)*P(subtype|lineage)
+    for the argmax-routed prediction — the natural confidence the cascade gate
+    uses (and the same definition as for stagewise so the two are comparable)."""
     images, spatial, lineage_lbl, sub_lbl_local = batch
     images = images.to(device)
     spatial = spatial.to(device)
     outputs = main_model(images, spatial=spatial)
-    lineage_pred = outputs["lineage"].argmax(dim=1)
+    lineage_softmax = F.softmax(outputs["lineage"], dim=1)
+    lineage_pred = lineage_softmax.argmax(dim=1)
     B = images.size(0)
     main_flat = np.empty(B, dtype=np.int64)
     gt_flat = np.empty(B, dtype=np.int64)
+    main_conf = np.empty(B, dtype=np.float32)
+    # Pre-compute per-lineage subtype softmax once per lineage head.
+    sub_softmax = {
+        name: F.softmax(logits, dim=1)
+        for name, logits in outputs["subtype_logits"].items()
+    }
     for i in range(B):
         lp = int(lineage_pred[i].item())
-        sub_pred_local = int(outputs["subtype_logits"][f"lineage_{lp}"][i].argmax().item())
+        sub_probs = sub_softmax[f"lineage_{lp}"][i]
+        sub_pred_local = int(sub_probs.argmax().item())
         main_flat[i] = _flat_label(lp, sub_pred_local)
         gt_flat[i] = _flat_label(int(lineage_lbl[i].item()), int(sub_lbl_local[i].item()))
-    return images, main_flat, gt_flat
+        main_conf[i] = float(lineage_softmax[i, lp].item() * sub_probs[sub_pred_local].item())
+    return images, main_flat, gt_flat, main_conf
 
 
 def _flat_batch_preds(main_model, batch, device):
-    """Returns (images_on_device, main_flat_array, gt_flat_array) for flat batch."""
+    """Returns (images_on_device, main_flat_array, gt_flat_array, main_conf_array)
+    for flat batch. main_conf is the top-1 softmax probability."""
     images, labels = batch
     images = images.to(device)
     logits = main_model(images)
-    main_flat = logits.argmax(dim=1).cpu().numpy().astype(np.int64)
+    softmax = F.softmax(logits, dim=1)
+    main_flat = softmax.argmax(dim=1).cpu().numpy().astype(np.int64)
+    main_conf = softmax.max(dim=1).values.cpu().numpy().astype(np.float32)
     gt_flat = (labels.cpu().numpy() if torch.is_tensor(labels) else np.asarray(labels)).astype(np.int64)
-    return images, main_flat, gt_flat
+    return images, main_flat, gt_flat, main_conf
 
 
 def _load_fix_models(fix_dir: Path, device, main_arch: str = "e2e"):
@@ -376,6 +401,17 @@ def parse_args():
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
     p.add_argument("--metadata-dir", default=None)
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--main-conf-threshold", type=float, default=1.0,
+                   help="Skip fix when main's softmax confidence in the predicted class is "
+                        ">= this value (i.e. main is already 'sure'). For hierarchical "
+                        "models this is the joint P(lineage)*P(subtype|lineage); for flat "
+                        "it is the top-1 softmax. Default 1.0 = always trigger when class "
+                        "matches (matches the original behaviour). Typical sweep: 0.5-0.95.")
+    p.add_argument("--fix-conf-threshold", type=float, default=0.0,
+                   help="Override main's prediction only when fix's top-1 softmax "
+                        "confidence is >= this value (i.e. fix is 'sure'). Otherwise "
+                        "abstain — keep main's original prediction. Default 0.0 = always "
+                        "override (matches the original behaviour). Typical sweep: 0.4-0.7.")
     p.add_argument("--output", default=None, help="Path to write the report (also stdout).")
     return p.parse_args()
 
@@ -417,54 +453,110 @@ def _setup_main_model(args, device):
     return "flat", loader, main_model, None
 
 
-def _apply_fix_to_batch(images, batch_main_flat, batch_gt_flat, fix_models, fix_stats):
+def _apply_fix_to_batch(images, batch_main_flat, batch_main_conf, batch_gt_flat,
+                        fix_models, fix_stats,
+                        main_conf_threshold: float = 1.0,
+                        fix_conf_threshold: float = 0.0):
     """Run every loaded fix model on the matching subset of the batch and
-    return (cascade_pred_array). Mutates fix_stats in place."""
+    return the cascade prediction array. Mutates fix_stats in place.
+
+    Two-stage gating (both default to no-op so old behaviour is preserved):
+      1. Main-confidence gate — skip the fix when main's softmax confidence
+         in the predicted class is >= ``main_conf_threshold``. The fix is
+         meant to refine *uncertain* main predictions; for hierarchical
+         models confidence is P(lineage) * P(subtype|lineage).
+      2. Fix abstain — only apply the fix's argmax when its top-1 softmax
+         is >= ``fix_conf_threshold``; otherwise keep the main prediction.
+
+    Defaults (1.0, 0.0) recover the original "always-trigger, always-override"
+    behaviour exactly.
+    """
     batch_cascade_flat = batch_main_flat.copy()
     for trigger, bundle in fix_models.items():
         trigger_idx = SUBTYPE_TO_FLAT[trigger]
-        mask = batch_main_flat == trigger_idx
-        if not mask.any():
+        # Stage 1: candidate samples = main predicts the trigger class
+        candidate_mask = batch_main_flat == trigger_idx
+        n_candidates = int(candidate_mask.sum())
+        if n_candidates == 0:
             continue
-        triggered_pos = np.nonzero(mask)[0]
-        triggered_imgs = images[triggered_pos]
-        fix_logits = bundle["model"](triggered_imgs)
-        fix_pred_local = fix_logits.argmax(dim=1).cpu().numpy()
-        refined = np.array([
+        fix_stats[trigger]["candidates"] += n_candidates
+
+        # Drop candidates where main is already confident
+        active_mask = candidate_mask & (batch_main_conf < main_conf_threshold)
+        n_main_skipped = n_candidates - int(active_mask.sum())
+        fix_stats[trigger]["main_skipped"] += n_main_skipped
+        if not active_mask.any():
+            continue
+
+        active_pos = np.nonzero(active_mask)[0]
+        active_imgs = images[active_pos]
+        fix_logits = bundle["model"](active_imgs)
+        fix_softmax = F.softmax(fix_logits, dim=1)
+        fix_conf = fix_softmax.max(dim=1).values.cpu().numpy()
+        fix_pred_local = fix_softmax.argmax(dim=1).cpu().numpy()
+        fix_pred_remapped = np.array([
             SUBTYPE_TO_FLAT[bundle["fix_classes"][int(p)]] for p in fix_pred_local
         ], dtype=np.int64)
-        batch_cascade_flat[triggered_pos] = refined
 
-        fix_stats[trigger]["triggered"] += int(mask.sum())
-        fix_stats[trigger]["flipped"] += int((refined != batch_main_flat[triggered_pos]).sum())
-        main_correct = batch_main_flat[triggered_pos] == batch_gt_flat[triggered_pos]
-        cascade_correct = refined == batch_gt_flat[triggered_pos]
+        # Stage 2: fix abstain — only override where fix is confident enough
+        fix_confident = fix_conf >= fix_conf_threshold
+        n_fix_abstained = int((~fix_confident).sum())
+        n_overrides = int(fix_confident.sum())
+        fix_stats[trigger]["fix_abstained"] += n_fix_abstained
+        fix_stats[trigger]["triggered"] += n_overrides
+
+        if n_overrides == 0:
+            continue
+
+        confident_pos = active_pos[fix_confident]
+        confident_refined = fix_pred_remapped[fix_confident]
+        batch_cascade_flat[confident_pos] = confident_refined
+
+        # Track flip / rescue / break against ACTUAL overrides only
+        fix_stats[trigger]["flipped"] += int(
+            (confident_refined != batch_main_flat[confident_pos]).sum()
+        )
+        main_correct = batch_main_flat[confident_pos] == batch_gt_flat[confident_pos]
+        cascade_correct = confident_refined == batch_gt_flat[confident_pos]
         fix_stats[trigger]["rescued"] += int((~main_correct & cascade_correct).sum())
         fix_stats[trigger]["broken"] += int((main_correct & ~cascade_correct).sum())
     return batch_cascade_flat
 
 
-def _run_cascade_inference(mode, loader, main_obj, head_class_names, fix_models, device):
+def _run_cascade_inference(mode, loader, main_obj, head_class_names, fix_models, device,
+                            main_conf_threshold: float = 1.0,
+                            fix_conf_threshold: float = 0.0):
     """Drive the inference loop for any of the three architectures.
 
     Returns (gt_flat, main_pred, cascade_pred, fix_stats) as numpy arrays.
+    fix_stats tracks: candidates (matched trigger class), main_skipped
+    (skipped because main was confident), fix_abstained (fix declined to
+    override), triggered (actual overrides), flipped, rescued, broken.
     """
-    fix_stats = {trigger: {"triggered": 0, "flipped": 0, "rescued": 0, "broken": 0}
+    fix_stats = {trigger: {"candidates": 0, "main_skipped": 0,
+                           "fix_abstained": 0, "triggered": 0,
+                           "flipped": 0, "rescued": 0, "broken": 0}
                  for trigger in fix_models}
     gt_flat, main_pred, cascade_pred = [], [], []
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(loader, 1):
             if mode == "stagewise":
-                images, batch_main, batch_gt = _stagewise_batch_preds(
+                images, batch_main, batch_gt, batch_main_conf = _stagewise_batch_preds(
                     main_obj, head_class_names, batch, device)
             elif mode == "e2e":
-                images, batch_main, batch_gt = _e2e_batch_preds(main_obj, batch, device)
+                images, batch_main, batch_gt, batch_main_conf = _e2e_batch_preds(
+                    main_obj, batch, device)
             else:
-                images, batch_main, batch_gt = _flat_batch_preds(main_obj, batch, device)
+                images, batch_main, batch_gt, batch_main_conf = _flat_batch_preds(
+                    main_obj, batch, device)
 
-            batch_cascade = _apply_fix_to_batch(images, batch_main, batch_gt,
-                                                fix_models, fix_stats)
+            batch_cascade = _apply_fix_to_batch(
+                images, batch_main, batch_main_conf, batch_gt,
+                fix_models, fix_stats,
+                main_conf_threshold=main_conf_threshold,
+                fix_conf_threshold=fix_conf_threshold,
+            )
             gt_flat.extend(batch_gt.tolist())
             main_pred.extend(batch_main.tolist())
             cascade_pred.extend(batch_cascade.tolist())
@@ -527,9 +619,12 @@ def _build_report(args, weights_path, n_fix_loaded,
     lines += ["",
               "=" * 78,
               "Per-fix-model breakdown:",
+              f"  Confidence gates: main_conf_threshold={args.main_conf_threshold}  "
+              f"fix_conf_threshold={args.fix_conf_threshold}",
               "=" * 78,
-              f"  {'trigger class':<25s}  {'triggered':>10s}  {'flipped':>8s}  "
-              f"{'rescued':>8s}  {'broken':>8s}  {'net':>8s}"]
+              f"  {'trigger class':<25s}  {'cands':>6s}  {'mainSk':>6s}  "
+              f"{'fixAbs':>6s}  {'trig':>6s}  {'flip':>6s}  "
+              f"{'rescue':>6s}  {'broken':>6s}  {'net':>6s}"]
     for trigger, stats in sorted(fix_stats.items(), key=lambda kv: -kv[1]["triggered"]):
         net = stats["rescued"] - stats["broken"]
         if net > 0:
@@ -539,16 +634,22 @@ def _build_report(args, weights_path, n_fix_loaded,
         else:
             marker = ""
         lines.append(
-            f"  {trigger:<25s}  {stats['triggered']:>10d}  {stats['flipped']:>8d}  "
-            f"{stats['rescued']:>8d}  {stats['broken']:>8d}  {net:>+8d}{marker}"
+            f"  {trigger:<25s}  {stats['candidates']:>6d}  {stats['main_skipped']:>6d}  "
+            f"{stats['fix_abstained']:>6d}  {stats['triggered']:>6d}  "
+            f"{stats['flipped']:>6d}  {stats['rescued']:>6d}  {stats['broken']:>6d}  "
+            f"{net:>+6d}{marker}"
         )
     lines += ["",
               "Where:",
-              "  triggered = # samples on which main predicted the fix-trigger class",
-              "  flipped   = # of those where the fix model produced a different class",
-              "  rescued   = # main was wrong AND cascade is correct (a true save)",
-              "  broken    = # main was correct AND cascade is wrong (a regression)",
-              "  net       = rescued − broken (positive = fix is doing net good)"]
+              "  cands     = # samples on which main predicted the fix-trigger class",
+              "  mainSk    = # cands skipped because main_conf >= main_conf_threshold",
+              "              (main was already 'sure', no need to consult the fix)",
+              "  fixAbs    = # fix abstained (fix's top-1 softmax < fix_conf_threshold)",
+              "  trig      = # actual cascade overrides applied (cands - mainSk - fixAbs)",
+              "  flip      = # of trig where fix produced a different flat class than main",
+              "  rescue    = # of trig where main was WRONG and cascade is CORRECT",
+              "  broken    = # of trig where main was CORRECT and cascade is WRONG",
+              "  net       = rescue − broken  (positive ⇒ fix is doing net good)"]
     return "\n".join(lines)
 
 
@@ -564,8 +665,13 @@ def main():
     print(f"Loaded {len(fix_models)} fix-trigger entries (main_arch={mode}): "
           f"{sorted(fix_models)}", file=sys.stderr)
 
+    print(f"Confidence gates: main_conf_threshold={args.main_conf_threshold}  "
+          f"fix_conf_threshold={args.fix_conf_threshold}", file=sys.stderr)
     gt_flat, main_pred, cascade_pred, fix_stats = _run_cascade_inference(
-        mode, loader, main_obj, head_class_names, fix_models, device)
+        mode, loader, main_obj, head_class_names, fix_models, device,
+        main_conf_threshold=args.main_conf_threshold,
+        fix_conf_threshold=args.fix_conf_threshold,
+    )
 
     report = _build_report(args, Path(args.weights), len(fix_models),
                            gt_flat, main_pred, cascade_pred, fix_stats)

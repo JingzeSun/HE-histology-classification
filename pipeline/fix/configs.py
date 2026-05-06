@@ -26,38 +26,47 @@ v3_defer and v4_aux (results/e2e/*/error_analysis.txt) — the structural
 confusion patterns are identical between the two main models, so the same
 trained checkpoint works for both.
 
-The enabled_for defaults reflect the cascade verification workflow:
+Policy
+------
+After the confidence-based gating in scripts/evaluate_cascade.py landed
+(`--main-conf-threshold` skips the fix when main is already confident,
+`--fix-conf-threshold` lets the fix abstain when it is not), all 5 fixes
+are enabled for all 3 architectures. The historical hard-override
+verification numbers (preserved as comments in each fix below) showed
+several fixes were net-negative — those failures were dominated by:
+  (a) overriding samples on which main was already correct AND confident
+  (b) overriding samples on which the fix model was uncertain
+Both populations are now filtered out at the cascade level (per-sample,
+not per-fix), so the historically net-negative fixes are expected to
+become at-worst net-neutral once the threshold pair is tuned on val.
 
-  flat / e2e (verified on test, n=20,142, focal fixes):
-    - invasive_tumor (Prolif trigger only) → enabled
-        flat   net = +351 ✓
-        e2e v4 net = +127 ✓
-    - myoepi_acta2 → enabled
-        flat   net = +59 ✓
-        e2e v4 net = +46 ✓
-    - dcis_2 → enabled
-        e2e v4 net = +19 ✓ (focal version is now net-positive; CE was negative)
-        flat: enabled by analogy (DCIS_2 main F1/precision within 0.005 of
-        e2e v4, comparable rescue room) — verify on flat once test budget
-        permits
-    - t_cells, dcis_1 → disabled (net-negative on every arch tested)
-    - invasive_tumor InvT trigger → disabled (net -274 / -639 historically;
-      not retested with focal because net-negative magnitude is too large
-      to plausibly flip sign)
+The recommended workflow with the new policy:
+  1. Sweep (main_conf_threshold, fix_conf_threshold) on val for each main
+     architecture independently — each main produces a different
+     confidence distribution.
+  2. Read the per-fix `net` column of the sweep's best report. If a fix
+     is still net-negative at the global optimum, add a per-fix override
+     here (future extension: per-fix threshold fields).
 
-  stagewise (verified on test, n=20,142, focal fixes):
-    - dcis_2 → enabled (net +383, DCIS_2 F1 +10.48pp — stagewise main
-      DCIS_2 F1 is 0.59, biggest rescue room of the three architectures)
-    - myoepi_acta2 → enabled (net +116)
-    - invasive_tumor → disabled (Prolif trigger fires 0 times because
-      stagewise never predicts Prolif; InvT trigger net -621)
-    - t_cells → disabled (net -94)
-    - dcis_1 → disabled (net -55)
+Historical hard-override verification (preserved for audit; no longer the
+deciding factor for `enabled_for`):
 
-Stagewise's keeper set is intentionally different from flat / e2e — the
-two architectures' main-model error patterns differ, so fix utility varies
-per arch. The configs.py policy is the single source of truth: change the
-enabled_for list to add or remove architectures from a fix.
+  flat / e2e (test, n=20,142, focal fixes):
+    invasive_tumor (Prolif trigger):  flat +351, e2e v4 +127     ✓
+    myoepi_acta2:                     flat +59,  e2e v4 +46      ✓
+    dcis_2 (focal version):           e2e v4 +19                 ✓
+    t_cells / dcis_1:                 net-negative on all arches ✗
+    invasive_tumor InvT trigger:      flat -274, e2e v4 -639     ✗
+
+  stagewise (test, n=20,142, focal fixes):
+    dcis_2:        +383 (DCIS_2 F1 +10.48pp)                     ✓
+    myoepi_acta2:  +116                                          ✓
+    invasive_tumor (Prolif trigger): 0 fires (stagewise never
+                   predicts Prolif → fix is a no-op on stagewise
+                   unless InvT trigger is added via extra_triggers_by_arch)
+    invasive_tumor (InvT trigger):   -621                        ✗
+    t_cells:       -94                                           ✗
+    dcis_1:        -55                                           ✗
 """
 
 SUPPORTED_ARCHS = ("flat", "e2e", "stagewise")
@@ -67,48 +76,53 @@ FIX_CONFIGS = {
     "invasive_tumor": {
         # Plan A: this fix discriminates among {InvT, Prolif, Stromal} — the same
         # training data covers BOTH "main says InvT" and "main says Prolif" cases.
-        # Stagewise: removed. The InvT trigger was net -621 on stagewise test
-        # (worse than the -274 / -639 already observed on flat/e2e val), and
-        # the Prolif trigger never fires (stagewise never predicts Prolif).
-        # So this fix has no viable trigger on stagewise; disable.
+        # Trigger is Prolif only by default. Stagewise effectively gets a no-op
+        # from this fix because stagewise rarely predicts Prolif; if a stagewise
+        # contribution is desired, add `extra_triggers_by_arch={"stagewise": ["Invasive_Tumor"]}`
+        # AND tune fix_conf_threshold high enough to suppress the historical
+        # InvT-trigger over-override (-621 on stagewise hard-override).
         "trigger": ["Prolif_Invasive_Tumor"],
         "fix_classes": ["Invasive_Tumor", "Prolif_Invasive_Tumor", "Stromal"],
-        "enabled_for": ["flat", "e2e"],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
     "t_cells": {
-        # Net-negative on every architecture verified:
-        #   stagewise test: -94, e2e v4 test: -132, flat (CE round): negative.
-        # Disabled everywhere.
+        # Hard-override was net-negative on every arch (stagewise -94, e2e v4
+        # -132, flat negative). Re-enabled under the new gating policy: most
+        # broken samples were from main-confident overrides, which the
+        # main_conf_threshold filter targets directly. Sweep thresholds on val
+        # before reading off final numbers.
         "trigger": "T_Cells",
         "fix_classes": ["T_Cells", "Stromal", "Macrophages_1", "B_Cells", "Endothelial"],
-        "enabled_for": [],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
     "dcis_2": {
-        # Stagewise test: +383 (DCIS_2 F1 +10.48pp; stagewise main DCIS_2 F1
-        #   was 0.59, biggest rescue room). e2e v4 test: +19 (slim margin
-        #   above zero — focal version is now net-positive; previous CE
-        #   round was negative). Flat not verified individually but flat's
-        #   DCIS_2 main F1 / precision are within 0.005 of e2e v4's, so
-        #   rescue room is comparable; enabled for flat by analogy.
+        # Stagewise hard-override test: +383 (DCIS_2 F1 +10.48pp; stagewise
+        # main DCIS_2 F1 was 0.59, biggest rescue room). e2e v4 hard-override
+        # test: +19 (slim margin; focal version was net-positive, previous CE
+        # round was negative). Flat enabled by analogy (DCIS_2 main F1 /
+        # precision within 0.005 of e2e v4 → comparable rescue room).
         "trigger": "DCIS_2",
         "fix_classes": ["DCIS_2", "Invasive_Tumor", "Myoepi_ACTA2+", "DCIS_1"],
-        "enabled_for": ["flat", "e2e", "stagewise"],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
     "dcis_1": {
-        # Net-negative on every architecture verified:
-        #   stagewise test: -55, e2e v4 test: -67, flat (CE round): negative.
-        # Disabled everywhere.
+        # Hard-override was net-negative on every arch (stagewise -55, e2e v4
+        # -67, flat negative). Re-enabled under the new gating policy on the
+        # same rationale as t_cells — sweep thresholds on val.
         "trigger": "DCIS_1",
         "fix_classes": ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
-        "enabled_for": [],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
     "myoepi_acta2": {
+        # Hard-override was net-positive everywhere (flat +59, e2e v4 +46,
+        # stagewise +116) — the safest fix in the bunch and unchanged by
+        # the policy switch.
         "trigger": "Myoepi_ACTA2+",
         "fix_classes": [
             "Myoepi_ACTA2+", "DCIS_2", "DCIS_1", "Stromal",
             "Macrophages_1", "Endothelial",
         ],
-        "enabled_for": ["flat", "e2e", "stagewise"],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
 }
 
