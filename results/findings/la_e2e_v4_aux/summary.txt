@@ -1,0 +1,25 @@
+Logit adjustment evaluation (Menon et al. ICLR 2021)
+Architecture: e2e
+Weights: saved_models/e2e/vit_b128_v4_aux/best_checkpoint.pt
+Best tau on val: 0.25  (val macro F1 = 0.3380)
+
+Test metrics:
+  baseline (tau=0):   macro_f1=0.3224  bal_acc=0.3318  acc=0.5912
+  LA (tau=0.25):  macro_f1=0.3319  bal_acc=0.3598  acc=0.5024
+  delta:              macro_f1=+0.0095  bal_acc=+0.0279  acc=-0.0888
+
+Per-class F1 (test) — sorted by delta descending:
+  class                               n  f1_base    f1_la     delta   prior%
+  Prolif_Invasive_Tumor             536   0.0605   0.1753   +0.1149    2.33
+  Perivascular-Like                 111   0.0325   0.0957   +0.0632    0.56
+  B_Cells                           562   0.1100   0.1580   +0.0480    3.17
+  Macrophages_2                     215   0.0234   0.0612   +0.0378    1.06
+  Macrophages_1                    1174   0.0453   0.0791   +0.0339    7.30
+  Myoepi_KRT15+                     476   0.3095   0.3355   +0.0260    1.79
+  Endothelial                      1147   0.0624   0.0835   +0.0211    5.70
+  Myoepi_ACTA2+                     856   0.3255   0.3383   +0.0128    4.61
+  DCIS_2                           1521   0.6946   0.6976   +0.0029    6.93
+  Stromal                          5426   0.6812   0.6794   -0.0018   26.67
+  DCIS_1                           1889   0.6388   0.6329   -0.0059    7.90
+  T_Cells                          1469   0.4463   0.4319   -0.0144   10.25
+  Invasive_Tumor                   4760   0.7611   0.5463   -0.2147   21.72

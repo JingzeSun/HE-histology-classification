@@ -1,0 +1,25 @@
+Logit adjustment evaluation (Menon et al. ICLR 2021)
+Architecture: stagewise
+Weights: saved_models/stagewise
+Best tau on val: 0.00  (val macro F1 = 0.3295)
+
+Test metrics:
+  baseline (tau=0):   macro_f1=0.3134  bal_acc=0.3363  acc=0.5679
+  LA (tau=0.00):  macro_f1=0.3134  bal_acc=0.3363  acc=0.5679
+  delta:              macro_f1=+0.0000  bal_acc=+0.0000  acc=+0.0000
+
+Per-class F1 (test) — sorted by delta descending:
+  class                               n  f1_base    f1_la     delta   prior%
+  Invasive_Tumor                   4760   0.7464   0.7464   +0.0000   21.72
+  Prolif_Invasive_Tumor             536   0.0000   0.0000   +0.0000    2.33
+  DCIS_1                           1889   0.6589   0.6589   +0.0000    7.90
+  DCIS_2                           1521   0.5798   0.5798   +0.0000    6.93
+  T_Cells                          1469   0.4395   0.4395   +0.0000   10.25
+  B_Cells                           562   0.0445   0.0445   +0.0000    3.17
+  Macrophages_1                    1174   0.0414   0.0414   +0.0000    7.30
+  Macrophages_2                     215   0.0000   0.0000   +0.0000    1.06
+  Endothelial                      1147   0.1737   0.1737   +0.0000    5.70
+  Myoepi_ACTA2+                     856   0.2941   0.2941   +0.0000    4.61
+  Myoepi_KRT15+                     476   0.2907   0.2907   +0.0000    1.79
+  Perivascular-Like                 111   0.1261   0.1261   +0.0000    0.56
+  Stromal                          5426   0.6797   0.6797   +0.0000   26.67
