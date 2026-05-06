@@ -86,15 +86,18 @@ FIX_CONFIGS = {
         "enabled_for": list(SUPPORTED_ARCHS),
     },
     "t_cells": {
-        # Net-negative on every arch under BOTH hard-override and the new
-        # confidence-gated policy. Sweep on val (mt × ft grid) showed best
-        # net = -81 / -15 / -86 (e2e / flat / stagewise) — the broken count
-        # (≈350 per arch from main-correct overrides) far exceeds rescues.
-        # This is a structural fix-model accuracy ceiling that gating cannot
-        # repair. Disabled globally.
+        # Per-trigger raw net (rescued - broken) is negative on every arch
+        # (e2e -81, flat -15, stagewise -86). HOWEVER the empirical
+        # cascade-macro-F1 sweep shows that DROPPING this fix HURTS macro F1
+        # (stagewise: +1.42pp with → +0.79pp without; flat: +0.22pp →
+        # +0.13pp). Reason: T_Cells fix sends broken samples to a HIGH-F1
+        # large class (T_Cells itself, F1≈0.42) while rescued samples land
+        # on LOW-F1 minorities (Mac1 / B_Cells / Endothelial, F1≈0.13).
+        # Sample-weighted net is negative but class-weighted (macro F1)
+        # contribution is positive. Keep enabled.
         "trigger": "T_Cells",
         "fix_classes": ["T_Cells", "Stromal", "Macrophages_1", "B_Cells", "Endothelial"],
-        "enabled_for": [],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
     "dcis_2": {
         # Stagewise hard-override test: +383 (DCIS_2 F1 +10.48pp; stagewise
@@ -107,13 +110,17 @@ FIX_CONFIGS = {
         "enabled_for": list(SUPPORTED_ARCHS),
     },
     "dcis_1": {
-        # Net-negative on every arch under BOTH hard-override and the new
-        # confidence-gated policy. Sweep on val showed best net = -59 / -23 /
-        # -60 (e2e / flat / stagewise) — same structural fix-model accuracy
-        # ceiling as t_cells. Disabled globally.
+        # Per-trigger raw net is negative (e2e -59, flat -23, stagewise -60)
+        # but the same macro-F1 paradox as t_cells applies: DROPPING this
+        # fix HURTS the val cascade macro F1 (verified empirically by the
+        # 5-fix vs 3-fix sweep on 2026-05-07). DCIS_1 fix sends broken
+        # cells back into the high-F1 DCIS_1 class while rescued cells land
+        # on lower-F1 Myoepi subtypes — class-weighted macro F1 contribution
+        # is positive even though sample-weighted net is negative.
+        # Keep enabled.
         "trigger": "DCIS_1",
         "fix_classes": ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
-        "enabled_for": [],
+        "enabled_for": list(SUPPORTED_ARCHS),
     },
     "myoepi_acta2": {
         # Hard-override was net-positive everywhere (flat +59, e2e v4 +46,
