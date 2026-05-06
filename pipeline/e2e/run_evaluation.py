@@ -108,6 +108,11 @@ def parse_args():
                         help="If subtype heads were trained with the K+1 OOD scheme, drop the last "
                              "(OOD) softmax column and renormalize before routing. Auto-detected from "
                              "checkpoint head dims when omitted.")
+    # Step 1 — LoRA on foundation backbone
+    parser.add_argument("--lora-alpha", type=float, default=16.0,
+                        help="LoRA scaling alpha (effective scale = alpha/rank). Number of LoRA blocks "
+                             "and rank are auto-detected from the checkpoint; alpha must match training "
+                             "(default 16.0 matches the train-time default).")
     return parser.parse_args()
 
 
@@ -235,12 +240,27 @@ def _infer_arch_knobs_from_state_dict(state_dict):
         if out_features == expected_k + 1:
             subtype_ood_class = True
 
+    # LoRA: count distinct transformer-block indices that have a `.lora_A` parameter.
+    # Phikon keys look like `backbone.hf.encoder.layer.<N>.attention.attention.query.lora_A`;
+    # UNI keys look like `backbone.blocks.<N>.attn.qkv.lora_A`.
+    lora_layer_indices = set()
+    lora_rank = 0
+    for k, v in state_dict.items():
+        if k.endswith(".lora_A") and v.ndim == 2:
+            m = re.search(r"\.(?:layer|blocks)\.(\d+)\.", k)
+            if m:
+                lora_layer_indices.add(int(m.group(1)))
+                lora_rank = int(v.shape[0])
+    lora_blocks = len(lora_layer_indices)
+
     return {
         "head_style": head_style,
         "projection_depth": projection_depth,
         "spatial_late_dim": spatial_late_dim,
         "lineage_adapter_dim": lineage_adapter_dim,
         "subtype_ood_class": subtype_ood_class,
+        "lora_blocks": lora_blocks,
+        "lora_rank": lora_rank,
     }
 
 
@@ -715,6 +735,21 @@ def main():
         spatial_late_dim=arch_knobs["spatial_late_dim"],
         lineage_adapter_dim=arch_knobs["lineage_adapter_dim"],
     )
+    # Step 1 — re-apply LoRA wrap if the checkpoint was trained with it. Detected by
+    # the presence of `.lora_A` keys in state_dict; alpha is not stored in state_dict
+    # so we use --lora-alpha (default 16, matching the training-side default).
+    if arch_knobs["lora_blocks"] > 0:
+        if resolved_model != "foundation":
+            print(f"WARNING: checkpoint has LoRA params but resolved model is {resolved_model!r} "
+                  f"(only 'foundation' supports LoRA). State_dict will fail to load.", flush=True)
+        else:
+            from pipeline.e2e.models.lora import apply_lora_to_foundation
+            apply_lora_to_foundation(
+                model,
+                n_blocks=arch_knobs["lora_blocks"],
+                rank=arch_knobs["lora_rank"],
+                alpha=args.lora_alpha,
+            )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
     checkpoint_has_flat_head = any(k.startswith("flat_head.") for k in state_dict)
