@@ -78,6 +78,32 @@ def _make_subtype_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
     )
 
 
+def _make_classifier_head(in_dim: int, out_dim: int, mlp: bool,
+                          mid_dim: int = 256, dropout: float = 0.2) -> nn.Module:
+    """Step 4: shared builder for lineage / flat / aux heads."""
+    if not mlp:
+        return nn.Linear(in_dim, out_dim)
+    return nn.Sequential(
+        nn.Linear(in_dim, mid_dim),
+        nn.GELU(),
+        nn.Dropout(p=dropout),
+        nn.Linear(mid_dim, out_dim),
+    )
+
+
+def _make_projection(hidden_dim: int, depth: int = 1) -> nn.Module:
+    if depth <= 1:
+        return nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+        )
+    layers: list = [nn.LayerNorm(hidden_dim)]
+    for _ in range(depth):
+        layers.extend([nn.Linear(hidden_dim, hidden_dim), nn.GELU()])
+    return nn.Sequential(*layers)
+
+
 def _make_spatial_encoder(spatial_in: int, spatial_out: int) -> nn.Module:
     return nn.Sequential(
         nn.Linear(spatial_in, 32),
@@ -107,6 +133,11 @@ class HierarchicalFoundationModel(nn.Module):
         spatial_dim: int = 0,
         spatial_emb_dim: int = 32,
         freeze_backbone: bool = True,
+        head_style: str = "linear",
+        projection_depth: int = 1,
+        subtype_ood_class: bool = False,
+        spatial_late_dim: int = 0,
+        lineage_adapter_dim: int = 0,
     ):
         super().__init__()
         self.backbone = encoder
@@ -116,11 +147,7 @@ class HierarchicalFoundationModel(nn.Module):
             self.backbone.eval()
         self.freeze_backbone = freeze_backbone
 
-        self.projection = nn.Sequential(
-            nn.LayerNorm(feature_dim),
-            nn.Linear(feature_dim, feature_dim),
-            nn.GELU(),
-        )
+        self.projection = _make_projection(feature_dim, depth=projection_depth)
 
         self.spatial_dim = spatial_dim
         self.spatial_emb_dim = spatial_emb_dim if spatial_dim > 0 else 0
@@ -130,16 +157,48 @@ class HierarchicalFoundationModel(nn.Module):
             self.spatial_encoder = None
         head_in = feature_dim + self.spatial_emb_dim
 
-        self.lineage_head = nn.Linear(head_in, num_lineages)
+        cls_mlp = head_style == "mlp"
+        self.subtype_ood_class = bool(subtype_ood_class)
+        subtype_out_counts = [c + (1 if self.subtype_ood_class else 0) for c in subtype_counts]
+        self.lineage_head = _make_classifier_head(head_in, num_lineages, mlp=cls_mlp)
         self.subtype_heads = nn.ModuleDict(
             {
                 f"lineage_{idx}": _make_subtype_head(head_in, count, mlp=mlp_head)
-                for idx, count in enumerate(subtype_counts)
+                for idx, count in enumerate(subtype_out_counts)
             }
         )
-        self.flat_head = nn.Linear(head_in, sum(subtype_counts))
-        self.aux_immune_stromal_head = nn.Linear(head_in, 2)
-        self.aux_tumour_stromal_head = nn.Linear(head_in, 2)
+        self.flat_head = _make_classifier_head(head_in, sum(subtype_counts), mlp=cls_mlp)
+        self.aux_immune_stromal_head = _make_classifier_head(head_in, 2, mlp=cls_mlp, mid_dim=128)
+        self.aux_tumour_stromal_head = _make_classifier_head(head_in, 2, mlp=cls_mlp, mid_dim=128)
+        # Step 5: optional spatial-only late-fusion head.
+        self.spatial_late_dim = int(spatial_late_dim)
+        if self.spatial_late_dim > 0 and self.spatial_emb_dim > 0:
+            self.spatial_late_head = nn.Sequential(
+                nn.Linear(self.spatial_emb_dim, 64),
+                nn.GELU(),
+                nn.Dropout(p=0.2),
+                nn.Linear(64, sum(subtype_counts)),
+            )
+        else:
+            self.spatial_late_head = None
+        # Step 9: optional per-lineage adapter (residual MLP per lineage). See vit_hierarchy.py
+        # for the rationale.
+        self.lineage_adapter_dim = int(lineage_adapter_dim)
+        if self.lineage_adapter_dim > 0:
+            self.lineage_adapters = nn.ModuleDict({
+                f"lineage_{i}": nn.Sequential(
+                    nn.Linear(head_in, self.lineage_adapter_dim),
+                    nn.GELU(),
+                    nn.Dropout(p=0.2),
+                    nn.Linear(self.lineage_adapter_dim, head_in),
+                )
+                for i in range(num_lineages)
+            })
+            for adapter in self.lineage_adapters.values():
+                nn.init.zeros_(adapter[-1].weight)
+                nn.init.zeros_(adapter[-1].bias)
+        else:
+            self.lineage_adapters = None
 
     def train(self, mode: bool = True):
         # Keep frozen backbone in eval mode regardless of model.train() call,
@@ -156,6 +215,7 @@ class HierarchicalFoundationModel(nn.Module):
         else:
             features = self.backbone(x)
         features = self.projection(features)
+        spatial_emb = None
         if self.spatial_encoder is not None:
             if spatial is None:
                 spatial = torch.zeros(features.size(0), self.spatial_dim,
@@ -163,14 +223,23 @@ class HierarchicalFoundationModel(nn.Module):
             spatial_emb = self.spatial_encoder(spatial)
             features = torch.cat([features, spatial_emb], dim=1)
         lineage_logits = self.lineage_head(features)
-        subtype_logits = {
-            name: head(features)
-            for name, head in self.subtype_heads.items()
-        }
-        return {
+        if self.lineage_adapters is not None:
+            subtype_logits = {
+                name: head(features + self.lineage_adapters[name](features))
+                for name, head in self.subtype_heads.items()
+            }
+        else:
+            subtype_logits = {
+                name: head(features)
+                for name, head in self.subtype_heads.items()
+            }
+        out = {
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
             "flat_logits": self.flat_head(features),
             "aux_immune_stromal": self.aux_immune_stromal_head(features),
             "aux_tumour_stromal": self.aux_tumour_stromal_head(features),
         }
+        if self.spatial_late_head is not None and spatial_emb is not None:
+            out["spatial_late_logits"] = self.spatial_late_head(spatial_emb)
+        return out

@@ -1,3 +1,4 @@
+import copy
 import time
 from pathlib import Path
 
@@ -20,6 +21,39 @@ from .metrics import hierarchical_accuracy
 
 
 # ------------------------------------------------------------
+# EMA (Step 7)
+# ------------------------------------------------------------
+
+class ModelEMA:
+    """Exponential moving average of model parameters.
+
+    Maintained as a deep-copied model in eval() mode. Updated after each
+    optimizer.step(). At eval time, --use-ema picks this state over raw weights.
+    """
+
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        self.decay = decay
+        self.module = copy.deepcopy(model)
+        for p in self.module.parameters():
+            p.requires_grad_(False)
+        self.module.eval()
+
+    @torch.no_grad()
+    def update(self, model: nn.Module):
+        msd = model.state_dict()
+        esd = self.module.state_dict()
+        for k, v in esd.items():
+            mv = msd[k]
+            if mv.dtype.is_floating_point:
+                v.mul_(self.decay).add_(mv.detach(), alpha=1.0 - self.decay)
+            else:
+                v.copy_(mv)
+
+    def state_dict(self):
+        return self.module.state_dict()
+
+
+# ------------------------------------------------------------
 # Hierarchical Loss
 # ------------------------------------------------------------
 
@@ -28,7 +62,9 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
                                label_smoothing=0.0, focal_gamma=0.0,
                                flat_aux_weight=0.0,
                                aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
-                               aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0):
+                               aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0,
+                               spatial_late_weight=0.0,
+                               subtype_ood_class=False):
     # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
     if lineage_weights is not None:
         lw = torch.tensor(lineage_weights, dtype=torch.float32, device=outputs["lineage"].device)
@@ -49,32 +85,50 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
         )
     subtype_loss = 0.0
 
-    # Level 2: Use GROUND TRUTH lineage for training (teacher forcing)
-    # This ensures subtype targets are valid for the selected head
-    for lineage_idx in range(len(subtype_counts)):
-        mask = lineage_targets == lineage_idx
-        if mask.sum() == 0:
-            continue
-
+    # Level 2 — subtype loss.
+    # Default (subtype_ood_class=False): teacher-forced. Each head only sees in-lineage
+    #   samples. Off-lineage samples are masked out completely (no supervision for that head).
+    # Step 3 (subtype_ood_class=True): K+1 OOD scheme. Every head sees every sample.
+    #   In-lineage samples carry their real subtype label; off-lineage samples are
+    #   labelled with class index K (the last "not-this-lineage" slot). Soft routing
+    #   at inference drops that column and renormalises.
+    for lineage_idx, k in enumerate(subtype_counts):
         head_name = f"lineage_{lineage_idx}"
-        logits = outputs["subtype_logits"][head_name][mask]
-        target = subtype_targets[mask]
+        head_logits = outputs["subtype_logits"][head_name]
 
-        # Per-subtype class weights for this lineage head
-        sw = None
-        if subtype_class_weights is not None and lineage_idx in subtype_class_weights:
-            sw = torch.tensor(
-                subtype_class_weights[lineage_idx],
-                dtype=torch.float32,
-                device=logits.device,
+        if subtype_ood_class:
+            target = torch.full_like(lineage_targets, fill_value=k)
+            in_lineage = lineage_targets == lineage_idx
+            target = torch.where(in_lineage, subtype_targets, target)
+            sw = None
+            # Per-subtype weights apply only to in-lineage classes; OOD class weight = 1.0.
+            if subtype_class_weights is not None and lineage_idx in subtype_class_weights:
+                sw = torch.tensor(
+                    list(subtype_class_weights[lineage_idx]) + [1.0],
+                    dtype=torch.float32,
+                    device=head_logits.device,
+                )
+            subtype_loss = subtype_loss + classification_loss(
+                head_logits, target, weight=sw,
+                label_smoothing=label_smoothing, focal_gamma=focal_gamma,
             )
-        subtype_loss = subtype_loss + classification_loss(
-            logits,
-            target,
-            weight=sw,
-            label_smoothing=label_smoothing,
-            focal_gamma=focal_gamma,
-        )
+        else:
+            mask = lineage_targets == lineage_idx
+            if mask.sum() == 0:
+                continue
+            logits = head_logits[mask]
+            target = subtype_targets[mask]
+            sw = None
+            if subtype_class_weights is not None and lineage_idx in subtype_class_weights:
+                sw = torch.tensor(
+                    subtype_class_weights[lineage_idx],
+                    dtype=torch.float32,
+                    device=logits.device,
+                )
+            subtype_loss = subtype_loss + classification_loss(
+                logits, target, weight=sw,
+                label_smoothing=label_smoothing, focal_gamma=focal_gamma,
+            )
 
     total_loss = lineage_loss + subtype_weight * subtype_loss
 
@@ -136,6 +190,21 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
             )
             total_loss = total_loss + aux_tumour_stromal_weight * aux_loss
 
+    # Step 5: spatial-only late-fusion head — full 13-class CE on the spatial_emb only.
+    # This forces the spatial features to carry independent classification signal so they
+    # can't be ignored by the downstream classifier when concatenated with deep features.
+    if spatial_late_weight > 0.0 and "spatial_late_logits" in outputs:
+        offsets = torch.tensor(
+            [0] + list(np.cumsum(subtype_counts)[:-1]),
+            dtype=torch.long,
+            device=subtype_targets.device,
+        )
+        flat_targets = offsets[lineage_targets] + subtype_targets
+        total_loss = total_loss + spatial_late_weight * classification_loss(
+            outputs["spatial_late_logits"], flat_targets,
+            weight=None, label_smoothing=label_smoothing, focal_gamma=focal_gamma,
+        )
+
     return total_loss
 
 
@@ -148,7 +217,9 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0,
                 flat_aux_weight=0.0,
                 aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
-                aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0):
+                aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0,
+                spatial_late_weight=0.0, subtype_ood_class=False,
+                ema=None):
     print("Starting train_epoch...", flush=True)
     model.train()
     running_loss = 0.0
@@ -174,12 +245,16 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                                           aux_immune_stromal_weight=aux_immune_stromal_weight,
                                           aux_focal_gamma=aux_focal_gamma,
                                           aux_tumour_stromal_weight=aux_tumour_stromal_weight,
-                                          aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma)
+                                          aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma,
+                                          spatial_late_weight=spatial_late_weight,
+                                          subtype_ood_class=subtype_ood_class)
         loss.backward()
         if grad_clip_norm > 0.0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
         optimizer.step()
         scheduler.step()
+        if ema is not None:
+            ema.update(model)
 
         running_loss += loss.item() * images.size(0)
 
@@ -190,7 +265,12 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
         subtype_pred_list = []
         for i in range(images.size(0)):
             head = f"lineage_{lineage_pred_np[i]}"
-            subtype_pred_list.append(int(outputs["subtype_logits"][head][i].argmax()))
+            head_logits = outputs["subtype_logits"][head][i]
+            # Step 3: when K+1 OOD class is enabled, argmax only over the first K columns.
+            k = subtype_counts[lineage_pred_np[i]]
+            if subtype_ood_class:
+                head_logits = head_logits[:k]
+            subtype_pred_list.append(int(head_logits.argmax()))
         subtype_preds = torch.tensor(subtype_pred_list, device=device)
         subtype_correct += (subtype_preds == subtype_targets).sum().item()
 
@@ -272,7 +352,8 @@ def _fuse_lineage_with_aux(lineage_logits,
 # ------------------------------------------------------------
 
 def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0,
-               aux_fusion_threshold=0.0, aux_tumour_stromal_fusion_threshold=0.0):
+               aux_fusion_threshold=0.0, aux_tumour_stromal_fusion_threshold=0.0,
+               subtype_ood_class=False):
     print("Starting eval_epoch...", flush=True)
     model.eval()
     running_loss = 0.0
@@ -300,10 +381,14 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
                 subtype_counts,
                 label_smoothing=label_smoothing,
                 focal_gamma=focal_gamma,
+                subtype_ood_class=subtype_ood_class,
             )
             running_loss += loss.item() * images.size(0)
 
-            batch_results = hierarchical_accuracy(outputs, lineage_targets, subtype_targets)
+            batch_results = hierarchical_accuracy(
+                outputs, lineage_targets, subtype_targets,
+                subtype_counts=subtype_counts, subtype_ood_class=subtype_ood_class,
+            )
             lineage_correct += batch_results["lineage_correct"]
             subtype_correct += batch_results["subtype_correct"]
 
@@ -318,8 +403,12 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
             )
             subtype_pred_list = []
             for i in range(images.size(0)):
-                head = f"lineage_{int(lineage_preds[i])}"
-                subtype_pred_list.append(int(outputs["subtype_logits"][head][i].argmax()))
+                lin_idx = int(lineage_preds[i])
+                head = f"lineage_{lin_idx}"
+                head_logits = outputs["subtype_logits"][head][i]
+                if subtype_ood_class:
+                    head_logits = head_logits[: subtype_counts[lin_idx]]
+                subtype_pred_list.append(int(head_logits.argmax()))
             subtype_preds = torch.tensor(subtype_pred_list, device=device)
 
             all_lineage_targets.extend(lineage_targets.cpu().tolist())
@@ -400,6 +489,10 @@ def train_model(
     aux_tumour_stromal_weight=0.0,
     aux_tumour_stromal_focal_gamma=2.0,
     aux_tumour_stromal_fusion_threshold=0.0,
+    spatial_late_weight=0.0,
+    subtype_ood_class=False,
+    use_ema=False,
+    ema_decay=0.999,
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -407,18 +500,22 @@ def train_model(
     # Differential learning rates: backbone gets 0.1x, projection 0.5x, heads 1x, subtype heads 2x
     # This prevents the large pretrained backbone from dominating and lets classification heads learn faster.
     fast_head_modules = []
-    for attr in ("flat_head", "aux_immune_stromal_head", "aux_tumour_stromal_head"):
-        if hasattr(model, attr):
+    for attr in ("flat_head", "aux_immune_stromal_head", "aux_tumour_stromal_head", "spatial_late_head"):
+        if hasattr(model, attr) and getattr(model, attr) is not None:
             fast_head_modules.append(getattr(model, attr))
     spatial_modules = [model.spatial_encoder] if getattr(model, "spatial_encoder", None) is not None else []
     if hasattr(model, "backbone"):
-        # ViT / ResNet: backbone attribute
-        param_groups = [
-            {"params": model.backbone.parameters(),     "lr": lr * 0.1},
+        # ViT / ResNet / Foundation: backbone attribute. Filter on requires_grad so frozen
+        # params don't bloat the optimizer's momentum buffers (relevant when LoRA is active).
+        backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
+        param_groups = []
+        if backbone_params:
+            param_groups.append({"params": backbone_params, "lr": lr * 0.1})
+        param_groups.extend([
             {"params": model.projection.parameters(),   "lr": lr * 0.5},
             {"params": model.lineage_head.parameters(), "lr": lr},
             {"params": model.subtype_heads.parameters(),"lr": lr * 2.0},
-        ]
+        ])
         if spatial_modules:
             param_groups.append({"params": [p for m in spatial_modules for p in m.parameters()], "lr": lr})
         if fast_head_modules:
@@ -463,6 +560,10 @@ def train_model(
         )
         return model, history
 
+    ema = ModelEMA(model, decay=ema_decay) if use_ema else None
+    if ema is not None:
+        print(f"EMA enabled (decay={ema_decay})", flush=True)
+
     def _scheduled_weight(target, alpha):
         return 1.0 + alpha * (target - 1.0)
 
@@ -505,7 +606,10 @@ def train_model(
                                  aux_immune_stromal_weight=aux_immune_stromal_weight,
                                  aux_focal_gamma=aux_focal_gamma,
                                  aux_tumour_stromal_weight=aux_tumour_stromal_weight,
-                                 aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma)
+                                 aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma,
+                                 spatial_late_weight=spatial_late_weight,
+                                 subtype_ood_class=subtype_ood_class,
+                                 ema=ema)
         val_metrics = eval_epoch(
             model,
             val_loader,
@@ -515,6 +619,7 @@ def train_model(
             focal_gamma=focal_gamma,
             aux_fusion_threshold=aux_fusion_threshold,
             aux_tumour_stromal_fusion_threshold=aux_tumour_stromal_fusion_threshold,
+            subtype_ood_class=subtype_ood_class,
         )
         elapsed = time.time() - start_time
 
@@ -581,7 +686,7 @@ def train_model(
             no_improve = 0
             best_path = checkpoint_dir / "best_checkpoint.pt"
             print(f"Saving best checkpoint to {best_path}", flush=True)
-            torch.save({
+            ckpt_payload = {
                 "epoch": epoch,
                 "model_state": model.state_dict(),
                 "optimizer_state": optimizer.state_dict(),
@@ -590,7 +695,10 @@ def train_model(
                 "best_loss": best_loss,
                 "best_score": best_score,
                 "best_criterion": best_criterion,
-            }, best_path)
+            }
+            if ema is not None:
+                ckpt_payload["ema_state"] = ema.state_dict()
+            torch.save(ckpt_payload, best_path)
             print(f"Best checkpoint saved: {best_path}", flush=True)
         else:
             no_improve += 1

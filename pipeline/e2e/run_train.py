@@ -182,6 +182,42 @@ def parse_args():
                              "Overrides all manual --weight-* values.")
     parser.add_argument("--seed", type=int, default=3888,
                         help="Seed for torch / numpy RNGs (default 3888 to match stagewise).")
+    # Step 4 — head style + projection depth
+    parser.add_argument("--head-style", choices=["linear", "mlp"], default="linear",
+                        help="Architecture for lineage / flat / aux heads. Subtype heads still use --head. "
+                             "'linear' (default) preserves v6 behaviour; 'mlp' adds 1 hidden layer.")
+    parser.add_argument("--projection-depth", type=int, default=1,
+                        help="Depth of the shared projection (1 = legacy LN+Linear+GELU; 2 = +another Linear+GELU).")
+    # Step 3 — K+1 OOD subtype class
+    parser.add_argument("--subtype-ood-class", action="store_true",
+                        help="Each subtype head outputs K+1 logits (extra 'not-this-lineage' class). "
+                             "Off-lineage samples are labelled with the K+1 class. Breaks compat with v6 ckpts.")
+    # Step 9 — per-lineage adapter (residual MLP per lineage before subtype head)
+    parser.add_argument("--lineage-adapter-dim", type=int, default=0,
+                        help="Hidden dim of the per-lineage residual adapter MLP. 0 = disabled. "
+                             "Try 128-256. Distinct from --head-style mlp: this makes the FEATURES "
+                             "lineage-conditional before they enter the subtype head; the adapter is "
+                             "zero-initialised so initial behaviour matches no-adapter.")
+    # Step 5 — spatial-only late fusion head
+    parser.add_argument("--spatial-late-weight", type=float, default=0.0,
+                        help="Loss weight for the spatial-only late-fusion head. >0 enables training; "
+                             "needs --use-spatial-features (and/or --use-shape-features) to be set. "
+                             "Eval blends via --spatial-blend-alpha.")
+    # Step 1 — LoRA on foundation backbone
+    parser.add_argument("--lora-blocks", type=int, default=0,
+                        help="Foundation track only. Number of trailing transformer blocks to "
+                             "wrap with LoRA. 0 = disabled (default).")
+    parser.add_argument("--lora-rank", type=int, default=8,
+                        help="LoRA rank when --lora-blocks > 0.")
+    parser.add_argument("--lora-alpha", type=float, default=16.0,
+                        help="LoRA scaling alpha when --lora-blocks > 0 (effective scale = alpha/rank).")
+    # Step 7 — EMA
+    parser.add_argument("--use-ema", action="store_true",
+                        help="Maintain an exponential-moving-average copy of the model weights "
+                             "during training; saved into best_checkpoint.pt as 'ema_state'. "
+                             "At eval time, pass --use-ema to load the EMA state.")
+    parser.add_argument("--ema-decay", type=float, default=0.999,
+                        help="EMA decay (closer to 1 = slower averaging). Only used with --use-ema.")
     return parser.parse_args()
 
 
@@ -334,6 +370,7 @@ def main():
         (SPATIAL_FEATURE_DIM if args.use_spatial_features else 0)
         + (SHAPE_FEATURE_DIM if args.use_shape_features else 0)
     )
+    spatial_late_dim_arg = spatial_dim if (args.spatial_late_weight > 0.0 and spatial_dim > 0) else 0
     model = create_model(
         args.model,
         num_lineages=len(lineages),
@@ -343,7 +380,21 @@ def main():
         foundation_name=args.foundation_name,
         foundation_checkpoint=args.foundation_checkpoint,
         foundation_freeze=not args.foundation_no_freeze,
+        head_style=args.head_style,
+        projection_depth=args.projection_depth,
+        subtype_ood_class=args.subtype_ood_class,
+        spatial_late_dim=spatial_late_dim_arg,
+        lineage_adapter_dim=args.lineage_adapter_dim,
     )
+    # Step 1 — LoRA on foundation backbone (no-op for vit/mobilenet/resnet).
+    if args.lora_blocks > 0:
+        if args.model != "foundation":
+            print(f"WARNING: --lora-blocks {args.lora_blocks} ignored: LoRA is only wired up for "
+                  f"--model foundation (this run is --model {args.model}).", flush=True)
+        else:
+            from pipeline.e2e.models.lora import apply_lora_to_foundation
+            apply_lora_to_foundation(model, n_blocks=args.lora_blocks,
+                                     rank=args.lora_rank, alpha=args.lora_alpha)
     if args.dino_init:
         if args.model != "vit":
             raise ValueError("--dino-init is only supported with --model vit")
@@ -383,6 +434,10 @@ def main():
         aux_tumour_stromal_weight=args.aux_tumour_stromal_weight,
         aux_tumour_stromal_focal_gamma=args.aux_tumour_stromal_focal_gamma,
         aux_tumour_stromal_fusion_threshold=args.aux_tumour_stromal_fusion_threshold,
+        spatial_late_weight=args.spatial_late_weight,
+        subtype_ood_class=args.subtype_ood_class,
+        use_ema=args.use_ema,
+        ema_decay=args.ema_decay,
     )
 
     print("Training completed. Saving final weights...", flush=True)
