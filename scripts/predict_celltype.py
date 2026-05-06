@@ -292,7 +292,11 @@ class CellTypePredictor:
             model.load_state_dict(state_dict, strict=strict)
         except RuntimeError:
             missing, unexpected = model.load_state_dict(state_dict, strict=False)
-            allowed_missing_prefixes = ("aux_immune_stromal_head.", "aux_tumour_stromal_head.")
+            allowed_missing_prefixes = (
+                "aux_immune_stromal_head.",
+                "aux_tumour_stromal_head.",
+                "flat_head.",
+            )
             bad = [k for k in missing if not k.startswith(allowed_missing_prefixes)]
             if bad or unexpected:
                 raise RuntimeError(

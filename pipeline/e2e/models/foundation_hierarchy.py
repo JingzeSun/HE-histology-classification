@@ -137,6 +137,7 @@ class HierarchicalFoundationModel(nn.Module):
                 for idx, count in enumerate(subtype_counts)
             }
         )
+        self.flat_head = nn.Linear(head_in, sum(subtype_counts))
         self.aux_immune_stromal_head = nn.Linear(head_in, 2)
         self.aux_tumour_stromal_head = nn.Linear(head_in, 2)
 
@@ -169,6 +170,7 @@ class HierarchicalFoundationModel(nn.Module):
         return {
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
+            "flat_logits": self.flat_head(features),
             "aux_immune_stromal": self.aux_immune_stromal_head(features),
             "aux_tumour_stromal": self.aux_tumour_stromal_head(features),
         }

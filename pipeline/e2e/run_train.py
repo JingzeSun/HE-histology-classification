@@ -67,6 +67,9 @@ def parse_args():
     parser.add_argument("--best-minority-weight", type=float, default=0.3,
                         help="Weight for min(prolif_f1, mac2_f1) term in minority_f1 criterion.")
     parser.add_argument("--subtype-weight", type=float, default=1.0, help="Loss weight multiplier for subtype heads (>1 forces more subtype focus).")
+    parser.add_argument("--flat-aux-weight", type=float, default=0.0,
+                        help="Auxiliary 13-class flat-head loss weight. "
+                             "0 disables the flat auxiliary objective; try 0.3-0.7 with --routing soft at evaluation.")
     parser.add_argument("--immune-weight", type=float, default=1.0, help="Class weight for Immune lineage in lineage loss (>1 penalises Immune misclassification more).")
     parser.add_argument("--no-augment", action="store_true", help="Disable training augmentation (use only resize+normalize).")
     parser.add_argument("--use-spatial-features", action="store_true",
@@ -315,7 +318,7 @@ def main():
     np.random.seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
-    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, immune_weight={args.immune_weight}, seed={args.seed}", flush=True)
+    print(f"Starting training: model={args.model}, head={args.head}, epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, warmup_ratio={args.warmup_ratio}, hybrid={args.hybrid}, subtype_weight={args.subtype_weight}, flat_aux_weight={args.flat_aux_weight}, immune_weight={args.immune_weight}, seed={args.seed}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
     train_loader, val_loader, test_loader, lineages, subtype_counts, per_class_counts = _build_loaders_from_args(args)
@@ -362,6 +365,7 @@ def main():
         subtype_counts=subtype_counts,
         patience=args.patience,
         subtype_weight=args.subtype_weight,
+        flat_aux_weight=args.flat_aux_weight,
         lineage_weights=[1.0, args.immune_weight, 1.0],
         subtype_class_weights=_build_subtype_class_weights(args, per_class_counts),
         label_smoothing=args.label_smoothing,
