@@ -73,6 +73,13 @@ def parse_args():
     parser.add_argument("--aux-tumour-stromal-fusion-threshold", type=float, default=0.0,
                         help="Plan H. If >0 and the checkpoint has an aux Tumour-vs-Stromal head, fuse: "
                              "when |P(Tumour)-P(Stromal)| < threshold, defer to that aux head. Default 0 = no fusion.")
+    parser.add_argument("--routing", choices=["hard", "soft"], default="hard",
+                        help="Subtype routing mode. 'hard' matches legacy argmax lineage routing. "
+                             "'soft' scores all subtype heads as P(lineage)*P(subtype|lineage).")
+    parser.add_argument("--flat-blend-weight", type=float, default=0.0,
+                        help="When --routing soft and checkpoint has a trained flat_head, blend flat-head "
+                             "13-class probabilities into hierarchical probabilities. 0 disables blend; "
+                             "try 0.2-0.5 for flat-aux checkpoints.")
     return parser.parse_args()
 
 
@@ -158,6 +165,7 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
     BACKWARD_COMPAT_OPTIONAL_PREFIXES = (
         "aux_immune_stromal_head.",   # added in Step 3
         "aux_tumour_stromal_head.",   # added in Plan H (Section 55)
+        "flat_head.",                 # optional flat 13-class auxiliary head
         "spatial_encoder.",           # added in Step 2
     )
 
@@ -475,7 +483,12 @@ def main():
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
+    checkpoint_has_flat_head = any(k.startswith("flat_head.") for k in state_dict)
     _load_eval_weights(model, state_dict, weights_path)
+    flat_blend_weight = args.flat_blend_weight
+    if flat_blend_weight > 0.0 and not checkpoint_has_flat_head:
+        print("WARNING: --flat-blend-weight requested but checkpoint has no trained flat_head; disabling flat blend.", flush=True)
+        flat_blend_weight = 0.0
     model.eval()
     print(f"Model ready on device: {config.DEVICE}", flush=True)
 
@@ -488,6 +501,7 @@ def main():
 
     aux_logits_all = []
     aux_ts_logits_all = []
+    flat_logits_all = []
     with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader, 1):
             images, spatial, lineage_label_batch, subtype_label_batch = batch
@@ -495,6 +509,8 @@ def main():
             spatial = spatial.to(config.DEVICE)
             outputs = model(images, spatial=spatial)
             lineage_logits.append(outputs["lineage"].cpu())
+            if "flat_logits" in outputs:
+                flat_logits_all.append(outputs["flat_logits"].cpu())
             if "aux_immune_stromal" in outputs:
                 aux_logits_all.append(outputs["aux_immune_stromal"].cpu())
             if "aux_tumour_stromal" in outputs:
@@ -525,6 +541,7 @@ def main():
                 )
 
     lineage_logits = torch.cat(lineage_logits, dim=0)
+    flat_logits = torch.cat(flat_logits_all, dim=0).numpy() if flat_logits_all else None
     lineage_targets = torch.cat(lineage_targets, dim=0).numpy()
     subtype_targets = torch.cat(subtype_targets, dim=0).numpy()
 
@@ -578,8 +595,19 @@ def main():
         lineage_logits.numpy(),
         lineage_targets,
         subtype_targets,
+        routing=args.routing,
+        flat_logits=flat_logits,
+        flat_blend_weight=flat_blend_weight,
     )
-    hierarchical = hierarchical_accuracy_result(lineage_logits.numpy(), lineage_targets, subtype_logits_per_sample, subtype_targets)
+    hierarchical = hierarchical_accuracy_result(
+        lineage_logits.numpy(),
+        lineage_targets,
+        subtype_logits_per_sample,
+        subtype_targets,
+        routing=args.routing,
+        flat_logits=flat_logits,
+        flat_blend_weight=flat_blend_weight,
+    )
 
     print("\nEvaluation Results")
     print("------------------")
@@ -588,6 +616,7 @@ def main():
     print(f"Lineage top-2 accuracy: {top_k_accuracy(lineage_logits.numpy(), lineage_targets, k=2):.4f}")
     print(f"Subtyped hierarchical accuracy: {hierarchical['hierarchical_accuracy']:.4f}")
     print(f"Hierarchical subset accuracy: lineage={hierarchical['lineage_acc']:.4f}, subtype={hierarchical['subtype_acc']:.4f}")
+    print(f"Routing: {args.routing} | flat_blend_weight={flat_blend_weight:.2f}")
     print(f"ECE: {expected_calibration_error(lineage_logits.numpy(), lineage_targets):.4f}")
 
     # Lineage confusion matrix
@@ -781,6 +810,8 @@ def main():
         fp.write("\nHierarchical metrics:\n")
         for key, value in hierarchical.items():
             fp.write(f"{key}: {value}\n")
+        fp.write(f"\nRouting: {args.routing}\n")
+        fp.write(f"flat_blend_weight: {flat_blend_weight}\n")
         fp.write("\nLineage-level recall per subtype:\n")
         for line in breakdown_lines:
             fp.write(line + "\n")

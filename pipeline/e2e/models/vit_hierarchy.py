@@ -79,6 +79,7 @@ class HierarchicalViT(nn.Module):
                 for idx, count in enumerate(subtype_counts)
             }
         )
+        self.flat_head = nn.Linear(head_in, sum(subtype_counts))
         # Auxiliary binary Immune-vs-Stromal head (added in Step 3)
         self.aux_immune_stromal_head = nn.Linear(head_in, 2)
         # Auxiliary binary Tumour-vs-Stromal head (Plan H — addresses Myoepi → Tumour misrouting)
@@ -101,6 +102,7 @@ class HierarchicalViT(nn.Module):
         return {
             "lineage": lineage_logits,
             "subtype_logits": subtype_logits,
+            "flat_logits": self.flat_head(features),
             "aux_immune_stromal": self.aux_immune_stromal_head(features),
             "aux_tumour_stromal": self.aux_tumour_stromal_head(features),
         }

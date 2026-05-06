@@ -26,6 +26,7 @@ from .metrics import hierarchical_accuracy
 def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
                                label_smoothing=0.0, focal_gamma=0.0,
+                               flat_aux_weight=0.0,
                                aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
                                aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0):
     # Level 1: Classify lineage (optionally class-weighted to upweight Immune)
@@ -76,6 +77,21 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
         )
 
     total_loss = lineage_loss + subtype_weight * subtype_loss
+
+    if flat_aux_weight > 0.0 and "flat_logits" in outputs:
+        offsets = torch.tensor(
+            [0] + list(np.cumsum(subtype_counts)[:-1]),
+            dtype=torch.long,
+            device=subtype_targets.device,
+        )
+        flat_targets = offsets[lineage_targets] + subtype_targets
+        total_loss = total_loss + flat_aux_weight * classification_loss(
+            outputs["flat_logits"],
+            flat_targets,
+            weight=None,
+            label_smoothing=label_smoothing,
+            focal_gamma=focal_gamma,
+        )
 
     # Auxiliary Immune-vs-Stromal binary head: trained with focal loss only on
     # samples where GT lineage ∈ {Immune, Stromal}. Tumour samples are ignored
@@ -130,6 +146,7 @@ def _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtyp
 def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 subtype_weight=1.0, lineage_weights=None, subtype_class_weights=None,
                 label_smoothing=0.0, focal_gamma=0.0, grad_clip_norm=0.0,
+                flat_aux_weight=0.0,
                 aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
                 aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0):
     print("Starting train_epoch...", flush=True)
@@ -153,6 +170,7 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
         loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
                                           subtype_weight, lineage_weights, subtype_class_weights,
                                           label_smoothing=label_smoothing, focal_gamma=focal_gamma,
+                                          flat_aux_weight=flat_aux_weight,
                                           aux_immune_stromal_weight=aux_immune_stromal_weight,
                                           aux_focal_gamma=aux_focal_gamma,
                                           aux_tumour_stromal_weight=aux_tumour_stromal_weight,
@@ -369,6 +387,7 @@ def train_model(
     label_smoothing=0.0,
     focal_gamma=0.0,
     grad_clip_norm=0.0,
+    flat_aux_weight=0.0,
     deferred_reweight_start=1,
     deferred_reweight_ramp_epochs=0,
     best_criterion="weighted_f1",
@@ -387,6 +406,11 @@ def train_model(
 
     # Differential learning rates: backbone gets 0.1x, projection 0.5x, heads 1x, subtype heads 2x
     # This prevents the large pretrained backbone from dominating and lets classification heads learn faster.
+    fast_head_modules = []
+    for attr in ("flat_head", "aux_immune_stromal_head", "aux_tumour_stromal_head"):
+        if hasattr(model, attr):
+            fast_head_modules.append(getattr(model, attr))
+    spatial_modules = [model.spatial_encoder] if getattr(model, "spatial_encoder", None) is not None else []
     if hasattr(model, "backbone"):
         # ViT / ResNet: backbone attribute
         param_groups = [
@@ -395,6 +419,10 @@ def train_model(
             {"params": model.lineage_head.parameters(), "lr": lr},
             {"params": model.subtype_heads.parameters(),"lr": lr * 2.0},
         ]
+        if spatial_modules:
+            param_groups.append({"params": [p for m in spatial_modules for p in m.parameters()], "lr": lr})
+        if fast_head_modules:
+            param_groups.append({"params": [p for m in fast_head_modules for p in m.parameters()], "lr": lr * 2.0})
     elif hasattr(model, "features"):
         # MobileNet: features attribute
         param_groups = [
@@ -403,6 +431,10 @@ def train_model(
             {"params": model.lineage_head.parameters(), "lr": lr},
             {"params": model.subtype_heads.parameters(),"lr": lr * 2.0},
         ]
+        if spatial_modules:
+            param_groups.append({"params": [p for m in spatial_modules for p in m.parameters()], "lr": lr})
+        if fast_head_modules:
+            param_groups.append({"params": [p for m in fast_head_modules for p in m.parameters()], "lr": lr * 2.0})
     else:
         param_groups = list(model.parameters())
     optimizer = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
@@ -469,6 +501,7 @@ def train_model(
                                  label_smoothing=label_smoothing,
                                  focal_gamma=focal_gamma,
                                  grad_clip_norm=grad_clip_norm,
+                                 flat_aux_weight=flat_aux_weight,
                                  aux_immune_stromal_weight=aux_immune_stromal_weight,
                                  aux_focal_gamma=aux_focal_gamma,
                                  aux_tumour_stromal_weight=aux_tumour_stromal_weight,
