@@ -13,7 +13,10 @@ MODEL_REGISTRY = {
 def create_model(model_name: str, num_lineages: int, subtype_counts: list,
                  mlp_head: bool = False, spatial_dim: int = 0,
                  foundation_name: str = None, foundation_checkpoint=None,
-                 foundation_freeze: bool = True):
+                 foundation_freeze: bool = True,
+                 head_style: str = "linear", projection_depth: int = 1,
+                 subtype_ood_class: bool = False, spatial_late_dim: int = 0,
+                 lineage_adapter_dim: int = 0):
     """Create a hierarchical model.
 
     For the standard ImageNet-pretrained backbones (vit/mobilenet/resnet),
@@ -23,7 +26,20 @@ def create_model(model_name: str, num_lineages: int, subtype_counts: list,
         model_name=="foundation"
         foundation_name in {"uni", "phikon"}  (see models.foundation_loader)
         foundation_checkpoint = path to weights
+
+    Step 4 / 3 / 5 extra knobs (kept default-OFF for backward-compatible v6 behavior):
+        head_style:        "linear" (legacy, default) or "mlp" for lineage/flat/aux heads
+        projection_depth:  1 (legacy) or 2 for the shared projection MLP
+        subtype_ood_class: if True, each subtype head outputs K+1 (extra "OOD" class)
+        spatial_late_dim:  >0 enables the spatial-only late-fusion head (Step 5)
     """
+    extra_kwargs = {
+        "head_style": head_style,
+        "projection_depth": projection_depth,
+        "subtype_ood_class": subtype_ood_class,
+        "spatial_late_dim": spatial_late_dim,
+        "lineage_adapter_dim": lineage_adapter_dim,
+    }
     if model_name == "foundation":
         if foundation_name is None or foundation_checkpoint is None:
             raise ValueError("--model foundation requires --foundation-name and --foundation-checkpoint")
@@ -37,10 +53,15 @@ def create_model(model_name: str, num_lineages: int, subtype_counts: list,
             mlp_head=mlp_head,
             spatial_dim=spatial_dim,
             freeze_backbone=foundation_freeze,
+            **extra_kwargs,
         )
 
     model_class = MODEL_REGISTRY.get(model_name)
     if model_class is None:
         raise ValueError(f"Unsupported model: {model_name}")
+    if model_name == "vit":
+        return model_class(num_lineages=num_lineages, subtype_counts=subtype_counts,
+                           mlp_head=mlp_head, spatial_dim=spatial_dim, **extra_kwargs)
+    # resnet / mobilenet do not yet implement the new knobs; fall back to legacy signature.
     return model_class(num_lineages=num_lineages, subtype_counts=subtype_counts,
                        mlp_head=mlp_head, spatial_dim=spatial_dim)

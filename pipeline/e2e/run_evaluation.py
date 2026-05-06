@@ -80,6 +80,34 @@ def parse_args():
                         help="When --routing soft and checkpoint has a trained flat_head, blend flat-head "
                              "13-class probabilities into hierarchical probabilities. 0 disables blend; "
                              "try 0.2-0.5 for flat-aux checkpoints.")
+    parser.add_argument("--lineage-temperature", type=float, default=1.0,
+                        help="Temperature applied to lineage logits before soft routing. "
+                             ">1 softens overconfident lineage probabilities; ignored for hard routing.")
+    parser.add_argument("--auto-lineage-temperature", action="store_true",
+                        help="Step 2 (calibration). Fit lineage temperature on the val split via NLL "
+                             "minimisation, then apply it to whichever --split is being evaluated. "
+                             "Overrides --lineage-temperature when set.")
+    # Step 7 — EMA + TTA
+    parser.add_argument("--use-ema", action="store_true",
+                        help="If checkpoint has 'ema_state', load that instead of 'model_state'.")
+    parser.add_argument("--tta", choices=["none", "hflip", "rotflip"], default="none",
+                        help="Test-time augmentation. 'hflip' = 2-view (identity + h-flip). "
+                             "'rotflip' = 8-view dihedral (4 rotations x 2 flips). Logits averaged.")
+    # Step 6 — soft aux fusion
+    parser.add_argument("--aux-fusion-mode", choices=["hard", "soft"], default="hard",
+                        help="'hard' = legacy threshold + logit override. 'soft' = sigmoid-weighted "
+                             "blend of main and aux probs (no discrete switch).")
+    parser.add_argument("--aux-fusion-sharpness", type=float, default=20.0,
+                        help="Sharpness of the soft fusion sigmoid (only used when --aux-fusion-mode soft).")
+    # Step 5 — spatial late fusion blend
+    parser.add_argument("--spatial-blend-alpha", type=float, default=0.0,
+                        help="If checkpoint has a trained spatial_late_head, blend its 13-class probs: "
+                             "P = (1-alpha)*P_image + alpha*P_spatial. 0 disables. Sweep 0.05-0.2.")
+    # Step 3 — K+1 OOD subtype class
+    parser.add_argument("--subtype-ood-class", action="store_true",
+                        help="If subtype heads were trained with the K+1 OOD scheme, drop the last "
+                             "(OOD) softmax column and renormalize before routing. Auto-detected from "
+                             "checkpoint head dims when omitted.")
     return parser.parse_args()
 
 
@@ -155,6 +183,67 @@ def _infer_head_from_state_dict(state_dict):
     return "linear"
 
 
+def _infer_arch_knobs_from_state_dict(state_dict):
+    """Detect Step 3-9 knobs from the trained checkpoint so eval can rebuild the model
+    with matching dims even when the user forgets to pass the same CLI flags.
+
+    Returns a dict with keys: head_style, projection_depth, spatial_late_dim,
+    lineage_adapter_dim. Values default to the legacy/off behaviour when not
+    detected, so loading a v6 ckpt yields all-default knobs.
+    """
+    if not isinstance(state_dict, dict):
+        return {"head_style": "linear", "projection_depth": 1, "spatial_late_dim": 0,
+                "lineage_adapter_dim": 0}
+    keys = state_dict.keys()
+
+    # head_style: Linear lineage_head has 'lineage_head.weight'; MLP has 'lineage_head.0.weight'.
+    if "lineage_head.weight" in keys:
+        head_style = "linear"
+    elif any(k.startswith("lineage_head.0.") for k in keys):
+        head_style = "mlp"
+    else:
+        head_style = "linear"
+
+    # projection_depth: depth=1 has projection.0 (LN), .1 (Linear), .2 (GELU).
+    # depth=2 adds projection.3 (Linear), .4 (GELU). Detect via presence of '.3.weight'.
+    projection_depth = 2 if "projection.3.weight" in keys else 1
+
+    # spatial_late_head: presence of any 'spatial_late_head.' key → enable.
+    # The actual dim is fixed (64) inside the head, so any non-zero signal turns it on.
+    spatial_late_dim = 1 if any(k.startswith("spatial_late_head.") for k in keys) else 0
+
+    # lineage_adapter: detect via 'lineage_adapters.lineage_0.0.weight' shape (rows = adapter_dim).
+    lineage_adapter_dim = 0
+    for k, v in state_dict.items():
+        if re.match(r"^lineage_adapters\.lineage_\d+\.0\.weight$", k) and v.ndim == 2:
+            lineage_adapter_dim = int(v.shape[0])
+            break
+
+    # subtype_ood_class: out_features of subtype_heads.lineage_0's last Linear.
+    # Compare against len(SUBTYPE_MAP[LINEAGES[0]]). If shape[0] == K+1, OOD class is enabled.
+    subtype_ood_class = False
+    candidates = []
+    for k, v in state_dict.items():
+        if k.startswith("subtype_heads.lineage_0.") and k.endswith(".weight") and v.ndim == 2:
+            m = re.search(r"\.(\d+)\.weight$", k)
+            idx = int(m.group(1)) if m else -1
+            candidates.append((idx, int(v.shape[0])))
+    if candidates:
+        # Highest sub-index = the OUTPUT linear (last layer of an MLP, or the only layer of a Linear).
+        out_features = max(candidates, key=lambda c: c[0])[1]
+        expected_k = len(config.SUBTYPE_MAP[config.LINEAGES[0]])
+        if out_features == expected_k + 1:
+            subtype_ood_class = True
+
+    return {
+        "head_style": head_style,
+        "projection_depth": projection_depth,
+        "spatial_late_dim": spatial_late_dim,
+        "lineage_adapter_dim": lineage_adapter_dim,
+        "subtype_ood_class": subtype_ood_class,
+    }
+
+
 def _load_eval_weights(model, state_dict, weights_path: Path):
     if not isinstance(state_dict, dict):
         raise RuntimeError(f"Unsupported weights format in {weights_path}")
@@ -167,6 +256,8 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
         "aux_tumour_stromal_head.",   # added in Plan H (Section 55)
         "flat_head.",                 # optional flat 13-class auxiliary head
         "spatial_encoder.",           # added in Step 2
+        "spatial_late_head.",         # Step 5 — spatial-only late-fusion head
+        "lineage_adapters.",          # Step 9 — per-lineage residual adapter MLP
     )
 
     try:
@@ -344,6 +435,134 @@ def _plot_lineage_subtype_breakdown(
 
 
 # ------------------------------------------------------------
+# Test-Time Augmentation (Step 7)
+# ------------------------------------------------------------
+
+def _tta_views(images, mode: str):
+    """Yield (transformed_images, ) tuples for the given TTA mode.
+
+    Spatial / shape features are NOT augmented — they describe cell context
+    independent of image orientation, so they pass through unchanged.
+    """
+    if mode == "none":
+        return [images]
+    if mode == "hflip":
+        return [images, torch.flip(images, dims=[3])]
+    if mode == "rotflip":
+        rot1 = torch.rot90(images, k=1, dims=(2, 3))
+        return [
+            images,
+            torch.flip(images, dims=[3]),
+            torch.flip(images, dims=[2]),
+            torch.flip(images, dims=[2, 3]),
+            rot1,
+            torch.rot90(images, k=3, dims=(2, 3)),
+            torch.flip(rot1, dims=[3]),
+            torch.flip(rot1, dims=[2]),
+        ]
+    raise ValueError(f"Unknown TTA mode: {mode}")
+
+
+def _np_softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - x.max(axis=1, keepdims=True))
+    return e / e.sum(axis=1, keepdims=True)
+
+
+def _apply_aux_fusion(
+    lineage_logits: torch.Tensor,
+    aux_logits_cat: np.ndarray,
+    threshold: float,
+    class_a_idx: int,
+    class_b_idx: int,
+    mode: str,
+    sharpness: float,
+    label: str,
+) -> torch.Tensor:
+    """Fuse a binary aux head into the main lineage logits between class_a and class_b.
+
+    mode='hard': legacy threshold + logit override. Samples on the (a,b) boundary
+                 with margin < threshold have their argmax forced to follow aux.
+    mode='soft': sigmoid-weighted blend over the (a,b) probability mass.
+                 w = sigmoid((threshold - |P_a - P_b|) * sharpness).
+                 P_a' = (1-w)*P_a + w*mass_ab*P_aux_a, similar for b. Other classes unchanged.
+    """
+    if threshold <= 0.0 or aux_logits_cat is None or len(aux_logits_cat) == 0:
+        return lineage_logits
+
+    main_probs = torch.softmax(lineage_logits, dim=1).numpy()
+    main_preds = lineage_logits.numpy().argmax(axis=1)
+    n_total = len(main_preds)
+
+    if mode == "hard":
+        is_pair = (main_preds == class_a_idx) | (main_preds == class_b_idx)
+        margin = np.abs(main_probs[:, class_a_idx] - main_probs[:, class_b_idx])
+        uncertain = is_pair & (margin < threshold)
+        n_fused = int(uncertain.sum())
+        print(f"Aux fusion ({label}, hard): replacing {n_fused}/{n_total} uncertain predictions "
+              f"(threshold={threshold}).", flush=True)
+        if n_fused == 0:
+            return lineage_logits
+        aux_pred = aux_logits_cat.argmax(axis=1)  # 0 = class_a, 1 = class_b
+        new_lineage = np.where(aux_pred == 0, class_a_idx, class_b_idx).astype(np.int64)
+        fused = lineage_logits.numpy().copy()
+        for i in np.where(uncertain)[0]:
+            fused[i, new_lineage[i]] = fused[i].max() + 5.0
+        return torch.from_numpy(fused)
+
+    if mode == "soft":
+        aux_probs = _np_softmax(aux_logits_cat)
+        margin = np.abs(main_probs[:, class_a_idx] - main_probs[:, class_b_idx])
+        w = 1.0 / (1.0 + np.exp(-(threshold - margin) * sharpness))
+        mass = main_probs[:, class_a_idx] + main_probs[:, class_b_idx]
+        new_probs = main_probs.copy()
+        new_probs[:, class_a_idx] = (1.0 - w) * main_probs[:, class_a_idx] + w * mass * aux_probs[:, 0]
+        new_probs[:, class_b_idx] = (1.0 - w) * main_probs[:, class_b_idx] + w * mass * aux_probs[:, 1]
+        new_probs = new_probs / new_probs.sum(axis=1, keepdims=True)
+        new_logits = np.log(np.clip(new_probs, 1e-12, None))
+        n_active = int((w > 0.05).sum())
+        n_flip = int((new_logits.argmax(axis=1) != main_preds).sum())
+        print(f"Aux fusion ({label}, soft): blend active on {n_active}/{n_total} samples "
+              f"(w>0.05); argmax flipped on {n_flip}. threshold={threshold}, sharpness={sharpness}.",
+              flush=True)
+        return torch.from_numpy(new_logits)
+
+    raise ValueError(f"Unknown aux_fusion_mode: {mode!r}")
+
+
+def _forward_with_tta(model, images, spatial, mode: str):
+    """Run model on TTA views and average logits (NOT softmax probs — keeps calibration)."""
+    views = _tta_views(images, mode)
+    if len(views) == 1:
+        return model(views[0], spatial=spatial)
+
+    accum = None
+    for view in views:
+        out = model(view, spatial=spatial)
+        if accum is None:
+            accum = {}
+            for k, v in out.items():
+                if isinstance(v, dict):
+                    accum[k] = {sk: sv.clone() for sk, sv in v.items()}
+                else:
+                    accum[k] = v.clone()
+        else:
+            for k, v in out.items():
+                if isinstance(v, dict):
+                    for sk, sv in v.items():
+                        accum[k][sk] = accum[k][sk] + sv
+                else:
+                    accum[k] = accum[k] + v
+    n = float(len(views))
+    averaged = {}
+    for k, v in accum.items():
+        if isinstance(v, dict):
+            averaged[k] = {sk: sv / n for sk, sv in v.items()}
+        else:
+            averaged[k] = v / n
+    return averaged
+
+
+# ------------------------------------------------------------
 # Main
 # ------------------------------------------------------------
 
@@ -360,11 +579,21 @@ def main():
         raise FileNotFoundError(f"Weights file not found: {weights_path}")
 
     payload = torch.load(weights_path, map_location=config.DEVICE)
-    state_dict = _extract_state_dict(payload)
+    if args.use_ema and isinstance(payload, dict) and "ema_state" in payload:
+        state_dict = payload["ema_state"]
+        print("Loading EMA weights (--use-ema).", flush=True)
+    else:
+        state_dict = _extract_state_dict(payload)
+        if args.use_ema:
+            print("WARNING: --use-ema requested but checkpoint has no 'ema_state'; using model_state.", flush=True)
 
     inferred_model = _infer_model_from_state_dict(state_dict)
     inferred_head = _infer_head_from_state_dict(state_dict)
     inferred_foundation_name = _infer_foundation_name_from_state_dict(state_dict)
+    arch_knobs = _infer_arch_knobs_from_state_dict(state_dict)
+    nontrivial_knobs = {k: v for k, v in arch_knobs.items() if v not in (False, 0, "linear", 1)}
+    if nontrivial_knobs:
+        print(f"Detected non-default arch knobs from checkpoint: {nontrivial_knobs}", flush=True)
 
     # Detect what spatial/shape features the checkpoint was trained with.
     # The spatial_encoder's input dim is the SUM of (5 if spatial) + (7 if shape).
@@ -480,6 +709,11 @@ def main():
         foundation_name=resolved_foundation_name if resolved_model == "foundation" else None,
         foundation_checkpoint=resolved_foundation_checkpoint if resolved_model == "foundation" else None,
         foundation_freeze=True,  # eval always uses frozen backbone (matches typical training)
+        head_style=arch_knobs["head_style"],
+        projection_depth=arch_knobs["projection_depth"],
+        subtype_ood_class=arch_knobs["subtype_ood_class"],
+        spatial_late_dim=arch_knobs["spatial_late_dim"],
+        lineage_adapter_dim=arch_knobs["lineage_adapter_dim"],
     )
     model = model.to(config.DEVICE)
     print(f"Loading weights from {weights_path}...", flush=True)
@@ -492,6 +726,33 @@ def main():
     model.eval()
     print(f"Model ready on device: {config.DEVICE}", flush=True)
 
+    # Step 2 — auto temperature: fit T on val split before main eval pass.
+    # Calibration pass always uses TTA=none to keep the fitted T comparable across
+    # eval-time TTA settings (TTA-averaged logits would have different effective scale).
+    effective_temperature = float(args.lineage_temperature)
+    if args.auto_lineage_temperature:
+        from pipeline.e2e.calibration import fit_temperature
+        if args.split == "val":
+            print("WARNING: --auto-lineage-temperature with --split val fits T on the same split "
+                  "you're reporting; numbers will be slightly optimistic.", flush=True)
+        cal_loader = val_loader
+        cal_logits = []
+        cal_targets = []
+        print(f"Fitting lineage temperature on val ({len(cal_loader)} batches, TTA=none)...", flush=True)
+        with torch.no_grad():
+            for cal_batch in cal_loader:
+                cal_images, cal_spatial, cal_lin, _ = cal_batch
+                cal_images = cal_images.to(config.DEVICE)
+                cal_spatial = cal_spatial.to(config.DEVICE)
+                cal_out = model(cal_images, spatial=cal_spatial)
+                cal_logits.append(cal_out["lineage"].cpu())
+                cal_targets.append(cal_lin.cpu())
+        cal_logits = torch.cat(cal_logits, dim=0).numpy()
+        cal_targets = torch.cat(cal_targets, dim=0).numpy()
+        effective_temperature = fit_temperature(cal_logits, cal_targets)
+        print(f"Auto-fit lineage temperature T = {effective_temperature:.4f} "
+              f"(NLL-minimised on val).", flush=True)
+
     lineage_targets = []
     subtype_targets = []
     lineage_logits = []
@@ -502,12 +763,13 @@ def main():
     aux_logits_all = []
     aux_ts_logits_all = []
     flat_logits_all = []
+    spatial_late_all = []
     with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader, 1):
             images, spatial, lineage_label_batch, subtype_label_batch = batch
             images = images.to(config.DEVICE)
             spatial = spatial.to(config.DEVICE)
-            outputs = model(images, spatial=spatial)
+            outputs = _forward_with_tta(model, images, spatial, args.tta)
             lineage_logits.append(outputs["lineage"].cpu())
             if "flat_logits" in outputs:
                 flat_logits_all.append(outputs["flat_logits"].cpu())
@@ -515,6 +777,8 @@ def main():
                 aux_logits_all.append(outputs["aux_immune_stromal"].cpu())
             if "aux_tumour_stromal" in outputs:
                 aux_ts_logits_all.append(outputs["aux_tumour_stromal"].cpu())
+            if "spatial_late_logits" in outputs:
+                spatial_late_all.append(outputs["spatial_late_logits"].cpu())
             lineage_targets.append(lineage_label_batch.cpu())
             subtype_targets.append(subtype_label_batch.cpu())
             start_idx = (batch_idx - 1) * args.batch_size
@@ -542,52 +806,47 @@ def main():
 
     lineage_logits = torch.cat(lineage_logits, dim=0)
     flat_logits = torch.cat(flat_logits_all, dim=0).numpy() if flat_logits_all else None
+    spatial_late_logits = torch.cat(spatial_late_all, dim=0).numpy() if spatial_late_all else None
     lineage_targets = torch.cat(lineage_targets, dim=0).numpy()
     subtype_targets = torch.cat(subtype_targets, dim=0).numpy()
 
-    # Apply auxiliary Immune-vs-Stromal fusion if requested AND model has the aux head.
-    if args.aux_fusion_threshold > 0.0 and len(aux_logits_all) > 0:
-        aux_logits_cat = torch.cat(aux_logits_all, dim=0).numpy()
-        main_probs = torch.softmax(lineage_logits, dim=1).numpy()
-        immune_idx = config.LINEAGES.index("Immune")
-        stromal_idx = config.LINEAGES.index("Stromal")
-        main_preds = lineage_logits.numpy().argmax(axis=1)
-        is_imm_or_str = (main_preds == immune_idx) | (main_preds == stromal_idx)
-        uncertain = is_imm_or_str & (np.abs(main_probs[:, immune_idx] - main_probs[:, stromal_idx]) < args.aux_fusion_threshold)
-        n_fused = int(uncertain.sum())
-        print(f"Aux fusion (Imm-Str): replacing {n_fused}/{len(main_preds)} uncertain Immune/Stromal predictions "
-              f"(threshold={args.aux_fusion_threshold}).", flush=True)
-        if n_fused > 0:
-            aux_pred = aux_logits_cat.argmax(axis=1)  # 0=Immune, 1=Stromal
-            new_lineage = np.where(aux_pred == 0, immune_idx, stromal_idx).astype(np.int64)
-            # Build a fused lineage logits: keep original logits but force the predicted class
-            # to match the fused decision by setting that class's logit to a high value.
-            fused = lineage_logits.numpy().copy()
-            for i in np.where(uncertain)[0]:
-                fused[i] = lineage_logits.numpy()[i].copy()
-                fused[i, new_lineage[i]] = fused[i].max() + 5.0  # ensure argmax flips
-            lineage_logits = torch.from_numpy(fused)
+    # Step 5 — auto-disable spatial blend if checkpoint has no spatial_late_head.
+    spatial_blend_alpha = args.spatial_blend_alpha
+    if spatial_blend_alpha > 0.0 and spatial_late_logits is None:
+        print("WARNING: --spatial-blend-alpha requested but checkpoint has no spatial_late_head; "
+              "disabling spatial blend.", flush=True)
+        spatial_blend_alpha = 0.0
 
-    # Plan H: Apply auxiliary Tumour-vs-Stromal fusion if requested AND model has it.
+    # Step 3 — K+1 OOD detection: use the value already inferred from state_dict.
+    subtype_ood_active = bool(args.subtype_ood_class) or bool(arch_knobs["subtype_ood_class"])
+    if subtype_ood_active and not args.subtype_ood_class:
+        print("Detected K+1 subtype heads in checkpoint — enabling OOD-class drop.", flush=True)
+
+    # Apply auxiliary Immune-vs-Stromal fusion (Step 6: hard or soft mode).
+    if args.aux_fusion_threshold > 0.0 and len(aux_logits_all) > 0:
+        aux_imm_cat = torch.cat(aux_logits_all, dim=0).numpy()
+        lineage_logits = _apply_aux_fusion(
+            lineage_logits, aux_imm_cat,
+            threshold=args.aux_fusion_threshold,
+            class_a_idx=config.LINEAGES.index("Immune"),
+            class_b_idx=config.LINEAGES.index("Stromal"),
+            mode=args.aux_fusion_mode,
+            sharpness=args.aux_fusion_sharpness,
+            label="Imm-Str",
+        )
+
+    # Plan H: Tumour-vs-Stromal aux fusion (same hard/soft mode).
     if args.aux_tumour_stromal_fusion_threshold > 0.0 and len(aux_ts_logits_all) > 0:
         aux_ts_cat = torch.cat(aux_ts_logits_all, dim=0).numpy()
-        main_probs = torch.softmax(lineage_logits, dim=1).numpy()
-        tumour_idx = config.LINEAGES.index("Tumour")
-        stromal_idx = config.LINEAGES.index("Stromal")
-        main_preds = lineage_logits.numpy().argmax(axis=1)
-        is_tum_or_str = (main_preds == tumour_idx) | (main_preds == stromal_idx)
-        uncertain = is_tum_or_str & (np.abs(main_probs[:, tumour_idx] - main_probs[:, stromal_idx]) < args.aux_tumour_stromal_fusion_threshold)
-        n_fused = int(uncertain.sum())
-        print(f"Aux fusion (Tum-Str): replacing {n_fused}/{len(main_preds)} uncertain Tumour/Stromal predictions "
-              f"(threshold={args.aux_tumour_stromal_fusion_threshold}).", flush=True)
-        if n_fused > 0:
-            aux_pred = aux_ts_cat.argmax(axis=1)  # 0=Tumour, 1=Stromal
-            new_lineage = np.where(aux_pred == 0, tumour_idx, stromal_idx).astype(np.int64)
-            fused = lineage_logits.numpy().copy()
-            for i in np.where(uncertain)[0]:
-                fused[i] = lineage_logits.numpy()[i].copy()
-                fused[i, new_lineage[i]] = fused[i].max() + 5.0
-            lineage_logits = torch.from_numpy(fused)
+        lineage_logits = _apply_aux_fusion(
+            lineage_logits, aux_ts_cat,
+            threshold=args.aux_tumour_stromal_fusion_threshold,
+            class_a_idx=config.LINEAGES.index("Tumour"),
+            class_b_idx=config.LINEAGES.index("Stromal"),
+            mode=args.aux_fusion_mode,
+            sharpness=args.aux_fusion_sharpness,
+            label="Tum-Str",
+        )
 
     lineage_metrics = compute_lineage_metrics(lineage_logits.numpy(), lineage_targets)
     subtype_metrics = compute_subtype_metrics(
@@ -598,6 +857,10 @@ def main():
         routing=args.routing,
         flat_logits=flat_logits,
         flat_blend_weight=flat_blend_weight,
+        lineage_temperature=effective_temperature,
+        subtype_ood_class=subtype_ood_active,
+        spatial_late_logits=spatial_late_logits,
+        spatial_blend_alpha=spatial_blend_alpha,
     )
     hierarchical = hierarchical_accuracy_result(
         lineage_logits.numpy(),
@@ -607,6 +870,10 @@ def main():
         routing=args.routing,
         flat_logits=flat_logits,
         flat_blend_weight=flat_blend_weight,
+        lineage_temperature=effective_temperature,
+        subtype_ood_class=subtype_ood_active,
+        spatial_late_logits=spatial_late_logits,
+        spatial_blend_alpha=spatial_blend_alpha,
     )
 
     print("\nEvaluation Results")
@@ -616,7 +883,9 @@ def main():
     print(f"Lineage top-2 accuracy: {top_k_accuracy(lineage_logits.numpy(), lineage_targets, k=2):.4f}")
     print(f"Subtyped hierarchical accuracy: {hierarchical['hierarchical_accuracy']:.4f}")
     print(f"Hierarchical subset accuracy: lineage={hierarchical['lineage_acc']:.4f}, subtype={hierarchical['subtype_acc']:.4f}")
-    print(f"Routing: {args.routing} | flat_blend_weight={flat_blend_weight:.2f}")
+    print(f"Routing: {args.routing} | flat_blend_weight={flat_blend_weight:.2f} | "
+          f"lineage_temperature={effective_temperature:.4f}"
+          f"{' (auto-fit)' if args.auto_lineage_temperature else ''}")
     print(f"ECE: {expected_calibration_error(lineage_logits.numpy(), lineage_targets):.4f}")
 
     # Lineage confusion matrix
@@ -812,6 +1081,8 @@ def main():
             fp.write(f"{key}: {value}\n")
         fp.write(f"\nRouting: {args.routing}\n")
         fp.write(f"flat_blend_weight: {flat_blend_weight}\n")
+        fp.write(f"lineage_temperature: {effective_temperature}"
+                 f"{' (auto-fit on val)' if args.auto_lineage_temperature else ''}\n")
         fp.write("\nLineage-level recall per subtype:\n")
         for line in breakdown_lines:
             fp.write(line + "\n")

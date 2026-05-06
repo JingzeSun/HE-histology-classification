@@ -29,24 +29,36 @@ def softmax(logits: np.ndarray) -> np.ndarray:
     return exp / exp.sum(axis=1, keepdims=True)
 
 
-def hierarchical_flat_probs(subtype_logits_per_sample, lineage_logits: np.ndarray) -> np.ndarray:
+def hierarchical_flat_probs(
+    subtype_logits_per_sample,
+    lineage_logits: np.ndarray,
+    lineage_temperature: float = 1.0,
+    subtype_ood_class: bool = False,
+) -> np.ndarray:
     """Build a 13-class probability table using soft lineage routing.
 
     For every sample and every lineage-specific subtype head:
         P(flat subtype) = P(lineage) * P(subtype | lineage)
     This avoids hard argmax routing throwing away the second-best lineage.
+
+    Step 3: when subtype_ood_class is True, each subtype head outputs K+1 logits.
+    The last column corresponds to "not this lineage" and is dropped before
+    softmax-renormalising over the in-lineage K classes.
     """
     offsets, total_subtypes = _subtype_offsets()
-    lineage_probs = softmax(lineage_logits)
+    temperature = max(float(lineage_temperature), 1e-6)
+    lineage_probs = softmax(lineage_logits / temperature)
     out = np.zeros((len(subtype_logits_per_sample), total_subtypes), dtype=np.float64)
     for i, sample_logits in enumerate(subtype_logits_per_sample):
         for lin_idx, lineage in enumerate(config.LINEAGES):
             head_name = f"lineage_{lin_idx}"
-            sub_probs = softmax(np.asarray(sample_logits[head_name]).reshape(1, -1))[0]
+            head_arr = np.asarray(sample_logits[head_name])
+            k = len(config.SUBTYPE_MAP[lineage])
+            if subtype_ood_class:
+                head_arr = head_arr[:k]  # drop the OOD column
+            sub_probs = softmax(head_arr.reshape(1, -1))[0]
             start = offsets[lin_idx]
-            out[i, start:start + len(config.SUBTYPE_MAP[lineage])] = (
-                lineage_probs[i, lin_idx] * sub_probs
-            )
+            out[i, start:start + k] = lineage_probs[i, lin_idx] * sub_probs
     row_sums = out.sum(axis=1, keepdims=True)
     return out / np.clip(row_sums, 1e-12, None)
 
@@ -97,6 +109,10 @@ def compute_subtype_metrics(
     routing: str = "hard",
     flat_logits: np.ndarray | None = None,
     flat_blend_weight: float = 0.0,
+    lineage_temperature: float = 1.0,
+    subtype_ood_class: bool = False,
+    spatial_late_logits: np.ndarray | None = None,
+    spatial_blend_alpha: float = 0.0,
 ):
     offsets, total_subtypes = _subtype_offsets()
 
@@ -106,18 +122,33 @@ def compute_subtype_metrics(
     ])
 
     if routing == "soft":
-        probs = hierarchical_flat_probs(subtype_logits_per_sample, lineage_logits)
+        probs = hierarchical_flat_probs(
+            subtype_logits_per_sample,
+            lineage_logits,
+            lineage_temperature=lineage_temperature,
+            subtype_ood_class=subtype_ood_class,
+        )
         if flat_logits is not None and flat_blend_weight > 0.0:
             flat_probs = softmax(flat_logits)
             blend = float(np.clip(flat_blend_weight, 0.0, 1.0))
             probs = (1.0 - blend) * probs + blend * flat_probs
+        # Step 5: blend in spatial-only late head probs.
+        if spatial_late_logits is not None and spatial_blend_alpha > 0.0:
+            sp_probs = softmax(spatial_late_logits)
+            alpha = float(np.clip(spatial_blend_alpha, 0.0, 1.0))
+            probs = (1.0 - alpha) * probs + alpha * sp_probs
         global_preds = probs.argmax(axis=1)
     else:
         global_preds = []
-        for sample_logits, lineage_logit in zip(subtype_logits_per_sample, lineage_logits):
+        for lin_idx, (sample_logits, lineage_logit) in enumerate(
+            zip(subtype_logits_per_sample, lineage_logits)
+        ):
             lineage_pred = int(np.argmax(lineage_logit))
             head_name = f"lineage_{lineage_pred}"
-            subtype_pred_local = int(np.argmax(sample_logits[head_name]))
+            head_arr = np.asarray(sample_logits[head_name])
+            if subtype_ood_class:
+                head_arr = head_arr[: len(config.SUBTYPE_MAP[config.LINEAGES[lineage_pred]])]
+            subtype_pred_local = int(np.argmax(head_arr))
             global_preds.append(offsets[lineage_pred] + subtype_pred_local)
         global_preds = np.array(global_preds)
 
@@ -153,13 +184,25 @@ def hierarchical_accuracy_result(
     routing: str = "hard",
     flat_logits: np.ndarray | None = None,
     flat_blend_weight: float = 0.0,
+    lineage_temperature: float = 1.0,
+    subtype_ood_class: bool = False,
+    spatial_late_logits: np.ndarray | None = None,
+    spatial_blend_alpha: float = 0.0,
 ):
     # Level 1: Predict lineage
     if routing == "soft":
-        flat_probs = hierarchical_flat_probs(subtype_logits_per_sample, lineage_logits)
+        flat_probs = hierarchical_flat_probs(
+            subtype_logits_per_sample,
+            lineage_logits,
+            lineage_temperature=lineage_temperature,
+            subtype_ood_class=subtype_ood_class,
+        )
         if flat_logits is not None and flat_blend_weight > 0.0:
             blend = float(np.clip(flat_blend_weight, 0.0, 1.0))
             flat_probs = (1.0 - blend) * flat_probs + blend * softmax(flat_logits)
+        if spatial_late_logits is not None and spatial_blend_alpha > 0.0:
+            alpha = float(np.clip(spatial_blend_alpha, 0.0, 1.0))
+            flat_probs = (1.0 - alpha) * flat_probs + alpha * softmax(spatial_late_logits)
         global_preds = flat_probs.argmax(axis=1)
         lineage_preds, subtype_preds = _global_to_lineage_local(global_preds)
     else:
@@ -168,7 +211,10 @@ def hierarchical_accuracy_result(
         subtype_preds = []
         for sample_logits, lineage_pred in zip(subtype_logits_per_sample, lineage_preds):
             head_name = f"lineage_{int(lineage_pred)}"
-            subtype_preds.append(int(np.argmax(sample_logits[head_name])))
+            head_arr = np.asarray(sample_logits[head_name])
+            if subtype_ood_class:
+                head_arr = head_arr[: len(config.SUBTYPE_MAP[config.LINEAGES[int(lineage_pred)]])]
+            subtype_preds.append(int(np.argmax(head_arr)))
         subtype_preds = np.array(subtype_preds)
     lineage_correct = int((lineage_preds == lineage_targets).sum())
     
