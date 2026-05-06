@@ -86,14 +86,15 @@ FIX_CONFIGS = {
         "enabled_for": list(SUPPORTED_ARCHS),
     },
     "t_cells": {
-        # Hard-override was net-negative on every arch (stagewise -94, e2e v4
-        # -132, flat negative). Re-enabled under the new gating policy: most
-        # broken samples were from main-confident overrides, which the
-        # main_conf_threshold filter targets directly. Sweep thresholds on val
-        # before reading off final numbers.
+        # Net-negative on every arch under BOTH hard-override and the new
+        # confidence-gated policy. Sweep on val (mt × ft grid) showed best
+        # net = -81 / -15 / -86 (e2e / flat / stagewise) — the broken count
+        # (≈350 per arch from main-correct overrides) far exceeds rescues.
+        # This is a structural fix-model accuracy ceiling that gating cannot
+        # repair. Disabled globally.
         "trigger": "T_Cells",
         "fix_classes": ["T_Cells", "Stromal", "Macrophages_1", "B_Cells", "Endothelial"],
-        "enabled_for": list(SUPPORTED_ARCHS),
+        "enabled_for": [],
     },
     "dcis_2": {
         # Stagewise hard-override test: +383 (DCIS_2 F1 +10.48pp; stagewise
@@ -106,12 +107,13 @@ FIX_CONFIGS = {
         "enabled_for": list(SUPPORTED_ARCHS),
     },
     "dcis_1": {
-        # Hard-override was net-negative on every arch (stagewise -55, e2e v4
-        # -67, flat negative). Re-enabled under the new gating policy on the
-        # same rationale as t_cells — sweep thresholds on val.
+        # Net-negative on every arch under BOTH hard-override and the new
+        # confidence-gated policy. Sweep on val showed best net = -59 / -23 /
+        # -60 (e2e / flat / stagewise) — same structural fix-model accuracy
+        # ceiling as t_cells. Disabled globally.
         "trigger": "DCIS_1",
         "fix_classes": ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
-        "enabled_for": list(SUPPORTED_ARCHS),
+        "enabled_for": [],
     },
     "myoepi_acta2": {
         # Hard-override was net-positive everywhere (flat +59, e2e v4 +46,
