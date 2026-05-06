@@ -1,0 +1,68 @@
+======================================================================
+Marker validation of HE all_same_wrong cells (test split)
+======================================================================
+
+HE test cells:                 20,122
+all_same_wrong (3-arch agree):  3,368
+Matched in Fig 4b-d:            2,118 (62.9%)
+Δ-threshold:                   1.00 (log1p, baseline-centred)
+
+Verdict counts (matched subset):
+  label_noise              14  (  0.7%)
+  visual_confusion        699  ( 33.0%)
+  ambiguous             1,405  ( 66.3%)
+  no_marker                 0  (  0.0%)
+
+Within ambiguous, marker-overlap split:
+  ambiguous + shared   markers :   695
+  ambiguous + distinct markers :   710
+
+Top (GT -> consensus_pred) transitions in label_noise verdicts:
+  Stromal                  -> Myoepi_ACTA2+           :    7
+  DCIS_1                   -> Myoepi_ACTA2+           :    2
+  Myoepi_ACTA2+            -> Myoepi_KRT15+           :    2
+  DCIS_1                   -> Myoepi_KRT15+           :    1
+  Macrophages_1            -> T_Cells                 :    1
+  Endothelial              -> Perivascular-Like       :    1
+
+Top (GT -> consensus_pred) transitions in visual_confusion verdicts:
+  Myoepi_KRT15+            -> DCIS_1                  :   86
+  Macrophages_1            -> Invasive_Tumor          :   82
+  Endothelial              -> Stromal                 :   69
+  Stromal                  -> Invasive_Tumor          :   58
+  Endothelial              -> Invasive_Tumor          :   55
+  Myoepi_ACTA2+            -> DCIS_1                  :   49
+  Myoepi_KRT15+            -> Myoepi_ACTA2+           :   30
+  Myoepi_ACTA2+            -> DCIS_2                  :   29
+  T_Cells                  -> Invasive_Tumor          :   26
+  T_Cells                  -> DCIS_1                  :   23
+  Macrophages_1            -> DCIS_2                  :   23
+  Macrophages_1            -> DCIS_1                  :   21
+  Myoepi_ACTA2+            -> Stromal                 :   20
+  Macrophages_1            -> Stromal                 :   18
+  Endothelial              -> DCIS_1                  :   14
+
+Reading guide:
+  - label_noise:      marker biology supports the HE consensus
+                      prediction over the GT label by > thresh in
+                      log1p-baseline-centred units. Strong candidate
+                      to relabel before retraining.
+  - visual_confusion: marker biology supports GT, HE simply got
+                      fooled by morphological similarity. This is
+                      an information-limit error — relabelling
+                      would HURT the model.
+  - ambiguous:        |Δ| <= thresh. Marker overlap=shared usually
+                      means within-cluster confusion (DCIS vs InvT
+                      share FOXA1+GATA3); marker overlap=distinct
+                      with small Δ is genuinely uncertain.
+  - no_marker:        no markers in CLASS_MARKERS for one of the
+                      classes (e.g., Mac2 has CD68 only, shared
+                      with Mac1).
+
+Implication for retraining:
+  Cells in 'label_noise' are candidates to drop or relabel before
+  retraining the main model. Expected accuracy gain is roughly
+  proportional to the label_noise count over the training-set size.
+  (Caveat: this script only audits TEST-set all_same_wrong; running
+   on TRAIN+VAL requires re-running cross_model_agreement.py with
+   the train/val splits — see scripts/cross_model_agreement.py.)
