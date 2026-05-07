@@ -1,0 +1,6 @@
+# App-only dependencies (in addition to the project's main requirements.txt).
+streamlit>=1.32
+plotly>=5.18
+pillow>=10.0
+matplotlib>=3.7
+pytest>=7.4
