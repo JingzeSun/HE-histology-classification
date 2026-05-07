@@ -500,7 +500,8 @@ def train_model(
     # Differential learning rates: backbone gets 0.1x, projection 0.5x, heads 1x, subtype heads 2x
     # This prevents the large pretrained backbone from dominating and lets classification heads learn faster.
     fast_head_modules = []
-    for attr in ("flat_head", "aux_immune_stromal_head", "aux_tumour_stromal_head", "spatial_late_head"):
+    for attr in ("flat_head", "aux_immune_stromal_head", "aux_tumour_stromal_head",
+                 "spatial_late_head", "lineage_adapters"):
         if hasattr(model, attr) and getattr(model, attr) is not None:
             fast_head_modules.append(getattr(model, attr))
     spatial_modules = [model.spatial_encoder] if getattr(model, "spatial_encoder", None) is not None else []
