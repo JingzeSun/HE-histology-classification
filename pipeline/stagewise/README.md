@@ -1,152 +1,88 @@
-# Stagewise Hierarchical Pipeline
+# Stagewise ResNet18 Pipeline
 
-This directory implements the **stagewise** half of the project's two-pipeline comparison.
-It trains five independent flat classifiers (one per level of the hierarchy) and chains
-them at inference to produce a single 14-class subtype prediction. The end-to-end
-counterpart lives in [`../baseline/`](../baseline).
+This folder contains Jianhao's final **stagewise hierarchical ResNet18** track.
+It is the counterpart to `pipeline/e2e/`: instead of one shared hierarchical
+model, it trains separate classifiers and chains them at inference time.
 
-The two pipelines share the same hierarchy definition, augmentation chain, scheduler,
-loss helpers, and metric/plotting code (imported from `../baseline/`). Anything you
-see different between the two final reports reflects the **stagewise vs end-to-end
-architectural choice**, not unrelated hyperparameter drift.
-
-## Three steps
+## Pipeline
 
 ```bash
-# 1) Pre-split the data (writes splits/ alongside this README)
-python prepare_splits.py --split-mode spatial --metadata-dir ../Data/metadata_code
+# 1. Build leakage-safe spatial splits.
+python -m pipeline.stagewise.split \
+  --split-mode spatial \
+  --metadata-dir Data/metadata_code \
+  --spatial-tile-size 1024
 
-# 2) Train all five models with one backbone
-python run_train.py --backbone vit --models all --epochs 30 --batch-size 32
+# 2. Train the final hierarchy models.
+python -m pipeline.stagewise.train
 
-# 3) Chained L1 -> L2 inference + baseline-compatible evaluation
-python run_evaluation.py --backbone vit \
-    --save-dir ../results/stagewise_eval_vit
+# 3. Run chained L1 -> L2 evaluation.
+python -m pipeline.stagewise.e2e_test
 ```
 
-Then compare against the end-to-end pipeline:
+Default training matches Jianhao's final ResNet18 recipe:
+
+- ResNet18 ImageNet transfer learning
+- 224x224 ImageNet normalization
+- `flip_only` augmentation
+- batch size `128`
+- `sqrt_inverse` class weights
+- L1 selected by validation accuracy
+- Immune L2 uses static weights and no gradient clipping
+- Tumour/Stromal L2 use deferred weights, starting epoch 5 with a 3-epoch ramp
+- Adam optimizer, differential LR `backbone=1e-4`, `head=1e-3`
+- cosine scheduler, patience `8`
+
+## Tasks
+
+Default `python -m pipeline.stagewise.train` trains only the chained hierarchy:
+
+- `l1_lineage`
+- `l2_immune`
+- `l2_stromal`
+- `l2_tumour`
+
+Optional aliases:
 
 ```bash
-cd ..
-python scripts/compare_pipelines.py \
-    --baseline-eval results/eval_vit \
-    --stagewise-eval results/stagewise_eval_vit \
-    --output results/comparison/vit_compare.md
+python -m pipeline.stagewise.train --tasks l1
+python -m pipeline.stagewise.train --tasks immune stromal tumour
+python -m pipeline.stagewise.train --tasks all   # includes optional flat-13
 ```
 
-## Why three scripts (vs the two baseline has)?
+## Output
 
-The end-to-end pipeline trains a single shared-backbone model, so it can split the data
-in memory at training time. The stagewise pipeline trains **five** classifiers that must
-all share the *exact* same train/val/test partition; the cleanest way to enforce that is to
-materialise the splits to disk once via `prepare_splits.py`. After that, `run_train.py`
-and `run_evaluation.py` mirror their baseline counterparts.
+Each task writes to `saved_models/stagewise/<task>/`:
 
-## The five tasks
+- `best_checkpoint.pt`: wrapped checkpoint with metadata for this repo
+- `best_model.pth`: raw ResNet18 state_dict compatible with Jianhao's standalone scripts
+- `last_checkpoint.pt`
+- `training_history.csv`
+- `classification_report.txt`
+- `confusion_matrix.csv`
+- `per_class_metrics.csv`
+- `run_summary.csv`
 
-| Task name (pass via `--models`) | Classes | What it learns |
-|---|---:|---|
-| `flat`        | 14 | Direct subtype classification (sanity / lower bound) |
-| `l1` / `l1_lineage` | 3  | Lineage classifier (Tumour / Immune / Stromal) |
-| `l2-tumour` / `tumour` | 4  | Tumour subtypes |
-| `l2-immune` / `immune` | 5  | Immune subtypes |
-| `l2-stromal` / `stromal` | 5  | Stromal subtypes |
+## Final Checkpoint Overrides
 
-`--models all` trains all five. Numeric aliases `1..5` from the legacy menu are still
-accepted.
+The evaluator can also reproduce Jianhao's previous best combination by loading
+raw `.pth` files directly:
 
-## CLI reference (training)
-
-| Argument | Default | Notes |
-|---|---|---|
-| `--backbone` | `resnet` | One of `resnet`, `vit`, `mobilenet` (matches baseline) |
-| `--models` | `all` | Tasks to train; see table above |
-| `--epochs` | `40` | Per-task epoch budget |
-| `--batch-size` | `64` | |
-| `--lr` | `2e-4` | Backbone gets ×0.1, head full lr (mirrors baseline differential LR) |
-| `--warmup-ratio` | `0.1` | Same warmup+cosine schedule as baseline |
-| `--weight-decay` | `1e-4` | |
-| `--grad-clip-norm` | `0.0` | |
-| `--label-smoothing` | `0.0` | |
-| `--focal-gamma` | `0.0` | `>0` switches CE to focal loss |
-| `--patience` | `8` | Early-stop after N epochs without val-acc improvement |
-| `--no-augment` | flag | Disable training augmentations |
-| `--splits-dir` | `splits` | Created by `prepare_splits.py` |
-| `--checkpoint-dir` | `../saved_models/stagewise` | One subfolder per task: `<task>_<backbone>/` |
-| `--resume` | `None` | Path to a previous `--checkpoint-dir`; per-task `last_checkpoint.pt` will be loaded if found |
-| `--seed` | `3888` | |
-
-## CLI reference (evaluation)
-
-| Argument | Default | Notes |
-|---|---|---|
-| `--backbone` | required | Selects which checkpoints to load |
-| `--splits-dir` | `splits` | |
-| `--checkpoint-dir` | `../saved_models/stagewise` | Must contain `l1_lineage_<bb>/` and three `l2_<lineage>_<bb>/` |
-| `--save-dir` | `../results/stagewise_eval_<backbone>` | |
-| `--batch-size` | `64` | |
-| `--cam-count` | `6` | Score-CAM samples (uses the L1 model) |
-| `--max-test-samples` | full | Cap test set for fast debugging |
-| `--include-flat` | flag | Also report flat-14 accuracy on the test set |
-| `--save-inference-dump` | flag | Pickle raw logits/targets for re-plotting |
-
-## Output structure
-
-```
-splits/
-├── train.csv val.csv test.csv
-├── label_map_flat.csv label_map_l1.csv label_map_l2_<lineage>.csv
-├── weights_flat.csv weights_l1.csv weights_l2_<lineage>.csv
-└── class_distribution_by_lineage.png
-
-../saved_models/stagewise/
-├── flat_<backbone>/
-│   ├── best_checkpoint.pt last_checkpoint.pt
-│   ├── training_history.csv training_curves.png
-│   ├── classification_report.txt confusion_matrix.{csv,png}
-│   ├── per_class_metrics.csv test_predictions.csv test_probabilities.csv
-│   └── train_summary.json
-├── l1_lineage_<backbone>/   (same layout)
-├── l2_tumour_<backbone>/    (same layout)
-├── l2_immune_<backbone>/    (same layout)
-└── l2_stromal_<backbone>/   (same layout)
-
-../results/stagewise_eval_<backbone>/
-├── confusion_lineage.png
-├── confusion_subtype_tumour.png confusion_subtype_immune.png confusion_subtype_stromal.png
-├── subtype_per_class.png
-├── metrics_summary.png
-├── reliability_diagram.png
-├── evaluation_summary.txt        # field names match baseline; consumed by compare_pipelines.py
-├── flat_evaluation_summary.txt   # only with --include-flat
-├── inference_dump.pkl            # only with --save-inference-dump
-└── cams/scorecam_<backbone>_<idx>_<lineage>.png
+```bash
+python -m pipeline.stagewise.e2e_test \
+  --model-dir saved_models/stagewise \
+  --save-dir results/stagewise/final_best_override \
+  --routing soft \
+  --l1-checkpoint ../h_model_outputs_l1_v2/flip_only/l1_sqrt_inverse/best_acc_model.pth \
+  --l2-immune-checkpoint ../h_model_outputs_immune_subhier_restored/stage1_b_t_mac1_mac2/best_model.pth \
+  --l2-stromal-checkpoint ../h_model_outputs_final_13_bestrecipe/l2_stromal/best_model.pth \
+  --l2-tumour-checkpoint ../h_model_outputs_final_13_bestrecipe/l2_tumor/best_model.pth
 ```
 
-## Naming conventions (kept identical to `pipeline/lib/`)
+`e2e_test.py` defaults to soft routing and validation-set L1 calibration:
 
-| Concept | Constant | Spelling |
-|---|---|---|
-| Lineage list | `LINEAGES` | `["Tumour", "Immune", "Stromal"]` (British spelling, as in `pipeline/lib/config.py`) |
-| Subtype map | `SUBTYPE_MAP` | imported from `pipeline/lib/config.py` |
-| Excluded folders | `EXCLUDED_FOLDERS` | imported from `pipeline/lib/config.py` |
-| Hybrid subtypes | `HYBRID_SUBTYPES` | imported from `pipeline/lib/config.py` |
-| Backbone names | `resnet` / `vit` / `mobilenet` | identical to `pipeline/baseline/run_train.py --model` |
-| Per-task dir | `<task>_<backbone>/` | e.g. `l2_tumour_vit/` |
+- target: `hierarchical_accuracy`
+- Immune/Stromal bias search: `[-1.25, -0.55]`, step `0.02`
+- Tumour bias fixed at `0`
 
-The legacy `step1_split.py` / `step2_train.py` interactive menu, `--type 0/1` flag, and
-references to `train_stagewise.py` / `train/loop.py` no longer exist; if you find them in
-older notes, they were superseded by this layout.
-
-## How the comparison stays fair
-
-| Concern | How it's handled |
-|---|---|
-| Same data | Both pipelines use the same `Data/` folder, same `EXCLUDED_FOLDERS`, same hybrid handling |
-| Same split | Use `--split-mode spatial` here; pass `--split-mode spatial --metadata-dir ../Data/metadata_code` to `pipeline/baseline/run_train.py` |
-| Same augmentation | Both use the same RandomResizedCrop+flip+rotate+ColorJitter+grayscale chain |
-| Same scheduler | Both call `pipeline.lib.scheduler.build_scheduler` (warmup + cosine) |
-| Same loss helper | Both call `pipeline.lib.losses.classification_loss` (CE / focal / smoothing) |
-| Same backbone weights | Both use torchvision `IMAGENET1K_V1` pretrained weights |
-| Same metrics & plots | `run_evaluation.py` calls `pipeline.lib.evaluation.metrics` and `pipeline.lib.evaluation.visualization` |
-| Same test set | `prepare_splits.py` writes a fixed `test.csv`; both pipelines evaluate on it |
+Use `--no-calibrate` for a plain uncalibrated test run.

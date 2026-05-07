@@ -22,6 +22,12 @@ Optional `--calibrate` mode (Jianhao's L1 bias search) — picks an additive
 log-prior on the L1 logits that maximises a chosen val metric, then applies
 it at test time. Reports the calibrated bias in evaluation_summary.txt.
 
+Jianhao's final submission defaults are also built in:
+  - soft routing
+  - calibration target = hierarchical_accuracy
+  - fine Immune/Stromal bias search in [-1.25, -0.55] step 0.02
+  - optional raw ResNet18 checkpoint overrides for old best .pth files
+
 Usage:
   # plain evaluation on test set
   python -m pipeline.stagewise.e2e_test \
@@ -91,6 +97,13 @@ L2_TASK_BY_LINEAGE = {
     "Tumour":  "l2_tumour",
 }
 
+DEFAULT_ROUTING = "soft"
+DEFAULT_CALIBRATE = True
+DEFAULT_TARGET = "hierarchical_accuracy"
+DEFAULT_BIAS_MIN = -1.25
+DEFAULT_BIAS_MAX = -0.55
+DEFAULT_BIAS_STEP = 0.02
+
 
 # =====================================================================
 # Dataset (eval transform only)
@@ -119,23 +132,70 @@ class EvalDataset(Dataset):
 # Model loading
 # =====================================================================
 
-def _load_stagewise_model(checkpoint_path: Path, device: torch.device):
-    """Load a stagewise checkpoint and return (model, class_names, task)."""
-    payload = torch.load(checkpoint_path, map_location=device)
-    if not isinstance(payload, dict) or "model_state" not in payload:
-        raise RuntimeError(f"{checkpoint_path}: not a stagewise checkpoint")
-    state_dict = payload["model_state"]
-    num_classes = payload["num_classes"]
-    class_names = payload["class_names"]
-    task = payload.get("task", "?")
+def _infer_backbone_from_state_dict(state_dict: dict) -> str:
+    keys = state_dict.keys()
+    if any(k.startswith("backbone.") or k.startswith("projection.") for k in keys):
+        return "vit"
+    return "resnet"
 
-    model = create_stagewise_model(num_classes=num_classes).to(device)
+
+def _load_names_from_split(splits_dir: Path, task: str) -> List[str]:
+    if task == "l1_lineage":
+        csv_name = "label_map_l1.csv"
+    elif task == "l2_immune":
+        csv_name = "label_map_l2_Immune.csv"
+    elif task == "l2_stromal":
+        csv_name = "label_map_l2_Stromal.csv"
+    elif task == "l2_tumour":
+        csv_name = "label_map_l2_Tumour.csv"
+    else:
+        raise ValueError(f"Cannot infer class names for task {task}")
+    df = pd.read_csv(splits_dir / csv_name).sort_values("label")
+    name_col = next(c for c in df.columns if c != "label")
+    return df[name_col].tolist()
+
+
+def _fallback_raw_class_names(checkpoint_path: Path, task: str, splits_dir: Path) -> List[str]:
+    """Infer class order for raw .pth files without metadata.
+
+    New pipeline checkpoints should use best_checkpoint.pt, which stores
+    class_names explicitly.  This fallback exists for Jianhao's older standalone
+    best_model.pth files.
+    """
+    path_text = str(checkpoint_path)
+    if task == "l2_immune" and (
+        "immune_subhier_restored" in path_text or "stage1_b_t_mac1_mac2" in path_text
+    ):
+        return ["B_Cells", "T_Cells", "Macrophages_1", "Macrophages_2"]
+    if task == "l1_lineage" and "l1_v2" in path_text:
+        return ["Immune", "Stromal", "Tumour"]
+    return _load_names_from_split(splits_dir, task)
+
+
+def _load_stagewise_model(checkpoint_path: Path, device: torch.device,
+                          task_hint: str, splits_dir: Path):
+    """Load wrapped stagewise checkpoint or raw Jianhao ResNet18 state_dict."""
+    payload = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    if isinstance(payload, dict) and "model_state" in payload:
+        state_dict = payload["model_state"]
+        class_names = payload["class_names"]
+        task = payload.get("task", task_hint)
+        backbone = payload.get("backbone", _infer_backbone_from_state_dict(state_dict))
+    else:
+        state_dict = payload
+        task = task_hint
+        class_names = _fallback_raw_class_names(checkpoint_path, task_hint, splits_dir)
+        backbone = _infer_backbone_from_state_dict(state_dict)
+
+    num_classes = len(class_names)
+    model = create_stagewise_model(num_classes=num_classes, backbone=backbone).to(device)
     model.load_state_dict(state_dict)
     model.eval()
-    return model, class_names, task
+    return model, class_names, task, backbone
 
 
-def _load_all_stagewise(model_dir: Path, device: torch.device):
+def _load_all_stagewise(model_dir: Path, device: torch.device,
+                        splits_dir: Path, args: argparse.Namespace):
     """Load L1 + 3 L2 models from saved_models/stagewise/{task}/best_checkpoint.pt.
 
     Returns:
@@ -143,24 +203,42 @@ def _load_all_stagewise(model_dir: Path, device: torch.device):
       l2_models: dict lineage → model
       l2_class_names: dict lineage → list of subtype names
     """
-    l1_path = model_dir / "l1_lineage" / "best_checkpoint.pt"
+    l1_path = Path(args.l1_checkpoint) if args.l1_checkpoint else (
+        model_dir / "l1_lineage" / "best_checkpoint.pt")
     if not l1_path.exists():
         raise FileNotFoundError(f"L1 checkpoint not found: {l1_path}")
-    l1_model, l1_names, _ = _load_stagewise_model(l1_path, device)
+    l1_model, l1_names, _, l1_backbone = _load_stagewise_model(
+        l1_path, device, "l1_lineage", splits_dir)
     if l1_names != LINEAGE_ORDER:
         print(f"WARNING: L1 class order {l1_names} != expected {LINEAGE_ORDER}",
               file=sys.stderr)
 
     l2_models, l2_names = {}, {}
+    l2_backbones = {}
+    overrides = {
+        "Immune": args.l2_immune_checkpoint,
+        "Stromal": args.l2_stromal_checkpoint,
+        "Tumour": args.l2_tumour_checkpoint,
+    }
     for lineage in cfg.LINEAGES:
         task = L2_TASK_BY_LINEAGE[lineage]
-        ckpt = model_dir / task / "best_checkpoint.pt"
+        ckpt = Path(overrides[lineage]) if overrides.get(lineage) else (
+            model_dir / task / "best_checkpoint.pt")
         if not ckpt.exists():
             raise FileNotFoundError(f"L2 checkpoint missing: {ckpt}")
-        m, names, _ = _load_stagewise_model(ckpt, device)
+        m, names, _, backbone = _load_stagewise_model(ckpt, device, task, splits_dir)
         l2_models[lineage] = m
         l2_names[lineage] = names
-    return l1_model, l1_names, l2_models, l2_names
+        l2_backbones[lineage] = backbone
+    checkpoint_info = {
+        "l1": str(l1_path),
+        "l1_backbone": l1_backbone,
+        **{lineage: str(Path(overrides[lineage]) if overrides.get(lineage)
+                        else model_dir / L2_TASK_BY_LINEAGE[lineage] / "best_checkpoint.pt")
+           for lineage in cfg.LINEAGES},
+        "l2_backbones": l2_backbones,
+    }
+    return l1_model, l1_names, l2_models, l2_names, checkpoint_info
 
 
 # =====================================================================
@@ -248,8 +326,9 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
 
 def _calibrate_l1_bias(val_lineage_logits: np.ndarray, val_subtype_logits_ps,
                        val_lineage_targets: np.ndarray, val_subtype_targets: np.ndarray,
-                       target_metric: str, search_step: float = 0.1,
-                       search_range: Tuple[float, float] = (-2.0, 2.0)):
+                       target_metric: str, routing: str,
+                       bias_min: float, bias_max: float, bias_step: float,
+                       full_grid: bool = False):
     """Grid search over additive L1 logits bias to maximise `target_metric` on val.
 
     L1 logits get the bias added BEFORE argmax; this corrects systematic L1
@@ -261,80 +340,96 @@ def _calibrate_l1_bias(val_lineage_logits: np.ndarray, val_subtype_logits_ps,
 
     Returns: best_bias (3,) numpy array.
     """
-    candidates = np.arange(search_range[0], search_range[1] + 1e-6, search_step)
+    candidates = np.arange(bias_min, bias_max + bias_step * 0.5, bias_step)
     best_bias = np.zeros(3, dtype=np.float32)
     best_score = -np.inf
+    rows = []
 
-    print(f"  Calibration grid: {len(candidates)}^3 = {len(candidates)**3} combos "
-          f"(target={target_metric})...", flush=True)
+    immune_idx = cfg.LINEAGES.index("Immune")
+    stromal_idx = cfg.LINEAGES.index("Stromal")
+    tumour_idx = cfg.LINEAGES.index("Tumour")
+    total = len(candidates) ** (3 if full_grid else 2)
+    print(f"  Calibration grid: {total} combos (routing={routing}, target={target_metric})...",
+          flush=True)
 
-    for ai, a in enumerate(candidates):
-        for b in candidates:
-            for c in candidates:
-                bias = np.array([a, b, c], dtype=np.float32)
-                shifted = val_lineage_logits + bias
-                shifted_preds = shifted.argmax(axis=1)
-                lin_acc = (shifted_preds == val_lineage_targets).mean()
+    if full_grid:
+        bias_iter = (
+            np.array([bt, bi, bs], dtype=np.float32)
+            for bt in candidates for bi in candidates for bs in candidates
+        )
+    else:
+        def _iter_biases():
+            for bi in candidates:
+                for bs in candidates:
+                    bias = np.zeros(3, dtype=np.float32)
+                    bias[tumour_idx] = 0.0
+                    bias[immune_idx] = bi
+                    bias[stromal_idx] = bs
+                    yield bias
+        bias_iter = _iter_biases()
 
-                if target_metric == "lineage_macro_f1":
-                    score = f1_score(val_lineage_targets, shifted_preds,
-                                     labels=list(range(3)), average="macro",
-                                     zero_division=0)
-                else:
-                    # Need subtype predictions using shifted L1 → L2 routing
-                    sub_preds = []
-                    for i in range(len(shifted_preds)):
-                        lp = int(shifted_preds[i])
-                        sub_preds.append(int(np.argmax(
-                            val_subtype_logits_ps[i][f"lineage_{lp}"])))
-                    sub_preds = np.array(sub_preds)
+    for idx, bias in enumerate(bias_iter, 1):
+        shifted = val_lineage_logits + bias
+        shifted_preds = shifted.argmax(axis=1)
 
-                    if target_metric == "hierarchical_accuracy":
-                        # Both lineage AND subtype must be correct
-                        score = float(((shifted_preds == val_lineage_targets)
-                                       & (sub_preds == val_subtype_targets)).mean())
-                    elif target_metric == "subtype_macro_f1":
-                        # For macro F1 we need GLOBAL subtype labels.
-                        offsets = [0]
-                        for lin in cfg.LINEAGES:
-                            offsets.append(offsets[-1] + len(cfg.SUBTYPE_MAP[lin]))
-                        global_t = (np.array(
-                            [offsets[int(val_lineage_targets[i])] + int(val_subtype_targets[i])
-                             for i in range(len(val_lineage_targets))]))
-                        global_p = (np.array(
-                            [offsets[int(shifted_preds[i])] + int(sub_preds[i])
-                             for i in range(len(shifted_preds))]))
-                        n_total_classes = offsets[-1]
-                        score = f1_score(global_t, global_p,
-                                          labels=list(range(n_total_classes)),
-                                          average="macro", zero_division=0)
-                    else:
-                        # subtype_weighted_f1
-                        offsets = [0]
-                        for lin in cfg.LINEAGES:
-                            offsets.append(offsets[-1] + len(cfg.SUBTYPE_MAP[lin]))
-                        global_t = np.array(
-                            [offsets[int(val_lineage_targets[i])] + int(val_subtype_targets[i])
-                             for i in range(len(val_lineage_targets))])
-                        global_p = np.array(
-                            [offsets[int(shifted_preds[i])] + int(sub_preds[i])
-                             for i in range(len(shifted_preds))])
-                        n_total_classes = offsets[-1]
-                        score = f1_score(global_t, global_p,
-                                          labels=list(range(n_total_classes)),
-                                          average="weighted", zero_division=0)
+        lineage_metrics = compute_lineage_metrics(shifted, val_lineage_targets)
+        subtype_metrics = compute_subtype_metrics(
+            val_subtype_logits_ps,
+            shifted,
+            val_lineage_targets,
+            val_subtype_targets,
+            routing=routing,
+        )
+        hierarchical = hierarchical_accuracy_result(
+            shifted,
+            val_lineage_targets,
+            val_subtype_logits_ps,
+            val_subtype_targets,
+            routing=routing,
+        )
+        if target_metric == "lineage_macro_f1":
+            score = lineage_metrics["macro_f1"]
+        elif target_metric == "subtype_macro_f1":
+            score = subtype_metrics["macro_f1"]
+        elif target_metric == "subtype_weighted_f1":
+            offsets = [0]
+            for lin in cfg.LINEAGES:
+                offsets.append(offsets[-1] + len(cfg.SUBTYPE_MAP[lin]))
+            global_targets = np.array([
+                offsets[int(val_lineage_targets[i])] + int(val_subtype_targets[i])
+                for i in range(len(val_lineage_targets))
+            ])
+            score = f1_score(
+                global_targets,
+                subtype_metrics["predictions"],
+                labels=list(range(offsets[-1])),
+                average="weighted",
+                zero_division=0,
+            )
+        else:
+            score = hierarchical["hierarchical_accuracy"]
 
-                if score > best_score:
-                    best_score = score
-                    best_bias = bias
+        row = {
+            "b_tumour": float(bias[tumour_idx]),
+            "b_immune": float(bias[immune_idx]),
+            "b_stromal": float(bias[stromal_idx]),
+            "score": float(score),
+            "hierarchical_accuracy": hierarchical["hierarchical_accuracy"],
+            "lineage_macro_f1": lineage_metrics["macro_f1"],
+            "subtype_macro_f1": subtype_metrics["macro_f1"],
+        }
+        rows.append(row)
+        if score > best_score:
+            best_score = score
+            best_bias = bias.copy()
 
-        if (ai + 1) % 5 == 0 or ai == len(candidates) - 1:
-            print(f"    swept {ai+1}/{len(candidates)} ai-values, current best score "
+        if idx % 200 == 0 or idx == total:
+            print(f"    swept {idx}/{total}, current best score "
                   f"= {best_score:.4f} at bias {best_bias.tolist()}", flush=True)
 
     print(f"  Best bias on val: {best_bias.tolist()}  (score={best_score:.4f})",
           flush=True)
-    return best_bias
+    return best_bias, pd.DataFrame(rows)
 
 
 # =====================================================================
@@ -428,20 +523,33 @@ def parse_args() -> argparse.Namespace:
                    help="Directory containing l1_lineage/, l2_immune/, l2_stromal/, l2_tumour/")
     p.add_argument("--splits-dir", type=str, default="pipeline/stagewise/splits",
                    help="Directory with train.csv / val.csv / test.csv")
-    p.add_argument("--save-dir", type=str, required=True,
+    p.add_argument("--save-dir", type=str, default="results/stagewise/test_calibrated",
                    help="Where to write evaluation_summary.txt + plots.")
     p.add_argument("--split", choices=["val", "test"], default="test")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--num-workers", type=int, default=0)
-    p.add_argument("--calibrate", action="store_true",
-                   help="Search additive L1 bias on val before scoring (Jianhao's L1 calibration).")
+    p.add_argument("--routing", choices=["hard", "soft"], default=DEFAULT_ROUTING,
+                   help="hard: L1 argmax routes to one L2. soft: P(lineage)*P(subtype|lineage).")
+    p.add_argument("--l1-checkpoint", type=str, default=None,
+                   help="Optional L1 checkpoint override. Supports wrapped best_checkpoint.pt or raw .pth.")
+    p.add_argument("--l2-immune-checkpoint", type=str, default=None)
+    p.add_argument("--l2-stromal-checkpoint", type=str, default=None)
+    p.add_argument("--l2-tumour-checkpoint", "--l2-tumor-checkpoint",
+                   dest="l2_tumour_checkpoint", type=str, default=None)
+    p.add_argument("--calibrate", dest="calibrate", action="store_true",
+                   default=DEFAULT_CALIBRATE,
+                   help="Search additive L1 bias on val before scoring. Enabled by default.")
+    p.add_argument("--no-calibrate", dest="calibrate", action="store_false",
+                   help="Disable L1 bias calibration.")
     p.add_argument("--target", choices=["hierarchical_accuracy", "lineage_macro_f1",
                                          "subtype_macro_f1", "subtype_weighted_f1"],
-                   default="hierarchical_accuracy",
+                   default=DEFAULT_TARGET,
                    help="Validation metric used when --calibrate is enabled.")
-    p.add_argument("--bias-search-step", type=float, default=0.1)
-    p.add_argument("--bias-search-range", type=float, default=2.0,
-                   help="Search bias in [-range, +range] per lineage axis.")
+    p.add_argument("--bias-min", type=float, default=DEFAULT_BIAS_MIN)
+    p.add_argument("--bias-max", type=float, default=DEFAULT_BIAS_MAX)
+    p.add_argument("--bias-step", type=float, default=DEFAULT_BIAS_STEP)
+    p.add_argument("--full-bias-grid", action="store_true",
+                   help="Search all three lineage biases. Default keeps Tumour bias at 0 and searches Immune/Stromal only.")
     return p.parse_args()
 
 
@@ -471,13 +579,13 @@ def main():
 
     # Load all 4 stagewise models
     print(f"\nLoading stagewise models from {args.model_dir}...")
-    l1_model, l1_class_names, l2_models, l2_class_names = _load_all_stagewise(
-        Path(args.model_dir), device)
+    splits_dir = Path(args.splits_dir)
+    l1_model, l1_class_names, l2_models, l2_class_names, checkpoint_info = _load_all_stagewise(
+        Path(args.model_dir), device, splits_dir, args)
     print(f"  L1 classes: {l1_class_names}")
     for lin, names in l2_class_names.items():
         print(f"  L2 [{lin}] classes: {names}")
-
-    splits_dir = Path(args.splits_dir)
+    print(f"  Checkpoints: {checkpoint_info}")
 
     # ---- Calibration on val (optional) ----
     l1_bias = None
@@ -490,12 +598,16 @@ def main():
         val_lineage_logits, val_subtype_ps, _ = _run_inference(
             val_loader, l1_model, l1_class_names, l2_models, l2_class_names,
             device, l1_bias=None)
-        l1_bias = _calibrate_l1_bias(
+        l1_bias, bias_search_df = _calibrate_l1_bias(
             val_lineage_logits, val_subtype_ps, val_lineage_t, val_subtype_t,
             target_metric=args.target,
-            search_step=args.bias_search_step,
-            search_range=(-args.bias_search_range, args.bias_search_range),
+            routing=args.routing,
+            bias_min=args.bias_min,
+            bias_max=args.bias_max,
+            bias_step=args.bias_step,
+            full_grid=args.full_bias_grid,
         )
+        bias_search_df.to_csv(save_dir / "val_bias_search.csv", index=False)
 
     # ---- Run on the requested split ----
     df_eval = _load_eval_df(splits_dir, args.split)
@@ -511,9 +623,11 @@ def main():
     # ---- Metrics (reusing pipeline.lib.evaluation helpers — same as pipeline/e2e) ----
     lineage_metrics = compute_lineage_metrics(lineage_logits, lineage_targets)
     subtype_metrics = compute_subtype_metrics(subtype_logits_ps, lineage_logits,
-                                              lineage_targets, subtype_targets)
+                                              lineage_targets, subtype_targets,
+                                              routing=args.routing)
     hierarchical = hierarchical_accuracy_result(lineage_logits, lineage_targets,
-                                                 subtype_logits_ps, subtype_targets)
+                                                 subtype_logits_ps, subtype_targets,
+                                                 routing=args.routing)
     ece = expected_calibration_error(lineage_logits, lineage_targets)
 
     # ---- Print / save text summary (same field layout as e2e) ----
@@ -644,6 +758,8 @@ def main():
     with summary_path.open("w", encoding="utf-8") as fp:
         fp.write(f"Stagewise evaluation ({args.split} split)\n")
         fp.write(f"model_dir: {args.model_dir}\n")
+        fp.write(f"routing: {args.routing}\n")
+        fp.write(f"checkpoints: {checkpoint_info}\n")
         fp.write(f"calibrated: {args.calibrate}")
         if args.calibrate and l1_bias is not None:
             fp.write(f"  bias={l1_bias.tolist()}  target={args.target}")

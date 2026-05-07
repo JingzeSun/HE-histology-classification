@@ -1,13 +1,13 @@
-"""StagewiseViT — ViT-B/16 backbone matching flat/e2e for fair comparison.
+"""Backbone builders for the stagewise pipeline.
 
-Architecture mirrors `flat/models/vit_flat.py` and
-`pipeline/e2e/models/vit_hierarchy.py` so the three pipelines (flat, e2e,
-stagewise) share the same backbone and projection head — the only difference
-between them is the classification topology (single softmax vs lineage->subtype
-chain vs hierarchical multi-head). This keeps the head-to-head comparison a
-clean test of *architectural choice*, not backbone choice.
+The stagewise branch is Jianhao's ResNet18 transfer-learning pipeline.  ViT is
+kept as an optional backbone for comparison with the shared E2E framework, but
+the default is deliberately ResNet18.
 
-Used 4x in pipeline.stagewise.train (one per task: L1 + 3 L2 heads).
+For ResNet18 we return a plain torchvision ResNet object with its ``fc`` layer
+replaced.  That keeps the state_dict keys identical to Jianhao's standalone
+experiments (``conv1.weight``, ..., ``fc.weight``), so old ``best_model.pth``
+files can be loaded without any key translation.
 """
 from __future__ import annotations
 
@@ -16,12 +16,7 @@ import torchvision.models as tv_models
 
 
 class StagewiseViT(nn.Module):
-    """ViT-B/16 + LayerNorm-Linear-GELU projection + Linear classifier.
-
-    The projection block is identical to the one in `FlatViT` and
-    `HierarchicalViT`; this is what flat v2 and e2e v3 use, and it is the
-    layer that picks up most of the dataset-specific signal during fine-tuning.
-    """
+    """ViT-B/16 + projection + linear classifier, kept for ablation only."""
 
     def __init__(self, num_classes: int):
         super().__init__()
@@ -41,19 +36,28 @@ class StagewiseViT(nn.Module):
 
     @property
     def head_params(self):
-        """Newly-initialised parameters (projection + classifier).
-
-        Trained at HEAD_LR (1e-3) — these are the layers that carry the
-        dataset-specific signal and need a larger LR than the pretrained
-        backbone.
-        """
         return list(self.projection.parameters()) + list(self.classifier.parameters())
 
     @property
     def backbone_params(self):
-        """Pretrained ViT-B/16 body — trained at BACKBONE_LR (1e-4)."""
         return list(self.backbone.parameters())
 
 
-def create_stagewise_model(num_classes: int) -> StagewiseViT:
-    return StagewiseViT(num_classes=num_classes)
+def _make_resnet18(num_classes: int):
+    model = tv_models.resnet18(weights=tv_models.ResNet18_Weights.IMAGENET1K_V1)
+    model.fc = nn.Linear(model.fc.in_features, num_classes)
+
+    # Attach parameter groups expected by pipeline.stagewise.train while keeping
+    # the model itself a plain torchvision ResNet for checkpoint compatibility.
+    model.backbone_params = [p for name, p in model.named_parameters() if "fc" not in name]
+    model.head_params = list(model.fc.parameters())
+    return model
+
+
+def create_stagewise_model(num_classes: int, backbone: str = "resnet") -> nn.Module:
+    backbone = backbone.lower()
+    if backbone == "resnet":
+        return _make_resnet18(num_classes)
+    if backbone == "vit":
+        return StagewiseViT(num_classes=num_classes)
+    raise ValueError(f"Unsupported stagewise backbone: {backbone}")
