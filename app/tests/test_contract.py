@@ -44,13 +44,13 @@ def test_lineage_count():
 
 
 def test_subtype_count_and_offsets():
-    assert len(SUBTYPES_FLAT) == 14
-    assert SUBTYPE_OFFSETS == (0, 4, 9)
+    assert len(SUBTYPES_FLAT) == 13
+    assert SUBTYPE_OFFSETS == (0, 4, 8)
 
 
 @pytest.mark.parametrize(
     "global_idx, expected_lineage",
-    [(0, 0), (3, 0), (4, 1), (8, 1), (9, 2), (13, 2)],
+    [(0, 0), (3, 0), (4, 1), (7, 1), (8, 2), (12, 2)],
 )
 def test_lineage_of_subtype_boundaries(global_idx, expected_lineage):
     assert lineage_of_subtype(global_idx) == expected_lineage

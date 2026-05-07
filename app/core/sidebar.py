@@ -30,8 +30,16 @@ def render_sidebar() -> AppConfig:
     pipelines = sorted({m.pipeline for m in MODEL_REGISTRY})
     pipeline = st.sidebar.selectbox("Pipeline", pipelines, index=pipelines.index("e2e") if "e2e" in pipelines else 0)
 
-    backbones = sorted({m.backbone for m in MODEL_REGISTRY if m.pipeline == pipeline})
-    backbone = st.sidebar.selectbox("Backbone", backbones)
+    # Show available backbones first, with a ✓/— marker — and default to the first available one.
+    pipeline_entries = [m for m in MODEL_REGISTRY if m.pipeline == pipeline]
+    pipeline_entries.sort(key=lambda m: (not m.available, m.backbone))
+    backbones = [m.backbone for m in pipeline_entries]
+    avail_map = {m.backbone: m.available for m in pipeline_entries}
+    backbone = st.sidebar.selectbox(
+        "Backbone",
+        backbones,
+        format_func=lambda b: f"{b} {'✓' if avail_map.get(b) else '—'}",
+    )
 
     entry = next((m for m in MODEL_REGISTRY if m.pipeline == pipeline and m.backbone == backbone), None)
     if entry and not entry.available:

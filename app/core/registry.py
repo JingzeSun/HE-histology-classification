@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import List, Optional, Tuple
 
 from .config import SAVED_MODELS_ROOT
 from .types import BackboneKind, PipelineKind
@@ -13,10 +13,14 @@ from .types import BackboneKind, PipelineKind
 class ModelEntry:
     pipeline: PipelineKind
     backbone: BackboneKind
-    ckpt_path: Path                # stagewise: this is the L1 ckpt; L2 ckpts found via siblings
-    spatial_dim: int = 0
-    mlp_head: bool = False
-    label: str = ""                # name shown in the UI
+    ckpt_path: Path                # local-first; HF used as fallback when missing
+    label: str = ""
+    hf_repo: Optional[str] = None       # e.g. "jsun0632/data3888-image-13"
+    hf_filename: Optional[str] = None   # path inside the repo
+
+    # Inference-time knobs (per-checkpoint behaviour)
+    routing: str = "hard"               # "soft" for phikon hierarchical
+    flat_blend_weight: float = 0.0      # 0.4 for phikon EMA
 
     @property
     def key(self) -> Tuple[PipelineKind, BackboneKind]:
@@ -24,28 +28,34 @@ class ModelEntry:
 
     @property
     def available(self) -> bool:
-        return self.ckpt_path.exists()
+        return self.ckpt_path.exists() or bool(self.hf_repo and self.hf_filename)
 
 
-# Missing files are fine — the UI just marks them unavailable.
 MODEL_REGISTRY: List[ModelEntry] = [
+    ModelEntry(
+        pipeline="e2e",
+        backbone="phikon",
+        ckpt_path=SAVED_MODELS_ROOT / "phikon_v7_full_ema" / "best_checkpoint.pt",
+        label="e2e · Phikon v7 + EMA (image-only)",
+        hf_repo="jsun0632/data3888-image-13",
+        hf_filename="phikon_v7_full_ema/best_checkpoint.pt",
+        routing="soft",
+        flat_blend_weight=0.4,
+    ),
+    # Existing entries kept for completeness — these have no HF mirror yet,
+    # so they stay "unavailable" until checkpoints land or you add hf_repo.
     ModelEntry(
         pipeline="e2e",
         backbone="vit",
         ckpt_path=SAVED_MODELS_ROOT / "_smoke_phase1_baseline" / "best_checkpoint.pt",
-        spatial_dim=0,
-        mlp_head=False,
         label="e2e · ViT (smoke)",
     ),
     ModelEntry(
         pipeline="e2e",
         backbone="resnet",
         ckpt_path=SAVED_MODELS_ROOT / "resnet_hierarchical.pt",
-        spatial_dim=0,
-        mlp_head=False,
         label="e2e · ResNet18",
     ),
-    # Checkpoints below may not exist yet. That's fine.
     ModelEntry(
         pipeline="e2e",
         backbone="mobilenet",

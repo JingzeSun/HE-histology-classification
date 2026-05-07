@@ -1,0 +1,324 @@
+% !TEX program = pdflatex
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{multirow}
+\usepackage{fancyhdr}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+\graphicspath{{./}{findings/}{findings/spatial_maps_test/}{e2e/phikon_v7_full_ema_blend0.4_test/}}
+
+\hypersetup{colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black}
+
+\definecolor{good}{RGB}{30,130,30}
+\definecolor{bad}{RGB}{180,0,0}
+\definecolor{warn}{RGB}{180,120,0}
+\definecolor{soft}{RGB}{240,240,240}
+\definecolor{boxbg}{RGB}{248,243,228}
+
+\newcommand{\good}[1]{\textcolor{good}{\textbf{#1}}}
+\newcommand{\bad}[1]{\textcolor{bad}{\textbf{#1}}}
+\newcommand{\warn}[1]{\textcolor{warn}{\textbf{#1}}}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{Tutor Consultation}
+\lhead{H\&E 13-class}
+\rfoot{\thepage}
+
+\title{\vspace{-1.2cm}H\&E 13-Class Cell Classification\\[2pt]
+\large What we found, what we still don't know}
+\author{Jingze Sun}
+\date{\today}
+
+\begin{document}
+\maketitle
+\vspace{-0.6cm}
+
+%---------------------------------------------------------
+\section*{TL;DR}
+
+\begin{enumerate}[leftmargin=*,nosep,topsep=2pt]
+    \item \textbf{Ceiling.} \bad{$\sim$30\,\% of cells} fail \emph{every} H\&E architecture (flat / stagewise / e2e v4 / phikon). Xenium markers say only \warn{0.7\,\%} is label noise.
+    \item \textbf{Trade-off.} Hierarchical models trade \warn{$\sim$8\,pp acc} for \warn{$\sim$1\,pp F1} along an LA $\tau$ axis. Flat / stagewise are already on the frontier.
+    \item \textbf{Architecture is exhausted.} Adapter / K+1 / TTA / soft-fusion / cascade fixes all $\leq 0$ on Phikon. \good{The gain came from the backbone $+$ EMA.} Next jump is not architectural.
+    \item \textbf{Xenium-aux supervision investigated and \bad{ruled out} (\S\ref{sec:xenium-aux}).} Loadable, but Janesick's UMAP doesn't separate minorities and the gene panel's minority coverage is 17--25\,\%. Doesn't reach the cells we want to fix.
+\end{enumerate}
+
+%---------------------------------------------------------
+\section{Finding 1 --- accuracy vs.\ minority recovery is a real, tunable axis}
+\label{sec:trade-off}
+
+Measured explicitly via \textbf{Logit Adjustment} (Menon et al., ICLR 2021): subtract $\tau \log p(y)$ from test-time logits.
+
+\begin{tabularx}{\textwidth}{@{}lXrrr@{}}
+\toprule
+\textbf{Architecture} & \textbf{Best $\tau$ on val} & \textbf{$\Delta$ macro F1} & \textbf{$\Delta$ accuracy} & \textbf{Reading} \\
+\midrule
+flat v2 & 0.00 & 0.000 & 0.000 & on the trade-off frontier already \\
+stagewise & 0.00 & 0.000 & 0.000 & on the trade-off frontier already \\
+\textbf{e2e v4} & \textbf{0.25} & \good{$+0.0095$} & \bad{$-0.0888$} & systematic dominant-class bias correctable \\
+\bottomrule
+\end{tabularx}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{tau_sweep_combined.png}
+\caption{LA $\tau$ sweep (val). \textbf{e2e v4 (red)} has a usable trade-off region around $\tau{=}0.25$; \textbf{flat / stagewise} peak at $\tau{=}0$ --- nothing to gain.}
+\label{fig:tau-sweep}
+\end{figure}
+
+\textbf{e2e v4 @ $\tau{=}0.25$ per-class:} Prolif \good{$+11.5$\,pp}, Periv \good{$+6.3$}, B\_Cells \good{$+4.8$}, Mac2 \good{$+3.8$}, Mac1 \good{$+3.4$}, $\dots$ Inv\_Tumor \bad{$-21.5$}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{subtype_per_class.png}
+\caption{Per-class P/R/F1, headline phikon model. Mac1/Mac2/B/Periv all collapse to F1\,$\approx$\,0 --- the ``minority collapse'' the $\tau$-sweep partially recovers.}
+\label{fig:perclass-phikon}
+\end{figure}
+
+\begin{itemize}[leftmargin=*,nosep,topsep=2pt]
+    \item \textbf{Why e2e is correctable:} the prior is baked in twice (weighted loss + lineage softmax). LA cancels the second copy.
+    \item \textbf{Deployment implication:} \warn{the metric dictates the model.} Acc $\to$ phikon. Minority recall $\to$ flat v2 or phikon at $\tau{>}0$.
+\end{itemize}
+
+%---------------------------------------------------------
+\section{Finding 2 --- the H\&E ceiling is real, quantified, and \emph{not} label noise}
+\label{sec:ceiling}
+
+Three independent measurements all converge on $\sim$30\,\%.
+
+\subsection*{(a) Cross-model agreement (flat / stagewise / e2e v4, n=20\,122)}
+
+\begin{tabularx}{\textwidth}{@{}Xrr@{}}
+\toprule
+\textbf{Category} & \textbf{n} & \textbf{\%} \\
+\midrule
+All three correct & 8\,287 & 41.18\,\% \\
+\bad{All three confidently wrong, agreeing on the SAME wrong class} & \bad{3\,368} & \bad{16.74\,\%} \\
+Partial agreement (at least one right) & 5\,696 & 28.31\,\% \\
+\bad{All three wrong, each in a different way} & \bad{2\,771} & \bad{13.77\,\%} \\
+\midrule
+\textbf{Lower-bound irreducible error} (loose) & \textbf{6\,139} & \bad{30.51\,\%} \\
+\bottomrule
+\end{tabularx}
+
+\textbf{The 16.7\,\% ``all-same-wrong'' is the damning number} --- three independent architectures don't agree on a wrong answer 3{,}368 times by accident. The H\&E signal is \emph{actively misleading}, not just ambiguous.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{per_class_ambiguity.png}
+\caption{Per-class agreement breakdown. Green = $\geq$1 model correct; \bad{red} = all three same wrong; orange = all three disagree wrong. The five minorities (Mac1/Mac2/Periv/Prolif/B) are mostly red+orange --- no architecture finds them.}
+\label{fig:per-class-ambig}
+\end{figure}
+
+\subsection*{(b) Xenium-marker verdict on the 3\,368 all-same-wrong cells}
+
+Looked up molecular markers for the 3\,368 cells in paired Xenium (via Fig.~4b-d sheet of Janesick xlsx; 2\,118 had usable markers).
+
+\begin{tabularx}{\textwidth}{@{}Xrr@{}}
+\toprule
+\textbf{Verdict} & \textbf{n} & \textbf{\%} \\
+\midrule
+\warn{label\_noise} (markers contradict GT, support consensus prediction) & 14 & \warn{0.7\,\%} \\
+\bad{visual\_confusion} (markers confirm GT, H\&E genuinely insufficient) & 699 & \bad{33.0\,\%} \\
+ambiguous (markers shared between classes) & 1\,405 & 66.3\,\% \\
+\bottomrule
+\end{tabularx}
+
+\textbf{Reading:} relabelling fixes only \warn{0.7\,\%}. The other \bad{33\,\% is real H\&E information limit} --- top transitions: Myoepi\_KRT15+\,$\to$\,DCIS\_1 (86), Mac1\,$\to$\,InvT (82), Endo\,$\to$\,Stromal (69), Stromal\,$\to$\,InvT (58).
+
+\subsection*{(c) Errors cluster spatially (z\,=\,62), tracing anatomy}
+
+Spatial autocorrelation, k-NN $k{=}8$, 200 permutations:
+
+\begin{tabularx}{\textwidth}{@{}lrrr@{}}
+\toprule
+\textbf{Confusion cluster} & \textbf{n confused} & \textbf{neighbour-error rate} & \textbf{z-score} \\
+\midrule
+1 --- Tumour proliferation (InvT $\leftrightarrow$ Prolif) & 1\,152 & 38.3\,\% & \bad{103.7} \\
+2 --- Lymphocyte triad (T / B / Mac1 / Mac2) & 1\,161 & 41.7\,\% & \bad{111.5} \\
+3 --- Stromal-vascular (Endo / Stromal / T) & 2\,518 & 42.5\,\% & \bad{102.7} \\
+4 --- DCIS-Myoepi duct & 1\,870 & 53.5\,\% & \bad{139.3} \\
+\midrule
+\textbf{Aggregate} & --- & 45.5\,\% (vs 30.5\,\% null) & \bad{61.9} \\
+\bottomrule
+\end{tabularx}
+
+$z{\geq}2$ = clustered. We see \bad{aggregate $z{=}62$, per-cluster $z{=}100$--$140$} --- errors trace anatomical structures, not random.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.6\textwidth]{irreducible_error_overlay.png}
+\caption{6\,139 irreducible-error cells (red) on the tissue frame. Visibly clustered in specific regions, not uniform. Neighbour-error 45.5\,\% vs.\ null 30.5\,\% ($z{=}61.9$).}
+\label{fig:irreducible-overlay}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[t]{0.49\textwidth}
+    \includegraphics[width=\textwidth]{cluster_1_tumour_proliferation.png}
+    \caption{C1 --- Tumour proliferation (n=1\,152)}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.49\textwidth}
+    \includegraphics[width=\textwidth]{cluster_2_lymphocyte_triad.png}
+    \caption{C2 --- Lymphocyte triad (n=1\,161)}
+\end{subfigure}
+
+\vspace{4pt}
+\begin{subfigure}[t]{0.49\textwidth}
+    \includegraphics[width=\textwidth]{cluster_3_stromal_vascular.png}
+    \caption{C3 --- Stromal-vascular (n=2\,518)}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.49\textwidth}
+    \includegraphics[width=\textwidth]{cluster_4_dcis_myoepi.png}
+    \caption{C4 --- DCIS-Myoepi duct (n=1\,870)}
+\end{subfigure}
+\caption{Confusions trace anatomy: proliferation foci, immune infiltrates, vessels, duct boundaries.}
+\label{fig:clusters}
+\end{figure}
+
+\bigskip
+\fbox{\parbox{0.97\textwidth}{\textbf{Why this matters:} the bottleneck is the data, not the model. Hyperparameter / loss / cascade tweaks only redistribute errors within the 30\,\% ceiling.}}
+
+%---------------------------------------------------------
+\section{Investigated: Xenium aux supervision --- not viable for the minority problem}
+\label{sec:xenium-aux}
+
+Finding 2(b) showed 33\,\% of irreducible errors are ``correctable in principle given markers''. The natural follow-up was to use Xenium markers as auxiliary supervision during training. We checked whether this is feasible end-to-end. \textbf{Two layers were considered}:
+
+\begin{itemize}[leftmargin=*,nosep,topsep=2pt]
+    \item \textbf{L1 --- UMAP regression aux.} Janesick's Fig.~3e-j sheet has 167\,780 cells $\times$ (UMAP\_DIM1, UMAP\_DIM2). After dropping NaN UMAP rows: \good{96.1\,\% H\&E coverage}. Aux loss = MSE between H\&E embedding projection and UMAP coords.
+    \item \textbf{L2 --- 12-gene IHC vector regression.} Janesick's Fig.~4b-d sheet has 87\,770 cells $\times$ 33 genes; we'd use the 12-gene IHC subset already used by gene\_baseline. Coverage 51.6\,\% (test-set), per-class table below.
+\end{itemize}
+
+\textbf{Smoke test (\texttt{scripts/smoke\_test\_xenium\_aux.py}):} both layers load, masks resolve correctly, masked MSE backprops cleanly through both heads. \emph{Engineering side: OK.}
+
+\subsection*{Why it doesn't help --- two negative findings}
+
+\textbf{(i) Janesick's UMAP barely separates our 13 classes.} k=10 nearest-neighbour purity in UMAP space, joined to our H\&E labels (n=146\,326 cells):
+
+\begin{tabularx}{\textwidth}{@{}lrrr@{}}
+\toprule
+\textbf{class} & \textbf{n} & \textbf{UMAP purity} & \textbf{vs.\ prior} \\
+\midrule
+DCIS\_1            & 12\,917 & \good{0.206} & 2.3$\times$ \\
+Invasive\_Tumor    & 33\,002 & 0.288 & 1.3$\times$ \\
+Stromal            & 38\,882 & 0.275 & \bad{1.04$\times$ (= prior)} \\
+T\_Cells           & 14\,673 & 0.110 & 1.1$\times$ \\
+Mac1               & 10\,646 & 0.074 & \bad{1.01$\times$ (= prior)} \\
+Endothelial        &  8\,530 & 0.060 & 1.1$\times$ \\
+Myoepi\_ACTA2+     &  6\,616 & 0.049 & 1.1$\times$ \\
+B\_Cells           &  4\,780 & 0.037 & 1.1$\times$ \\
+Myoepi\_KRT15+     &  2\,772 & 0.037 & 1.1$\times$ \\
+\bad{Mac2}         &  1\,554 & 0.012 & \bad{1.1$\times$} \\
+DCIS\_2            & 11\,153 & 0.106 & 1.2$\times$ \\
+\bad{Perivascular} &    801  & 0.006 & \bad{1.1$\times$} \\
+\bottomrule
+\end{tabularx}
+
+Top-confused class for \emph{every} class is ``Stromal ($\sim$26\,\%)'' --- which is exactly Stromal's prior frequency. So in UMAP space, the 10 nearest neighbours of any cell are essentially sampled at the dataset prior. \textbf{No useful class geometry for minorities.} Aggregate purity 0.188 vs.\ chance 0.077 is 2.4$\times$ chance, but it is concentrated in DCIS\_1 / InvT --- exactly the dominant lineages we already get for free.
+
+Pulling the H\&E embedding toward UMAP coords would push minority cells toward whatever (mostly Stromal/InvT) sits near them in UMAP space --- \warn{actively harmful} for the minority recovery problem.
+
+\textbf{(ii) L2 minority coverage is upside-down.} Per-class pairing rate to Fig.~4b-d:
+
+\begin{center}
+\begin{tabular}{@{}lr@{\hspace{2em}}lr@{}}
+\toprule
+\textbf{Class} & \textbf{Coverage} & \textbf{Class} & \textbf{Coverage} \\
+\midrule
+Invasive\_Tumor   & \good{85\,\%} & Mac1                & 45\,\%        \\
+DCIS\_1           & \good{85\,\%} & Periv               & 41\,\%        \\
+Myoepi\_KRT15+    & 71\,\%        & Stromal             & 30\,\%        \\
+DCIS\_2           & 69\,\%        & T\_Cells            & \bad{25\,\%}  \\
+Myoepi\_ACTA2+    & 53\,\%        & B\_Cells            & \bad{20\,\%}  \\
+                  &               & \textbf{Mac2}       & \bad{17\,\%}  \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The classes we want to save (Mac2 17\,\%, B 20\,\%, T 25\,\%) have the \emph{lowest} pairing rate. Even with a perfect L2 signal, the aux loss touches 17--25\,\% of the cells where the bottleneck lives.
+
+\subsection*{Verdict}
+
+Direction B was attractive because of Finding 2(b)'s ``33\,\% correctable in principle''. But ``in principle'' assumed marker access for those cells; the actual paired data is concentrated in cells that already work (InvT/DCIS at 85\,\%) and absent in cells that don't (Mac2/B/Periv at 17--25\,\%). \textbf{Xenium-aux supervision is shelved} unless we can solve the spatial-registration problem to recover gene vectors for the unpaired 47\,\% (which a previous attempt could not, see \texttt{pipeline/gene\_baseline/XENIUM\_PAIRING\_FINDINGS.md}).
+
+%---------------------------------------------------------
+\section{The remaining real directions}
+\label{sec:directions}
+
+\begin{tabularx}{\textwidth}{@{}p{2.6cm}Xp{2.7cm}p{2.4cm}@{}}
+\toprule
+\textbf{Direction} & \textbf{Idea} & \textbf{Expected} & \textbf{Block} \\
+\midrule
+\textbf{A. Schema} & Merge Mac1+Mac2 $\to$ ``Macrophages''; Myoepi\_ACTA2+ + Myoepi\_KRT15+ $\to$ ``Myoepi''. (Markers-only distinctions; precedent: CD4/CD8 already merged.) & \good{+5--7\,pp F1}, \good{+1--2\,pp acc}; $\sim$10 LOC config change & 13-class constraint $\to$ tutor decision \\
+\midrule
+\textbf{C. Cluster-aware} & (i) within-cluster loss at half-rate; (ii) multi-label on duct-edge patches; (iii) abstain on high cluster-uncertainty. & Doesn't push the ceiling; turns silent 30\,\% into honest 30\,\% abstention. Useful if downstream is clinical. & None major \\
+\midrule
+\textbf{D. Backbone} & Phikon $\to$ UNI / Virchow / H-optimus-0 (ViT-L, more pathology tiles). & \good{+1--3\,pp acc} from one change. Same trade-off shape as Phikon vs.\ ViT. & Gated HF access (UNI) $\sim$1.5$\times$ inference cost \\
+\bottomrule
+\end{tabularx}
+
+\textit{Direction B (Xenium aux) was on this list; investigation in \S\ref{sec:xenium-aux} showed it does not reach the minority cells we need to fix.}
+
+%---------------------------------------------------------
+\section{What we need from the tutor}
+
+\begin{enumerate}[leftmargin=*,nosep,topsep=2pt]
+    \item \textbf{Is 13-class flexible?} (gates Direction A --- cheapest by far)
+    \item \textbf{What's the deployment metric?} Acc, macro F1, or minority recall? (decides phikon vs.\ flat, and $\tau$)
+    \item \textbf{Is cluster-level abstention acceptable?} (gates C --- honest 30\,\% vs.\ silent 30\,\%)
+    \item \textbf{Do we have institutional access to UNI / Virchow?} (gates D)
+    \item \textbf{Is it worth attempting H\&E$\leftrightarrow$Xenium spatial registration again?} (would unlock Direction B; previous attempt failed --- FFT phase correlation collapsed, transcript-count anchoring found 15 cells. We do not recommend this.)
+\end{enumerate}
+
+%---------------------------------------------------------
+\appendix
+\section*{Appendix --- supporting numbers (for context, not headlines)}
+
+\textbf{Best models on test split, n\,=\,20{,}142:}
+
+\begin{tabularx}{\textwidth}{@{}lrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{Hier acc} & \textbf{Subtype macro F1} & \textbf{Wt F1} & \textbf{ECE} \\
+\midrule
+phikon\_v7\_full + EMA + blend=0.4 (\textbf{requires cell metadata}) & \good{0.6118} & 0.3065 & 0.5455 & \good{0.005} \\
+phikon\_v7\_full + EMA, no spatial features (image-only) & 0.5878 & 0.2920 & 0.5240 & 0.028 \\
+stagewise + 2-fix cascade (image-only) & 0.5836 & 0.3307 & \good{0.5489} & 0.009 \\
+flat v2 + 3-fix cascade (image-only, simplest) & 0.5638 & \good{0.3331} & 0.5370 & 0.064 \\
+\midrule
+\multicolumn{5}{l}{\emph{For reference: all architectures on the same trade-off curve:}} \\
+e2e v4 LA $\tau$=0.25 (post-hoc adjusted) & 0.5024 & 0.3319 & --- & --- \\
+\bottomrule
+\end{tabularx}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[t]{0.52\textwidth}
+    \includegraphics[width=\textwidth]{confusion_lineage.png}
+    \caption{Lineage CM. Immune leaks heavily to Stromal (1\,438 cells).}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.45\textwidth}
+    \includegraphics[width=\textwidth]{reliability_diagram.png}
+    \caption{Reliability. ECE=0.005 --- high-confidence wrongs are real, not calibration artefacts.}
+\end{subfigure}
+\caption{Headline phikon model diagnostics.}
+\label{fig:phikon-diagnostics}
+\end{figure}
+
+\textbf{Sources} (all under \texttt{results/}): \texttt{findings/cross\_model\_agreement\_test/}, \texttt{findings/spatial\_maps\_test/}, \texttt{findings/marker\_validation/}, \texttt{findings/la\_\{flat\_v2,e2e\_v4\_aux,stagewise\}/}, \texttt{findings/xenium\_umap\_purity.txt}, \texttt{CONFUSION\_CLUSTERS\_FINDINGS.md}, \texttt{MODEL\_DEPLOYMENT.md}, \texttt{e2e/E2E\_BOTTLENECK\_PLAN.md}. Investigation scripts: \texttt{scripts/smoke\_test\_xenium\_aux.py}, \texttt{scripts/check\_xenium\_coverage.py}, \texttt{scripts/plot\_umap\_vs\_labels.py}.
+
+\end{document}

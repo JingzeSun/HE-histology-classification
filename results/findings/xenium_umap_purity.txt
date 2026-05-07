@@ -1,0 +1,17 @@
+UMAP class-purity (k=10 nearest neighbours, same-class fraction)
+======================================================================
+Aggregate purity: 0.188  (chance = 1/13 = 0.077; perfect = 1.0)
+
+class                              n   purity top-confused                  
+Invasive_Tumor                 33002    0.288  Stromal (26%)
+DCIS_1                         12917    0.206  Stromal (26%)
+DCIS_2                         11153    0.106  Stromal (26%)
+T_Cells                        14673    0.110  Stromal (27%)
+B_Cells                         4780    0.037  Stromal (27%)
+Macrophages_1                  10646    0.074  Stromal (26%)
+Macrophages_2                   1554    0.012  Stromal (28%)
+Endothelial                     8530    0.060  Stromal (26%)
+Myoepi_ACTA2+                   6616    0.049  Stromal (27%)
+Myoepi_KRT15+                   2772    0.037  Stromal (27%)
+Perivascular-Like                801    0.006  Stromal (27%)
+Stromal                        38882    0.275  Invasive_Tumor (22%)

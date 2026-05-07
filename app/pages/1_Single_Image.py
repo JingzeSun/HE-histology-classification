@@ -61,6 +61,7 @@ with right:
 st.divider()
 
 st.subheader(f"{SUBTYPES_FLAT[result.subtype_pred]} · {LINEAGES[result.lineage_pred]}")
+st.caption(f"debug · backbone={result.backbone} · pipeline={result.pipeline} · extras={result.extras}")
 st.metric("Confidence", f"{result.confidence:.1%}")
 if result.confidence < LOW_CONFIDENCE_THRESHOLD:
     st.error(f"Below {LOW_CONFIDENCE_THRESHOLD:.0%} — uncertain.")
