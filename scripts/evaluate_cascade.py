@@ -88,11 +88,25 @@ def _detect_spatial_dim(state_dict) -> int:
 
 def _detect_backbone(state_dict) -> str:
     keys = list(state_dict.keys())
+    # Phikon (HuggingFace AutoModel wrapped via _PhikonWrap.hf)
+    if any(k.startswith("backbone.hf.") for k in keys):
+        return "foundation"
+    # UNI / other timm-based foundation backbones
+    if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
+        return "foundation"
     if any(k.startswith("backbone.class_token") or k.startswith("backbone.encoder.") for k in keys):
         return "vit"
     if any(k.startswith("backbone.features.") for k in keys):
         return "mobilenet"
     return "resnet"
+
+
+def _detect_foundation_name(state_dict) -> str | None:
+    if any(k.startswith("backbone.hf.") for k in state_dict):
+        return "phikon"
+    if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in state_dict):
+        return "uni"
+    return None
 
 
 def _detect_architecture(state_dict) -> str:
@@ -216,6 +230,7 @@ def _stagewise_batch_preds(stagewise_models, head_class_names, batch, device):
 def _setup_e2e_main(args, device, state_dict, backbone, head, spatial_dim, use_spatial, use_shape):
     from pipeline.lib.data_utils import build_loaders
     from pipeline.e2e.models import create_model
+    from pipeline.e2e.run_evaluation import _infer_arch_knobs_from_state_dict
 
     _, val_loader, test_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
@@ -227,10 +242,37 @@ def _setup_e2e_main(args, device, state_dict, backbone, head, spatial_dim, use_s
     )
     loader = val_loader if args.split == "val" else test_loader
 
+    # Phikon track: detect arch knobs and foundation name; require --foundation-checkpoint.
+    arch_knobs = _infer_arch_knobs_from_state_dict(state_dict)
+    foundation_name = _detect_foundation_name(state_dict) if backbone == "foundation" else None
+    foundation_checkpoint = getattr(args, "foundation_checkpoint", None)
+    if backbone == "foundation" and foundation_checkpoint is None:
+        raise ValueError(
+            "Detected foundation backbone in checkpoint but --foundation-checkpoint not provided. "
+            "Pass `--foundation-checkpoint ./pretrained/phikon` (or matching UNI path)."
+        )
+
     main_model = create_model(
         backbone, num_lineages=len(lineages), subtype_counts=subtype_counts,
         mlp_head=(head == "mlp"), spatial_dim=spatial_dim,
+        foundation_name=foundation_name,
+        foundation_checkpoint=foundation_checkpoint,
+        foundation_freeze=True,
+        head_style=arch_knobs["head_style"],
+        projection_depth=arch_knobs["projection_depth"],
+        subtype_ood_class=arch_knobs["subtype_ood_class"],
+        spatial_late_dim=arch_knobs["spatial_late_dim"],
+        lineage_adapter_dim=arch_knobs["lineage_adapter_dim"],
     ).to(device)
+    if arch_knobs["lora_blocks"] > 0 and backbone == "foundation":
+        from pipeline.e2e.models.lora import apply_lora_to_foundation
+        apply_lora_to_foundation(
+            main_model,
+            n_blocks=arch_knobs["lora_blocks"],
+            rank=arch_knobs["lora_rank"],
+            alpha=getattr(args, "lora_alpha", 16.0),
+        )
+        main_model = main_model.to(device)
     try:
         main_model.load_state_dict(state_dict, strict=True)
     except RuntimeError:
@@ -401,6 +443,13 @@ def parse_args():
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
     p.add_argument("--metadata-dir", default=None)
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--foundation-checkpoint", default=None,
+                   help="Required when main checkpoint uses Phikon/UNI foundation backbone "
+                        "(auto-detected from state_dict). Pass the same path used at training.")
+    p.add_argument("--use-ema", action="store_true",
+                   help="If main checkpoint has 'ema_state', load that instead of 'model_state'.")
+    p.add_argument("--lora-alpha", type=float, default=16.0,
+                   help="LoRA alpha for foundation main checkpoints (rank/blocks auto-detected).")
     p.add_argument("--main-conf-threshold", type=float, default=1.0,
                    help="Skip fix when main's softmax confidence in the predicted class is "
                         ">= this value (i.e. main is already 'sure'). For hierarchical "
@@ -432,8 +481,16 @@ def _setup_main_model(args, device):
         return "stagewise", loader, models, head_class_names
 
     payload = torch.load(weights_path, map_location=device)
-    state_dict = (payload["model_state"]
-                  if isinstance(payload, dict) and "model_state" in payload else payload)
+    if getattr(args, "use_ema", False) and isinstance(payload, dict) and "ema_state" in payload:
+        state_dict = payload["ema_state"]
+        print("Loading EMA weights for main model (--use-ema).", file=sys.stderr)
+    elif isinstance(payload, dict) and "model_state" in payload:
+        state_dict = payload["model_state"]
+        if getattr(args, "use_ema", False):
+            print("WARNING: --use-ema requested but checkpoint has no 'ema_state'; "
+                  "using model_state.", file=sys.stderr)
+    else:
+        state_dict = payload
     architecture = _detect_architecture(state_dict)
     backbone = _detect_backbone(state_dict)
     head = _detect_head(state_dict, architecture)
