@@ -16,6 +16,25 @@ def select_target_layer(model, model_name: str):
         return model.backbone.conv_proj
     if model_name == "resnet":
         return model.backbone.layer4[-1]
+    if model_name == "foundation":
+        # Pathology foundation backbones expose a different attribute layout:
+        # - Phikon (HuggingFace ViT wrapped via _PhikonWrap.hf):
+        #     backbone.hf.embeddings.patch_embeddings.projection
+        #     Conv2d(3, 768, kernel=16, stride=16) → output (B, 768, 14, 14)
+        # - UNI (timm vit_large_patch16_224):
+        #     backbone.patch_embed.proj
+        #     Conv2d(3, 1024, kernel=16, stride=16) → output (B, 1024, 14, 14)
+        # Both produce (B, C, h, w) tensors that Score-CAM can hook the same way it
+        # hooks ViT's `conv_proj`.
+        backbone = model.backbone
+        if hasattr(backbone, "hf") and hasattr(backbone.hf, "embeddings"):
+            return backbone.hf.embeddings.patch_embeddings.projection  # Phikon
+        if hasattr(backbone, "patch_embed") and hasattr(backbone.patch_embed, "proj"):
+            return backbone.patch_embed.proj  # UNI / timm-style ViT
+        raise ValueError(
+            f"Foundation backbone type {type(backbone).__name__} not yet supported for Grad-CAM. "
+            f"Add a branch to select_target_layer() for its patch-projection module."
+        )
     raise ValueError(f"Unsupported model for Grad-CAM: {model_name}")
 
 
