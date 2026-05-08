@@ -167,7 +167,10 @@ def train_singlecell(
     label_smoothing: float = 0.05,
     lineage_aux_weight: float = 0.3,
     minority_weight: float = 0.3,
+    patience: int = 8,
+    min_epochs: int = 0,
     checkpoint_dir: Optional[Path] = None,
+    resume_path: Optional[Path] = None,
     log_every: int = 25,
 ):
     checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
@@ -204,9 +207,28 @@ def train_singlecell(
     best_score = -float("inf")
     best_state = None
     history = []
+    start_epoch = 1
+    no_improve = 0
+    min_epoch_floor = max(int(min_epochs), int(warmup_epochs) + 3)
 
-    global_step = 0
-    for epoch in range(1, epochs + 1):
+    # Resume support: load last_checkpoint.pt to continue training where it stopped.
+    if resume_path is not None and Path(resume_path).exists():
+        print(f"Resuming from {resume_path} ...", flush=True)
+        ckpt = torch.load(resume_path, map_location=device)
+        model.load_state_dict(ckpt["model_state"])
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "scheduler_state" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state"])
+        history = ckpt.get("history", [])
+        best_score = ckpt.get("best_score", best_score)
+        no_improve = int(ckpt.get("no_improve", 0))
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        print(f"  resumed at epoch {start_epoch} (best_score={best_score:.4f}, "
+              f"no_improve={no_improve})", flush=True)
+
+    global_step = max(0, (start_epoch - 1) * len(train_loader))
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         t0 = time.time()
         running_loss, running_n = 0.0, 0
@@ -257,6 +279,7 @@ def train_singlecell(
         )
         if score > best_score:
             best_score = score
+            no_improve = 0
             best_state = {
                 k: v.detach().cpu().clone()
                 for k, v in model.state_dict().items()
@@ -269,9 +292,35 @@ def train_singlecell(
                     "val_metrics": val_metrics,
                 }
                 torch.save(ckpt, checkpoint_dir / "best_checkpoint.pt")
+        else:
+            no_improve += 1
+            print(f"  no improvement for {no_improve}/{patience} epochs "
+                  f"(best={best_score:.4f})", flush=True)
+
         if checkpoint_dir:
+            # last_checkpoint.pt: overwritten every epoch — used for `--resume`
+            # after server reboot. Stores optimizer + scheduler state too so
+            # cosine LR schedule continues smoothly.
+            torch.save(
+                {
+                    "model_state": model.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "scheduler_state": scheduler.state_dict(),
+                    "epoch": epoch,
+                    "best_score": best_score,
+                    "no_improve": no_improve,
+                    "history": history,
+                },
+                checkpoint_dir / "last_checkpoint.pt",
+            )
             with (checkpoint_dir / "history.json").open("w", encoding="utf-8") as fp:
                 json.dump(history, fp, indent=2)
+
+        # Early stopping (after a min_epoch_floor warmup so we don't bail before LR has ramped).
+        if patience > 0 and no_improve >= patience and epoch >= min_epoch_floor:
+            print(f"Early stopping at epoch {epoch}: no improvement for "
+                  f"{no_improve} epochs (patience={patience}).", flush=True)
+            break
 
     if best_state is not None:
         model.load_state_dict(best_state)

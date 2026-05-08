@@ -56,11 +56,17 @@ def parse_args():
     p.add_argument("--label-smoothing", type=float, default=0.05)
     p.add_argument("--lineage-aux-weight", type=float, default=0.3)
     p.add_argument("--minority-weight", type=float, default=0.3)
+    p.add_argument("--patience", type=int, default=8,
+                   help="Early-stopping patience: stop if val score does not improve "
+                        "for this many consecutive epochs. Set to 0 to disable.")
+    p.add_argument("--min-epochs", type=int, default=0,
+                   help="Earliest epoch at which early-stopping may fire. "
+                        "Defaults to (warmup + small floor) inside the trainer.")
 
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
     p.add_argument("--metadata-dir", type=Path, default=None)
     p.add_argument("--tile-size", type=int, default=1024)
-    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--no-train-augment", action="store_true")
     p.add_argument("--no-stain-aug", action="store_true")
     p.add_argument("--neighbor-radius", type=float, default=80.0)
@@ -70,6 +76,13 @@ def parse_args():
 
     p.add_argument("--checkpoint-dir", type=Path,
                    default=Path("saved_models/cellgraph_m2"))
+    p.add_argument("--resume", type=Path, default=None,
+                   help="Path to last_checkpoint.pt to resume from. If omitted but "
+                        "<checkpoint-dir>/last_checkpoint.pt exists, it is used "
+                        "automatically. Pass --no-auto-resume to start over.")
+    p.add_argument("--no-auto-resume", action="store_true",
+                   help="Disable the auto-resume convenience: start fresh even when "
+                        "<checkpoint-dir>/last_checkpoint.pt exists.")
     p.add_argument("--log-every", type=int, default=25)
 
     # tilegraph (M5) specific
@@ -93,10 +106,24 @@ def _flat_offsets_from_counts(subtype_counts):
     return offsets
 
 
+def _resolve_resume(args) -> Path | None:
+    if args.resume is not None:
+        return args.resume
+    if args.no_auto_resume:
+        return None
+    auto = args.checkpoint_dir / "last_checkpoint.pt"
+    if auto.exists():
+        print(f"[auto-resume] found {auto}; will resume. "
+              f"Use --no-auto-resume to start fresh.", flush=True)
+        return auto
+    return None
+
+
 def main():
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device} | phase: {args.phase}", flush=True)
+    resume_path = _resolve_resume(args)
 
     if args.phase == "singlecell":
         print("Building single-cell dataset / loaders ...", flush=True)
@@ -144,7 +171,10 @@ def main():
             label_smoothing=args.label_smoothing,
             lineage_aux_weight=args.lineage_aux_weight,
             minority_weight=args.minority_weight,
+            patience=args.patience,
+            min_epochs=args.min_epochs,
             checkpoint_dir=args.checkpoint_dir,
+            resume_path=resume_path,
             log_every=args.log_every,
         )
     else:
@@ -200,12 +230,15 @@ def main():
             label_smoothing=args.label_smoothing,
             lineage_aux_weight=args.lineage_aux_weight,
             minority_weight=args.minority_weight,
+            patience=args.patience,
+            min_epochs=args.min_epochs,
             ssl_mask_ratio=args.ssl_mask_ratio,
             ssl_weight=args.ssl_weight,
             ssl_warmup_epochs=args.ssl_warmup_epochs,
             ema_decay=args.ema_decay,
             use_ema=not args.no_ema,
             checkpoint_dir=args.checkpoint_dir,
+            resume_path=resume_path,
             log_every=args.log_every,
         )
 

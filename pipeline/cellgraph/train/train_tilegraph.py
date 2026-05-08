@@ -152,6 +152,8 @@ def train_tilegraph(
     label_smoothing: float = 0.05,
     lineage_aux_weight: float = 0.3,
     minority_weight: float = 0.3,
+    patience: int = 8,
+    min_epochs: int = 0,
     # M5 specifics
     ssl_mask_ratio: float = 0.20,
     ssl_weight: float = 0.5,
@@ -160,6 +162,7 @@ def train_tilegraph(
     use_ema: bool = True,
     # IO
     checkpoint_dir: Optional[Path] = None,
+    resume_path: Optional[Path] = None,
     log_every: int = 10,
 ):
     checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
@@ -199,8 +202,30 @@ def train_tilegraph(
     best_score = -float("inf")
     best_state, best_ema_state = None, None
     history = []
+    start_epoch = 1
+    no_improve = 0
+    min_epoch_floor = max(int(min_epochs),
+                          int(warmup_epochs) + int(ssl_warmup_epochs) + 2)
 
-    for epoch in range(1, epochs + 1):
+    # Resume from last_checkpoint.pt if requested.
+    if resume_path is not None and Path(resume_path).exists():
+        print(f"Resuming from {resume_path} ...", flush=True)
+        ckpt = torch.load(resume_path, map_location=device)
+        model.load_state_dict(ckpt["model_state"])
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "scheduler_state" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state"])
+        if ema is not None and "ema_state" in ckpt and ckpt["ema_state"] is not None:
+            ema.module.load_state_dict(ckpt["ema_state"])
+        history = ckpt.get("history", [])
+        best_score = ckpt.get("best_score", best_score)
+        no_improve = int(ckpt.get("no_improve", 0))
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        print(f"  resumed at epoch {start_epoch} (best_score={best_score:.4f}, "
+              f"no_improve={no_improve})", flush=True)
+
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         t0 = time.time()
         running = {"loss": 0.0, "main": 0.0, "lin": 0.0, "ssl": 0.0, "n": 0}
@@ -282,6 +307,7 @@ def train_tilegraph(
 
         if score > best_score:
             best_score = score
+            no_improve = 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             if ema:
                 best_ema_state = {k: v.detach().cpu().clone() for k, v in ema.module.state_dict().items()}
@@ -294,10 +320,33 @@ def train_tilegraph(
                     "val_metrics": val_metrics,
                 }
                 torch.save(ckpt, checkpoint_dir / "best_checkpoint.pt")
+        else:
+            no_improve += 1
+            print(f"  no improvement for {no_improve}/{patience} epochs "
+                  f"(best={best_score:.4f})", flush=True)
 
         if checkpoint_dir:
+            # last_checkpoint.pt: overwritten every epoch — used for `--resume`.
+            torch.save(
+                {
+                    "model_state": model.state_dict(),
+                    "ema_state": ema.module.state_dict() if ema is not None else None,
+                    "optimizer_state": optimizer.state_dict(),
+                    "scheduler_state": scheduler.state_dict(),
+                    "epoch": epoch,
+                    "best_score": best_score,
+                    "no_improve": no_improve,
+                    "history": history,
+                },
+                checkpoint_dir / "last_checkpoint.pt",
+            )
             with (checkpoint_dir / "history.json").open("w", encoding="utf-8") as fp:
                 json.dump(history, fp, indent=2)
+
+        if patience > 0 and no_improve >= patience and epoch >= min_epoch_floor:
+            print(f"Early stopping at epoch {epoch}: no improvement for "
+                  f"{no_improve} epochs (patience={patience}).", flush=True)
+            break
 
     # Restore best
     if best_state is not None:
