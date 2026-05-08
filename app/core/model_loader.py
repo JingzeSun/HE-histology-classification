@@ -15,13 +15,29 @@ from .config import DEVICE, PROJECT_ROOT, SAVED_MODELS_ROOT
 from .registry import ModelEntry
 
 
-# Use st.cache_resource when running under Streamlit; no-op otherwise.
-try:
-    import streamlit as st
-    _cache = st.cache_resource(show_spinner="Loading model…")
-except ImportError:
-    def _cache(fn):
-        return fn
+# Cache strategy:
+#   - Inside Streamlit runtime (the app) → use st.cache_resource so the cache
+#     survives across reruns and shows a spinner.
+#   - Outside Streamlit (scripts like evaluate_cam_focus) → use stdlib
+#     lru_cache. Streamlit's caching machinery silently no-ops without a
+#     runtime, which made the eval script reload the model 200 times.
+def _build_cache_decorator():
+    try:
+        import streamlit as st
+        try:
+            from streamlit.runtime import exists as _st_runtime_exists
+            in_streamlit = bool(_st_runtime_exists())
+        except Exception:
+            in_streamlit = False
+        if in_streamlit:
+            return st.cache_resource(show_spinner="Loading model…")
+    except ImportError:
+        pass
+    from functools import lru_cache
+    return lru_cache(maxsize=None)
+
+
+_cache = _build_cache_decorator()
 
 
 # Where HF-pulled checkpoints get cached on disk
