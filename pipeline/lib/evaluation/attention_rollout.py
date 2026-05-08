@@ -61,13 +61,22 @@ def _detect_vit_kind(model) -> str:
 # ---------------------------------------------------------------------------
 
 def _phikon_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
-    """For Phikon: capture attention probabilities by monkey-patching each
-    HF self-attention block's forward to force ``output_attentions=True``
-    locally. Relying on HF's top-level ``output_attentions=True`` kwarg can
-    silently produce an empty attentions tuple under some configurations
-    (LoRA-wrapped query/value, custom wrappers, version skew); patching
-    each attention module is robust regardless.
+    """For Phikon: capture attention probabilities **manually** by computing
+    softmax(Q·Kᵀ / √d) inside a forward pre-hook on each self-attention block.
+
+    Why manual instead of relying on ``output_attentions=True``:
+        Newer ``transformers`` versions default to SDPA (PyTorch's
+        ``scaled_dot_product_attention``) which does NOT return attention
+        weights even when ``output_attentions=True`` is passed — it just
+        emits a warning and silently sets the attentions to None. Eager
+        attention mode would work but switching the backend per-layer is
+        version-specific. Computing Q·Kᵀ softmax ourselves with the layer's
+        own ``query`` and ``key`` projections is robust regardless of
+        attention backend, and naturally includes any LoRA modulation
+        because the projections themselves are LoRA-wrapped.
     """
+    import math
+
     hf = model.backbone.hf
     if not hasattr(hf, "encoder") or not hasattr(hf.encoder, "layer"):
         raise RuntimeError(
@@ -76,41 +85,36 @@ def _phikon_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
         )
 
     captured: List[torch.Tensor] = []
-    originals = []
+    handles = []
+
+    def make_capture_hook(attn_module):
+        def hook(module, inputs):
+            # `inputs[0]` is hidden_states (B, N, hidden_dim).
+            hidden_states = inputs[0]
+            # Use the layer's own (LoRA-wrapped) projections + transpose helper.
+            q = attn_module.transpose_for_scores(attn_module.query(hidden_states))
+            k = attn_module.transpose_for_scores(attn_module.key(hidden_states))
+            # (B, H, N, N)
+            attn_scores = (q @ k.transpose(-2, -1)) / math.sqrt(attn_module.attention_head_size)
+            attn_probs = torch.softmax(attn_scores, dim=-1)
+            captured.append(attn_probs.detach())
+        return hook
 
     for layer in hf.encoder.layer:
-        attn_module = layer.attention.attention   # ViTSelfAttention
-        originals.append(attn_module.forward)
-
-        def make_patched(orig_fwd):
-            def patched(*args, **kwargs):
-                # Force the inner attention to return attention_probs.
-                kwargs["output_attentions"] = True
-                outputs = orig_fwd(*args, **kwargs)
-                # outputs = (context_layer, attention_probs) when
-                # output_attentions=True. Capture the probs.
-                if isinstance(outputs, tuple) and len(outputs) >= 2:
-                    captured.append(outputs[1].detach())
-                # Return only context_layer in a 1-tuple so the caller
-                # (ViTLayer) sees the same shape as the unpatched path
-                # would have without output_attentions.
-                return (outputs[0],)
-            return patched
-
-        attn_module.forward = make_patched(attn_module.forward)
+        attn_module = layer.attention.attention
+        handles.append(attn_module.register_forward_pre_hook(make_capture_hook(attn_module)))
 
     try:
         with torch.no_grad():
             _ = model(x)   # full forward triggers every layer
     finally:
-        for layer, orig in zip(hf.encoder.layer, originals):
-            layer.attention.attention.forward = orig
+        for h in handles:
+            h.remove()
 
     if not captured:
         raise RuntimeError(
             "Attention rollout: no attention probs captured from Phikon. "
-            "Patches may not have fired — check that model.backbone.hf.encoder.layer "
-            "is the ModuleList of transformer blocks for this transformers version."
+            "Pre-hooks did not fire — check model.backbone.hf.encoder.layer."
         )
     return captured
 
