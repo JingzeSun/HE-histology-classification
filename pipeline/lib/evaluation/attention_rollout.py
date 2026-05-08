@@ -1,0 +1,202 @@
+"""Attention rollout for ViT-based models (Abnar & Zuidema, ACL 2020).
+
+Score-CAM and Grad-CAM operate on (C, H, W) feature maps and produce
+near-uniform heat when targeted at a ViT's patch-embed layer (the only
+spatially-shaped intermediate). To get a meaningful "where does the model
+attend?" map for ViT, we need attention information from the deep
+transformer blocks — but those output (B, seq, dim) tokens, not spatial
+maps.
+
+Attention rollout solves this by:
+    1. capturing per-layer attention probabilities A_l ∈ (B, heads, seq, seq);
+    2. fusing heads (mean by default);
+    3. accounting for the residual connection: A'_l = (A_l + I) / 2,
+       renormalised so each row sums to 1;
+    4. multiplying through layers to get the cumulative attention flow:
+       A_total = A'_L · A'_{L-1} · … · A'_1;
+    5. taking the CLS-to-patch row, reshaping (seq-1) → (grid, grid) →
+       upsampling to (224, 224).
+
+Supported backbones (detected automatically):
+    - Phikon (HF AutoModel-wrapped via _PhikonWrap.hf) — captured via
+      ``hf(pixel_values=x, output_attentions=True)``.
+    - Torchvision ViT-B/16 (e.g. StagewiseViT.backbone) — captured by
+      temporarily monkey-patching each ``EncoderBlock.forward`` so its
+      ``MultiheadAttention`` is called with ``need_weights=True``.
+
+Usage:
+    cam, target_idx = attention_rollout(model, x, target_index=None)
+    # cam: (224, 224) float32 in [0, 1]
+"""
+from __future__ import annotations
+
+from typing import List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
+# ---------------------------------------------------------------------------
+# Backbone detection
+# ---------------------------------------------------------------------------
+
+def _detect_vit_kind(model) -> str:
+    """Return 'phikon' / 'torchvision_vit' / raise."""
+    if hasattr(model, "backbone"):
+        bb = model.backbone
+        if hasattr(bb, "hf") and hasattr(bb.hf, "encoder"):
+            return "phikon"
+        if hasattr(bb, "encoder") and hasattr(bb.encoder, "layers"):
+            return "torchvision_vit"
+    raise ValueError(
+        f"Cannot identify ViT-style backbone for attention rollout. "
+        f"Model type: {type(model).__name__}; "
+        f"backbone: {type(getattr(model, 'backbone', None)).__name__}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-backbone attention capture
+# ---------------------------------------------------------------------------
+
+def _phikon_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
+    """For Phikon: HF model accepts output_attentions=True and returns the
+    per-layer attention probabilities directly. No hooks needed.
+    """
+    hf = model.backbone.hf
+    with torch.no_grad():
+        out = hf(pixel_values=x, output_attentions=True)
+    return list(out.attentions)   # tuple → list of (B, heads, seq, seq)
+
+
+def _torchvision_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
+    """Capture attention weights for each torchvision ``EncoderBlock`` by
+    monkey-patching its forward to call ``self_attention`` with
+    ``need_weights=True``. Restored on exit so the model is unchanged.
+    """
+    backbone = model.backbone
+    captured: List[torch.Tensor] = []
+    originals: List[callable] = []
+
+    for block in backbone.encoder.layers:
+        originals.append(block.forward)
+
+        def make_patched(blk):
+            def patched(input):
+                xx = blk.ln_1(input)
+                attn_out, attn_w = blk.self_attention(
+                    xx, xx, xx,
+                    need_weights=True,
+                    average_attn_weights=False,
+                )
+                captured.append(attn_w.detach())
+                attn_out = blk.dropout(attn_out)
+                xx = attn_out + input
+                yy = blk.ln_2(xx)
+                yy = blk.mlp(yy)
+                return xx + yy
+            return patched
+
+        block.forward = make_patched(block)
+
+    try:
+        with torch.no_grad():
+            _ = model(x)
+    finally:
+        for block, orig in zip(backbone.encoder.layers, originals):
+            block.forward = orig
+
+    return captured
+
+
+# ---------------------------------------------------------------------------
+# Rollout math
+# ---------------------------------------------------------------------------
+
+def _compute_rollout(attentions: List[torch.Tensor],
+                     head_fusion: str = "mean") -> torch.Tensor:
+    """Multiply residual-corrected per-layer attention matrices.
+
+    Args:
+        attentions: list of (B, num_heads, seq, seq), one per layer.
+        head_fusion: 'mean' / 'max' / 'min'.
+
+    Returns:
+        (B, seq, seq) — cumulative attention flow.
+    """
+    fused: List[torch.Tensor] = []
+    for attn in attentions:
+        if head_fusion == "mean":
+            fused.append(attn.mean(dim=1))
+        elif head_fusion == "max":
+            fused.append(attn.max(dim=1).values)
+        elif head_fusion == "min":
+            fused.append(attn.min(dim=1).values)
+        else:
+            raise ValueError(f"Unknown head_fusion: {head_fusion}")
+
+    B, seq, _ = fused[0].shape
+    I = torch.eye(seq, device=fused[0].device, dtype=fused[0].dtype)
+    result = I.unsqueeze(0).expand(B, -1, -1).clone()
+    for f in fused:
+        a = (f + I) / 2.0
+        a = a / a.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        result = a @ result
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+def attention_rollout(model, x: torch.Tensor,
+                      target_index: Optional[int] = None,
+                      head_fusion: str = "mean") -> Tuple[np.ndarray, int]:
+    """Compute attention-rollout heat map for a ViT-based model.
+
+    Note: rollout is class-agnostic — it shows which patches the CLS token
+    attends to overall, regardless of target class. ``target_index`` is
+    accepted only for API compatibility with Score-/Grad-CAM and is computed
+    from the model's prediction if None.
+
+    Returns:
+        cam: (224, 224) float32 in [0, 1]
+        target_index: int, the predicted (or supplied) class index.
+    """
+    kind = _detect_vit_kind(model)
+    if kind == "phikon":
+        attentions = _phikon_attentions(model, x)
+    else:
+        attentions = _torchvision_attentions(model, x)
+
+    rollout = _compute_rollout(attentions, head_fusion=head_fusion)
+    # CLS-to-patch row from sample 0:
+    cls_to_patch = rollout[0, 0, 1:]                # (seq-1,)
+    seq_len = int(cls_to_patch.numel())
+    grid_size = int(round(seq_len ** 0.5))
+    if grid_size * grid_size != seq_len:
+        raise RuntimeError(
+            f"Patch grid not square: seq-1={seq_len} (expected 14×14=196 for "
+            f"ViT-B/16 at 224 input)."
+        )
+
+    patch_grid = cls_to_patch.reshape(1, 1, grid_size, grid_size).float()
+    cam_t = F.interpolate(patch_grid, size=(224, 224),
+                          mode="bilinear", align_corners=False).squeeze()
+    cam = cam_t.cpu().numpy()
+
+    cmin, cmax = float(cam.min()), float(cam.max())
+    if cmax > cmin:
+        cam = (cam - cmin) / (cmax - cmin)
+    else:
+        cam = np.zeros_like(cam)
+    cam = cam.astype(np.float32)
+
+    if target_index is None:
+        with torch.no_grad():
+            output = model(x)
+            logits = output["lineage"] if isinstance(output, dict) else output
+            target_index = int(torch.argmax(logits, dim=1)[0])
+
+    return cam, int(target_index)
