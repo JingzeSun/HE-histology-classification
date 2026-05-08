@@ -231,7 +231,10 @@ def load_stagewise_quartet(l1_ckpt_path_str: str) -> dict:
         if "classifier.weight" in sd:
             from pipeline.stagewise.model import create_stagewise_model
             num_classes = int(sd["classifier.weight"].shape[0])
-            model = create_stagewise_model(num_classes=num_classes)
+            # Jianhao's create_stagewise_model defaults to ResNet18; we land
+            # in this branch only when the ckpt is the older StagewiseViT
+            # (classifier.weight pattern), so force backbone="vit".
+            model = create_stagewise_model(num_classes=num_classes, backbone="vit")
             model.load_state_dict(sd, strict=True)
             return model.eval().to(DEVICE)
 
