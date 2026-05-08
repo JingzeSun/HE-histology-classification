@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Optional
 
 import numpy as np
 import torch
@@ -49,7 +50,8 @@ class MockPredictor(Predictor):
     Lets us click through the UI before any real checkpoint exists.
     """
 
-    def predict(self, image: Image.Image, with_cam: bool = True) -> PredictionResult:
+    def predict(self, image: Image.Image, with_cam: bool = True,
+                **_unused) -> PredictionResult:
         rng = np.random.default_rng(seed=hash(image.tobytes()) % (2**32))
 
         lineage_logits = rng.normal(size=3)
@@ -93,14 +95,38 @@ class E2EPredictor(Predictor):
     "image-only" eval row in MODEL_DEPLOYMENT.md.
     """
 
-    def predict(self, image: Image.Image, with_cam: bool = True) -> PredictionResult:
-        from .model_loader import load_for_entry
+    def predict(self, image: Image.Image, with_cam: bool = True,
+                cell_id: Optional[int] = None,
+                spatial_vec: Optional[np.ndarray] = None) -> PredictionResult:
+        from .model_loader import load_for_entry, load_spatial_lookup
 
         model = load_for_entry(self.entry)
 
         x = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+
+        # Resolve spatial input. Priority: explicit `spatial_vec` > cell_id lookup
+        # > zeros (model auto-fills if spatial_dim > 0).
+        spatial_used = False
+        spatial_t = None
+        model_spatial_dim = int(getattr(model, "spatial_dim", 0))
+        if model_spatial_dim > 0:
+            if spatial_vec is not None:
+                spatial_t = torch.from_numpy(np.asarray(spatial_vec, dtype=np.float32)
+                                             ).unsqueeze(0).to(DEVICE)
+                spatial_used = True
+            elif cell_id is not None:
+                lookup = load_spatial_lookup()
+                vec = lookup.get(int(cell_id)) if lookup else None
+                if vec is not None:
+                    spatial_t = torch.from_numpy(np.asarray(vec, dtype=np.float32)
+                                                 ).unsqueeze(0).to(DEVICE)
+                    spatial_used = True
+
         with torch.no_grad():
-            out = model(x)   # spatial=None → handled inside the model
+            if spatial_t is not None:
+                out = model(x, spatial=spatial_t)
+            else:
+                out = model(x)   # spatial=None → model auto-zeros if spatial_dim > 0
 
         lineage_logits = out["lineage"][0].cpu().numpy()       # (3,)
         flat_logits = out["flat_logits"][0].cpu().numpy()      # (13,)
@@ -126,7 +152,9 @@ class E2EPredictor(Predictor):
         subtype_pred = int(subtype_probs_global.argmax())
         lineage_pred = lineage_of_subtype(subtype_pred)
 
-        cam = _phikon_score_cam(model, x, target_lineage=lineage_pred) if with_cam else None
+        cam = (_compute_cam(model, x, target_lineage=lineage_pred,
+                            backbone=self.entry.backbone)
+               if with_cam else None)
 
         result = PredictionResult(
             lineage_probs=lineage_probs,
@@ -142,6 +170,8 @@ class E2EPredictor(Predictor):
                 "flat_blend": self.entry.flat_blend_weight,
                 "aux_threshold": self.aux_fusion_threshold,
                 "aux_fired": aux_used,
+                "spatial_used": spatial_used,
+                "spatial_dim": model_spatial_dim,
             },
         )
         result.validate()
@@ -172,7 +202,8 @@ class StagewisePredictor(Predictor):
     # Jianhao L2 Stromal: alphabetical happens to match SUBTYPES_FLAT[8:13].
     _L2_STROMAL_PERM = (0, 1, 2, 3, 4)
 
-    def predict(self, image: Image.Image, with_cam: bool = True) -> PredictionResult:
+    def predict(self, image: Image.Image, with_cam: bool = True,
+                **_unused) -> PredictionResult:
         from .model_loader import load_for_entry
 
         models = load_for_entry(self.entry)   # dict: l1, tumour, immune, stromal
@@ -222,7 +253,8 @@ class StagewisePredictor(Predictor):
 
 
 class FlatPredictor(Predictor):
-    def predict(self, image: Image.Image, with_cam: bool = True) -> PredictionResult:
+    def predict(self, image: Image.Image, with_cam: bool = True,
+                **_unused) -> PredictionResult:
         raise NotImplementedError("FlatPredictor pending source decision")
 
 
@@ -281,20 +313,42 @@ def _apply_aux_imm_str(
     return fused, True
 
 
-def _phikon_score_cam(model, x: torch.Tensor, target_lineage: int) -> np.ndarray:
-    """Score-CAM heatmap for the predicted lineage class.
+def _compute_cam(model, x: torch.Tensor, target_lineage: int,
+                 backbone: BackboneKind) -> np.ndarray:
+    """Pick the right CAM method based on backbone kind.
 
-    Targets the patch-embedding conv inside the Phikon backbone, which yields
-    a (768, 14, 14) feature map. ScoreCAM picks top-64 channels and does ~4
-    batched forwards. On CPU this is the slow part of a single prediction.
+    - **ViT / Phikon / UNI** → Score-CAM (gradient-free, masked-input averaging
+      on patch-embedding feature map). Grad-CAM is unstable on attention-only
+      ViT branches because there's no natural spatial conv to backprop through.
+    - **ResNet / MobileNet** → Grad-CAM (gradient-based, much faster on CNN
+      stacks; the spatial conv feature map at the last block is well-formed).
 
-    Returns a (224, 224) float32 array in [0, 1].
+    Returns a (224, 224) float32 array in [0, 1] for the predicted lineage.
     """
-    from pipeline.lib.evaluation.gradcam import ScoreCAM, select_target_layer
+    from pipeline.lib.evaluation.gradcam import (
+        GradCAM, ScoreCAM, select_target_layer,
+    )
 
-    target_layer = select_target_layer(model, "foundation")
-    cam_fn = ScoreCAM(model, target_layer, batch_size=16, top_k=64)
-    cam, _ = cam_fn(x, target_index=target_lineage)
+    # Map app's BackboneKind to the gradcam helper's model-name argument.
+    model_name = {
+        "phikon": "foundation",
+        "uni": "foundation",
+        "vit": "vit",
+        "resnet": "resnet",
+        "mobilenet": "mobilenet",
+    }[backbone]
+
+    target_layer = select_target_layer(model, model_name)
+
+    if backbone in ("phikon", "uni", "vit"):
+        cam_fn = ScoreCAM(model, target_layer, batch_size=16, top_k=64)
+    else:  # resnet / mobilenet
+        cam_fn = GradCAM(model, target_layer)
+
+    try:
+        cam, _ = cam_fn(x, target_index=target_lineage)
+    finally:
+        cam_fn.release()
     return cam.astype(np.float32)
 
 

@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from .config import DEVICE, SAVED_MODELS_ROOT
+from .config import DEVICE, PROJECT_ROOT, SAVED_MODELS_ROOT
 from .registry import ModelEntry
 
 
@@ -76,6 +76,29 @@ def resolve_ckpt(
     raise FileNotFoundError(
         f"No local file at {local} and no HF metadata on the registry entry."
     )
+
+
+@_cache
+def load_spatial_lookup(cbr_path_str: str | None = None) -> dict:
+    """Build the 5-dim spatial-neighbourhood lookup once per process.
+
+    Returns dict[cell_id → np.ndarray(5,)]. If cbr.csv is missing returns an
+    empty dict — predictor falls back to zero-vector and the spatial path
+    becomes a no-op (matches the 0.5878 image-only Phikon mode).
+
+    Cached, so the multi-second cbr.csv parse only happens once.
+    """
+    if cbr_path_str is None:
+        cbr_path = PROJECT_ROOT / "Data" / "metadata_code" / "cbr.csv"
+    else:
+        cbr_path = Path(cbr_path_str)
+    if not cbr_path.exists():
+        print(f"[model_loader] cbr.csv not found at {cbr_path}; spatial features disabled.",
+              flush=True)
+        return {}
+    from pipeline.lib.spatial_features import build_spatial_feature_lookup
+    print(f"[model_loader] Building spatial lookup from {cbr_path}...", flush=True)
+    return build_spatial_feature_lookup(cbr_path)
 
 
 @_cache

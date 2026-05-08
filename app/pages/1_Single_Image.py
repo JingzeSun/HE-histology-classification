@@ -34,29 +34,43 @@ demo_choice = st.selectbox(
 )
 
 image: Image.Image | None = None
+image_filename: str | None = None
 if uploaded is not None:
     image = Image.open(uploaded).convert("RGB")
+    image_filename = uploaded.name
 elif demo_choice != "(none)":
-    image = Image.open(demo_dir / demo_choice).convert("RGB")
+    demo_path = demo_dir / demo_choice
+    image = Image.open(demo_path).convert("RGB")
+    image_filename = demo_path.name
 
 if image is None:
     st.stop()
 
+# Extract cell_id from filename (`cell_<id>_100.png`) to enable the spatial
+# branch when the user toggles "Spatial features" and the model has spatial_dim>0.
+cell_id: int | None = None
+if cfg.use_spatial and image_filename:
+    from pipeline.lib.data_utils import extract_cell_id
+    cell_id = extract_cell_id(Path(image_filename))
+
 aux_thr = cfg.aux_fusion_threshold if cfg.aux_fusion_on else 0.0
+predict_kwargs = {"with_cam": True}
+if cell_id is not None:
+    predict_kwargs["cell_id"] = cell_id
 try:
     predictor = get_predictor(
         cfg.pipeline, cfg.backbone,
         use_mock=cfg.use_mock,
         aux_fusion_threshold=aux_thr,
     )
-    result = predictor.predict(image, with_cam=True)
+    result = predictor.predict(image, **predict_kwargs)
 except NotImplementedError:
     predictor = get_predictor(
         cfg.pipeline, cfg.backbone,
         use_mock=True,
         aux_fusion_threshold=aux_thr,
     )
-    result = predictor.predict(image, with_cam=True)
+    result = predictor.predict(image, **predict_kwargs)
 
 left, right = st.columns(2)
 with left:

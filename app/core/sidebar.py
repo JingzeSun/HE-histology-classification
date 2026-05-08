@@ -58,6 +58,11 @@ def render_sidebar() -> AppConfig:
         "Try 0.10–0.15 to defer Imm/Str ties to the aux head; >0.20 hurts Endothelial."
     )
     use_spatial = st.sidebar.toggle("Spatial features", value=False)
+    st.sidebar.caption(
+        "On: extracts cell_id from filename, looks up 5-dim neighbourhood "
+        "features in Data/metadata_code/cbr.csv, passes to phikon model "
+        "(0.5878 → 0.6118 acc on test). Off: zero-vector fallback."
+    )
 
     cfg = AppConfig(
         pipeline=pipeline,
