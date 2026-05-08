@@ -256,70 +256,78 @@ def _build_stagewise_resnet18(num_classes: int):
     return model
 
 
-@_cache
-def load_stagewise_quartet(l1_ckpt_path_str: str) -> dict:
-    """Load the 4 stagewise checkpoints (L1 + 3 L2) sitting in one directory.
+_L2_TASK_SUBDIRS = {
+    # find_sibling prefix → list of candidate subdir names (try in order).
+    # Stagewise training writes British 'tumour'; Jianhao's HF upload uses
+    # American 'tumor' — we accept both.
+    "l2_tumor":   ("l2_tumour", "l2_tumour_subtype", "l2_tumor"),
+    "l2_immune":  ("l2_immune", "l2_immune_subtype"),
+    "l2_stromal": ("l2_stromal", "l2_stromal_subtype"),
+}
 
-    Convention (matches Jianhao's upload):
-        <dir>/l1_lineage_*.pth   ← 3-class lineage head (path passed in)
-        <dir>/l2_tumor_*.pth     ← 4-class tumour subtypes (US spelling!)
-        <dir>/l2_immune_*.pth    ← 4-class immune subtypes (13-class schema)
-        <dir>/l2_stromal_*.pth   ← 5-class stromal subtypes
 
-    Architecture auto-detected from the state_dict keys:
-      - top-level `fc.weight` + `conv1.weight`  → vanilla torchvision ResNet18
-      - top-level `classifier.weight` + `backbone.*` → StagewiseViT (project's own)
+def _find_stagewise_sibling(l1_path: Path, prefix: str) -> Path:
+    """Resolve the L2 sibling for a given prefix across both stagewise layouts.
+
+    Layout A (Jianhao flat .pth):
+        saved_models/stagewise/l1_lineage_best_acc_model.pth
+        saved_models/stagewise/l2_tumor_best_model.pth          ← sibling
+
+    Layout B (subfolder, our spatial / phikon training output):
+        saved_models/stagewise_spatial/l1_lineage/best_checkpoint.pt
+        saved_models/stagewise_spatial/l2_tumour/best_checkpoint.pt   ← sibling
     """
-    l1_path = Path(l1_ckpt_path_str)
     sib_dir = l1_path.parent
 
-    def _find_sibling(prefix: str) -> Path:
-        for ext in ("*.pth", "*.pt"):
-            for p in sib_dir.glob(f"{prefix}_{ext}"):
-                return p
-        raise FileNotFoundError(
-            f"Stagewise sibling not found: expected {prefix}_*.pth/.pt in {sib_dir}"
-        )
+    # Layout A: glob `<prefix>_*.pth/.pt` in the L1's own directory.
+    for ext in ("*.pth", "*.pt"):
+        for p in sib_dir.glob(f"{prefix}_{ext}"):
+            return p
 
-    def _extract_sd(payload):
-        if isinstance(payload, dict):
-            for key in ("model_state_dict", "state_dict", "model_state", "model"):
-                if key in payload and isinstance(payload[key], dict):
-                    return payload[key]
-        return payload
+    # Layout B: look in <grandparent>/<task>/best_checkpoint.pt for any of the
+    # known task subdir spellings.
+    grandparent = sib_dir.parent
+    for subdir_name in _L2_TASK_SUBDIRS.get(prefix, ()):
+        for cand_name in ("best_checkpoint.pt", "best_model.pth", "best_model.pt"):
+            cand = grandparent / subdir_name / cand_name
+            if cand.exists():
+                return cand
 
-    def _load_one(path: Path) -> Any:
-        sd = _extract_sd(torch.load(path, map_location=DEVICE))
+    raise FileNotFoundError(
+        f"Stagewise sibling not found. Tried\n"
+        f"  Layout A: {prefix}_*.pth/.pt in {sib_dir}\n"
+        f"  Layout B: {grandparent}/{{{','.join(_L2_TASK_SUBDIRS.get(prefix, ()))}}}/"
+        f"{{best_checkpoint.pt, best_model.pth, best_model.pt}}"
+    )
 
-        # Vanilla torchvision ResNet18 (Jianhao): top-level fc.weight + conv1.weight
-        if "fc.weight" in sd and "conv1.weight" in sd:
-            num_classes = int(sd["fc.weight"].shape[0])
-            model = _build_stagewise_resnet18(num_classes)
-            model.load_state_dict(sd, strict=True)
-            return model.eval().to(DEVICE)
 
-        # Project's StagewiseViT: classifier.weight + backbone.*
-        if "classifier.weight" in sd:
-            from pipeline.stagewise.model import create_stagewise_model
-            num_classes = int(sd["classifier.weight"].shape[0])
-            # Jianhao's create_stagewise_model defaults to ResNet18; we land
-            # in this branch only when the ckpt is the older StagewiseViT
-            # (classifier.weight pattern), so force backbone="vit".
-            model = create_stagewise_model(num_classes=num_classes, backbone="vit")
-            model.load_state_dict(sd, strict=True)
-            return model.eval().to(DEVICE)
+@_cache
+def load_stagewise_quartet(l1_ckpt_path_str: str) -> dict:
+    """Load the 4 stagewise checkpoints (L1 + 3 L2).
 
-        raise ValueError(
-            f"Unrecognised stagewise ckpt format in {path}. "
-            f"Expected either vanilla torchvision ResNet18 (fc.weight) or "
-            f"StagewiseViT (classifier.weight). Top keys: {list(sd.keys())[:5]}"
-        )
+    Layout-agnostic — accepts both Jianhao's flat `.pth` files in a single
+    directory and our subfolder `best_checkpoint.pt` files. Architecture is
+    auto-detected from each ckpt's state_dict via
+    `pipeline.stagewise.e2e_test._load_stagewise_model`, which already
+    handles vanilla ResNet18 / `_ResNet18Spatial` / `_ResNet18L1Aux` /
+    `StagewiseViT` / `_PhikonStagewise`.
+    """
+    from pipeline.stagewise.e2e_test import _load_stagewise_model
+
+    l1_path = Path(l1_ckpt_path_str)
+    splits_dir = PROJECT_ROOT / "pipeline" / "stagewise" / "splits"
+
+    def _load(path: Path, task_hint: str):
+        # _load_stagewise_model returns:
+        # (model, class_names, task, backbone, spatial_dim, has_aux)
+        model, *_ = _load_stagewise_model(path, DEVICE, task_hint, splits_dir)
+        return model
 
     return {
-        "l1": _load_one(l1_path),                            # (B, 3)
-        "tumour": _load_one(_find_sibling("l2_tumor")),      # (B, 4)
-        "immune": _load_one(_find_sibling("l2_immune")),     # (B, 4)
-        "stromal": _load_one(_find_sibling("l2_stromal")),   # (B, 5)
+        "l1":      _load(l1_path,                                          "l1_lineage"),
+        "tumour":  _load(_find_stagewise_sibling(l1_path, "l2_tumor"),     "l2_tumour"),
+        "immune":  _load(_find_stagewise_sibling(l1_path, "l2_immune"),    "l2_immune"),
+        "stromal": _load(_find_stagewise_sibling(l1_path, "l2_stromal"),   "l2_stromal"),
     }
 
 
