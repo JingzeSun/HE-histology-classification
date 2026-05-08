@@ -16,7 +16,10 @@ class ModelEntry:
     ckpt_path: Path                # local-first; HF used as fallback when missing
     label: str = ""
     hf_repo: Optional[str] = None       # e.g. "jsun0632/data3888-image-13"
-    hf_filename: Optional[str] = None   # path inside the repo
+    hf_filename: Optional[str] = None   # path inside the repo (the "entry" ckpt)
+    hf_aux_filenames: Tuple[str, ...] = ()   # companion files for multi-ckpt
+                                              # pipelines (e.g. stagewise L2s);
+                                              # downloaded into the same local dir.
 
     # Inference-time knobs (per-checkpoint behaviour)
     routing: str = "hard"               # "soft" for phikon hierarchical
@@ -68,11 +71,23 @@ MODEL_REGISTRY: List[ModelEntry] = [
         ckpt_path=SAVED_MODELS_ROOT / "stagewise_vit" / "l1_lineage" / "best_checkpoint.pt",
         label="stagewise · ViT",
     ),
+    # Jianhao's stagewise (ResNet18, 4 ckpts in one dir, 13-class schema).
+    # L1 path here is the lineage head; L2s are siblings with naming
+    # `l2_{tumor,immune,stromal}_best_model.pth` (US spelling for tumor).
+    # All 4 files mirror the same HF subfolder; resolve_ckpt pulls them
+    # together so the sibling glob in load_stagewise_quartet keeps working.
     ModelEntry(
         pipeline="stagewise",
         backbone="resnet",
-        ckpt_path=SAVED_MODELS_ROOT / "stagewise_resnet" / "l1_lineage" / "best_checkpoint.pt",
-        label="stagewise · ResNet18",
+        ckpt_path=SAVED_MODELS_ROOT / "stagewise" / "l1_lineage_best_acc_model.pth",
+        label="stagewise · ResNet18 (Jianhao)",
+        hf_repo="jsun0632/data3888-image-13",
+        hf_filename="stagewise_resnet/l1_lineage_best_acc_model.pth",
+        hf_aux_filenames=(
+            "stagewise_resnet/l2_tumor_best_model.pth",
+            "stagewise_resnet/l2_immune_best_model.pth",
+            "stagewise_resnet/l2_stromal_best_model.pth",
+        ),
     ),
     ModelEntry(
         pipeline="flat",

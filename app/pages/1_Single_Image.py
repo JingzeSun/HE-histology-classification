@@ -42,11 +42,20 @@ elif demo_choice != "(none)":
 if image is None:
     st.stop()
 
+aux_thr = cfg.aux_fusion_threshold if cfg.aux_fusion_on else 0.0
 try:
-    predictor = get_predictor(cfg.pipeline, cfg.backbone, use_mock=cfg.use_mock)
+    predictor = get_predictor(
+        cfg.pipeline, cfg.backbone,
+        use_mock=cfg.use_mock,
+        aux_fusion_threshold=aux_thr,
+    )
     result = predictor.predict(image, with_cam=True)
 except NotImplementedError:
-    predictor = get_predictor(cfg.pipeline, cfg.backbone, use_mock=True)
+    predictor = get_predictor(
+        cfg.pipeline, cfg.backbone,
+        use_mock=True,
+        aux_fusion_threshold=aux_thr,
+    )
     result = predictor.predict(image, with_cam=True)
 
 left, right = st.columns(2)

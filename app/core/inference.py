@@ -32,8 +32,11 @@ _PREPROCESS = transforms.Compose([
 class Predictor(ABC):
     """One instance per (pipeline, backbone)."""
 
-    def __init__(self, entry: ModelEntry):
+    def __init__(self, entry: ModelEntry, *, aux_fusion_threshold: float = 0.0):
         self.entry = entry
+        # Hard Imm↔Str aux fusion threshold. 0 disables (Phikon deployment default).
+        # 0.10–0.15 is the safe range; >0.20 hurts Endothelial (E2E_PLAN_13CLS.md:426).
+        self.aux_fusion_threshold = float(aux_fusion_threshold)
 
     @abstractmethod
     def predict(self, image: Image.Image, with_cam: bool = True) -> PredictionResult:
@@ -104,6 +107,14 @@ class E2EPredictor(Predictor):
         # subtype_logits is a dict of {"lineage_0": (1,4), "lineage_1": (1,4), "lineage_2": (1,5)}
         subtype_logits = {k: v[0].cpu().numpy() for k, v in out["subtype_logits"].items()}
 
+        # Optional Imm↔Str aux fusion: nudge lineage_logits when |P(Imm)-P(Str)| < threshold.
+        aux_used = False
+        if self.aux_fusion_threshold > 0 and "aux_immune_stromal" in out:
+            aux_logits = out["aux_immune_stromal"][0].cpu().numpy()    # (2,)
+            lineage_logits, aux_used = _apply_aux_imm_str(
+                lineage_logits, aux_logits, threshold=self.aux_fusion_threshold,
+            )
+
         lineage_probs, subtype_probs_global = _hierarchical_probs(
             lineage_logits=lineage_logits,
             subtype_logits=subtype_logits,
@@ -126,15 +137,88 @@ class E2EPredictor(Predictor):
             cam=cam,
             backbone=self.entry.backbone,
             pipeline=self.entry.pipeline,
-            extras={"routing": self.entry.routing, "flat_blend": self.entry.flat_blend_weight},
+            extras={
+                "routing": self.entry.routing,
+                "flat_blend": self.entry.flat_blend_weight,
+                "aux_threshold": self.aux_fusion_threshold,
+                "aux_fired": aux_used,
+            },
         )
         result.validate()
         return result
 
 
 class StagewisePredictor(Predictor):
+    """Chained stagewise: L1 picks the lineage, the matching L2 head picks the
+    subtype. We use *soft* routing — keep all three L2 heads' subtype probs
+    and combine via P(global) = P(lineage) × P(subtype | lineage). This is
+    strictly better than hard argmax and matches the e2e soft-routing path.
+
+    Jianhao trained with alphabetical class ordering, which doesn't match the
+    project canonical SUBTYPES_FLAT order. We permute every head's output
+    immediately after forward so downstream code can stay in canonical order.
+    """
+
+    # Jianhao's L1: [Immune=0, Stromal=1, Tumour=2]
+    # Canonical:    [Tumour=0, Immune=1, Stromal=2]
+    # canonical[i] = jianhao[_L1_PERM[i]]
+    _L1_PERM = (2, 0, 1)
+    # Jianhao L2 Tumour: [DCIS_1, DCIS_2, Invasive_Tumor, Prolif_Invasive_Tumor]
+    # Canonical (SUBTYPES_FLAT[0:4]): [Invasive_Tumor, Prolif_Invasive_Tumor, DCIS_1, DCIS_2]
+    _L2_TUMOUR_PERM = (2, 3, 0, 1)
+    # Jianhao L2 Immune: [B_Cells, Macrophages_1, Macrophages_2, T_Cells]
+    # Canonical (SUBTYPES_FLAT[4:8]): [T_Cells, B_Cells, Macrophages_1, Macrophages_2]
+    _L2_IMMUNE_PERM = (3, 0, 1, 2)
+    # Jianhao L2 Stromal: alphabetical happens to match SUBTYPES_FLAT[8:13].
+    _L2_STROMAL_PERM = (0, 1, 2, 3, 4)
+
     def predict(self, image: Image.Image, with_cam: bool = True) -> PredictionResult:
-        raise NotImplementedError("StagewisePredictor pending checkpoint + glue code")
+        from .model_loader import load_for_entry
+
+        models = load_for_entry(self.entry)   # dict: l1, tumour, immune, stromal
+
+        x = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+        with torch.no_grad():
+            l1_raw = models["l1"](x)[0].cpu().numpy()
+            tum_raw = models["tumour"](x)[0].cpu().numpy()
+            imm_raw = models["immune"](x)[0].cpu().numpy()
+            str_raw = models["stromal"](x)[0].cpu().numpy()
+
+        # Permute every head into canonical order so the rest of the function
+        # can treat indices the same way E2EPredictor does.
+        l1_logits = l1_raw[list(self._L1_PERM)]
+        tum_logits = tum_raw[list(self._L2_TUMOUR_PERM)]
+        imm_logits = imm_raw[list(self._L2_IMMUNE_PERM)]
+        str_logits = str_raw[list(self._L2_STROMAL_PERM)]
+
+        lineage_probs = _softmax(l1_logits)
+        global_probs = np.zeros(NUM_SUBTYPES, dtype=np.float64)
+        for lin_idx, (start, head_logits) in enumerate(
+            zip(SUBTYPE_OFFSETS, [tum_logits, imm_logits, str_logits])
+        ):
+            head_probs = _softmax(head_logits)
+            k = head_probs.shape[0]
+            global_probs[start:start + k] = lineage_probs[lin_idx] * head_probs
+        s = global_probs.sum()
+        if s > 0:
+            global_probs = global_probs / s
+
+        subtype_pred = int(global_probs.argmax())
+        lineage_pred = lineage_of_subtype(subtype_pred)
+
+        result = PredictionResult(
+            lineage_probs=lineage_probs.astype(np.float64),
+            subtype_probs_global=global_probs,
+            lineage_pred=lineage_pred,
+            subtype_pred=subtype_pred,
+            confidence=float(global_probs[subtype_pred]),
+            cam=None,                # CAM for stagewise deferred (would target L1 model)
+            backbone=self.entry.backbone,
+            pipeline=self.entry.pipeline,
+            extras={"routing": "soft"},
+        )
+        result.validate()
+        return result
 
 
 class FlatPredictor(Predictor):
@@ -154,16 +238,47 @@ def get_predictor(
     backbone: BackboneKind,
     *,
     use_mock: bool = False,
+    aux_fusion_threshold: float = 0.0,
 ) -> Predictor:
     """Pick a predictor. Set use_mock=True to bypass real models."""
     entry = get_entry(pipeline, backbone)
     if use_mock:
-        return MockPredictor(entry)
+        return MockPredictor(entry, aux_fusion_threshold=aux_fusion_threshold)
     cls = _PREDICTOR_CLASSES[pipeline]
-    return cls(entry)
+    return cls(entry, aux_fusion_threshold=aux_fusion_threshold)
 
 
 # ---- Internals ------------------------------------------------------------
+
+
+# LINEAGES order: ("Tumour", "Immune", "Stromal") — see types.py
+_IMM_IDX = 1
+_STR_IDX = 2
+
+
+def _apply_aux_imm_str(
+    lineage_logits: np.ndarray,
+    aux_logits: np.ndarray,
+    threshold: float,
+) -> tuple[np.ndarray, bool]:
+    """Single-sample hard aux fusion. Mirrors the batched logic in
+    pipeline.e2e.run_evaluation._apply_aux_fusion (mode='hard').
+
+    If the main head's prediction is Imm or Str AND the margin
+    |P(Imm)-P(Str)| is below threshold, override the lineage argmax to
+    follow the aux head's vote. Otherwise return logits unchanged.
+    """
+    main_pred = int(lineage_logits.argmax())
+    if main_pred not in (_IMM_IDX, _STR_IDX):
+        return lineage_logits, False
+    main_probs = _softmax(lineage_logits)
+    margin = abs(main_probs[_IMM_IDX] - main_probs[_STR_IDX])
+    if margin >= threshold:
+        return lineage_logits, False
+    aux_pick = _IMM_IDX if int(aux_logits.argmax()) == 0 else _STR_IDX
+    fused = lineage_logits.copy()
+    fused[aux_pick] = fused.max() + 5.0
+    return fused, True
 
 
 def _phikon_score_cam(model, x: torch.Tensor, target_lineage: int) -> np.ndarray:

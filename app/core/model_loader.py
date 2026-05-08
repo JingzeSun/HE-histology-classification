@@ -42,12 +42,21 @@ def _repo_dir(repo_id: str) -> Path:
 
 
 @_cache
-def resolve_ckpt(hf_repo: str | None, hf_filename: str | None, local_path_str: str) -> str:
+def resolve_ckpt(
+    hf_repo: str | None,
+    hf_filename: str | None,
+    local_path_str: str,
+    aux_filenames: tuple = (),
+) -> str:
     """Return a usable local path. Pull from HF if local file missing.
 
     Uses `local_dir` (not `cache_dir`) to avoid the Windows symlink
     permission requirement (WinError 1314). Files are copied flat into
     `saved_models/_hf_cache/<owner>--<repo>/`.
+
+    aux_filenames: companion files (e.g. stagewise's L2 ckpts) downloaded
+    into the same local dir so sibling-glob loaders find them next to the
+    main file.
     """
     local = Path(local_path_str)
     if local.exists():
@@ -56,11 +65,14 @@ def resolve_ckpt(hf_repo: str | None, hf_filename: str | None, local_path_str: s
         from huggingface_hub import hf_hub_download
         target_dir = _repo_dir(hf_repo)
         target_dir.mkdir(parents=True, exist_ok=True)
-        return hf_hub_download(
+        main_path = hf_hub_download(
             repo_id=hf_repo,
             filename=hf_filename,
             local_dir=str(target_dir),
         )
+        for aux in aux_filenames:
+            hf_hub_download(repo_id=hf_repo, filename=aux, local_dir=str(target_dir))
+        return main_path
     raise FileNotFoundError(
         f"No local file at {local} and no HF metadata on the registry entry."
     )
@@ -103,7 +115,14 @@ def load_e2e_from_ckpt(ckpt_path_str: str) -> Any:
     )
 
     payload = torch.load(ckpt_path_str, map_location=DEVICE)
-    state = _extract_state_dict(payload)
+    # Prefer EMA weights when present — the deployed Phikon numbers
+    # (0.5878 image-only, 0.6118 with spatial) are post-EMA. Mirrors what
+    # `pipeline/e2e/run_evaluation.py --use-ema` does.
+    if isinstance(payload, dict) and "ema_state" in payload:
+        state = payload["ema_state"]
+        print("[model_loader] Loading EMA weights (ema_state).", flush=True)
+    else:
+        state = _extract_state_dict(payload)
 
     backbone_model = _infer_model_from_state_dict(state)   # "foundation"/"vit"/"resnet"/"mobilenet"
     foundation_name = (
@@ -152,11 +171,96 @@ def load_e2e_from_ckpt(ckpt_path_str: str) -> Any:
     return model
 
 
+def _build_stagewise_resnet18(num_classes: int):
+    """Vanilla torchvision ResNet18 with the final fc swapped to num_classes.
+
+    Matches the layout Jianhao trained: no `backbone.` prefix, no projection,
+    just `conv1` ... `layer4.X.X.X` ... `fc.{weight,bias}`.
+    """
+    import torch.nn as nn
+    import torchvision.models as tv_models
+
+    model = tv_models.resnet18(weights=None)
+    model.fc = nn.Linear(model.fc.in_features, num_classes)
+    return model
+
+
+@_cache
+def load_stagewise_quartet(l1_ckpt_path_str: str) -> dict:
+    """Load the 4 stagewise checkpoints (L1 + 3 L2) sitting in one directory.
+
+    Convention (matches Jianhao's upload):
+        <dir>/l1_lineage_*.pth   ← 3-class lineage head (path passed in)
+        <dir>/l2_tumor_*.pth     ← 4-class tumour subtypes (US spelling!)
+        <dir>/l2_immune_*.pth    ← 4-class immune subtypes (13-class schema)
+        <dir>/l2_stromal_*.pth   ← 5-class stromal subtypes
+
+    Architecture auto-detected from the state_dict keys:
+      - top-level `fc.weight` + `conv1.weight`  → vanilla torchvision ResNet18
+      - top-level `classifier.weight` + `backbone.*` → StagewiseViT (project's own)
+    """
+    l1_path = Path(l1_ckpt_path_str)
+    sib_dir = l1_path.parent
+
+    def _find_sibling(prefix: str) -> Path:
+        for ext in ("*.pth", "*.pt"):
+            for p in sib_dir.glob(f"{prefix}_{ext}"):
+                return p
+        raise FileNotFoundError(
+            f"Stagewise sibling not found: expected {prefix}_*.pth/.pt in {sib_dir}"
+        )
+
+    def _extract_sd(payload):
+        if isinstance(payload, dict):
+            for key in ("model_state_dict", "state_dict", "model_state", "model"):
+                if key in payload and isinstance(payload[key], dict):
+                    return payload[key]
+        return payload
+
+    def _load_one(path: Path) -> Any:
+        sd = _extract_sd(torch.load(path, map_location=DEVICE))
+
+        # Vanilla torchvision ResNet18 (Jianhao): top-level fc.weight + conv1.weight
+        if "fc.weight" in sd and "conv1.weight" in sd:
+            num_classes = int(sd["fc.weight"].shape[0])
+            model = _build_stagewise_resnet18(num_classes)
+            model.load_state_dict(sd, strict=True)
+            return model.eval().to(DEVICE)
+
+        # Project's StagewiseViT: classifier.weight + backbone.*
+        if "classifier.weight" in sd:
+            from pipeline.stagewise.model import create_stagewise_model
+            num_classes = int(sd["classifier.weight"].shape[0])
+            model = create_stagewise_model(num_classes=num_classes)
+            model.load_state_dict(sd, strict=True)
+            return model.eval().to(DEVICE)
+
+        raise ValueError(
+            f"Unrecognised stagewise ckpt format in {path}. "
+            f"Expected either vanilla torchvision ResNet18 (fc.weight) or "
+            f"StagewiseViT (classifier.weight). Top keys: {list(sd.keys())[:5]}"
+        )
+
+    return {
+        "l1": _load_one(l1_path),                            # (B, 3)
+        "tumour": _load_one(_find_sibling("l2_tumor")),      # (B, 4)
+        "immune": _load_one(_find_sibling("l2_immune")),     # (B, 4)
+        "stromal": _load_one(_find_sibling("l2_stromal")),   # (B, 5)
+    }
+
+
 def load_for_entry(entry: ModelEntry):
     """Pick the right loader for this entry's pipeline."""
     if not entry.available:
         raise FileNotFoundError(f"Checkpoint missing: {entry.ckpt_path}")
-    ckpt = resolve_ckpt(entry.hf_repo, entry.hf_filename, str(entry.ckpt_path))
+    ckpt = resolve_ckpt(
+        entry.hf_repo,
+        entry.hf_filename,
+        str(entry.ckpt_path),
+        aux_filenames=entry.hf_aux_filenames,
+    )
     if entry.pipeline == "e2e":
         return load_e2e_from_ckpt(ckpt)
+    if entry.pipeline == "stagewise":
+        return load_stagewise_quartet(ckpt)
     raise NotImplementedError(f"Loader for {entry.pipeline} not implemented yet")

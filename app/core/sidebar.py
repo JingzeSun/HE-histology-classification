@@ -51,7 +51,11 @@ def render_sidebar() -> AppConfig:
 
     aux_fusion_on = st.sidebar.toggle("Aux fusion (Imm↔Str)", value=False)
     aux_fusion_threshold = st.sidebar.slider(
-        "Threshold", 0.0, 0.5, 0.10, 0.01, disabled=not aux_fusion_on,
+        "Threshold", 0.0, 0.30, 0.15, 0.01, disabled=not aux_fusion_on,
+    )
+    st.sidebar.caption(
+        "Off in deployed Phikon (already 0.6118 acc without it). "
+        "Try 0.10–0.15 to defer Imm/Str ties to the aux head; >0.20 hurts Endothelial."
     )
     use_spatial = st.sidebar.toggle("Spatial features", value=False)
 
