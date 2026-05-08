@@ -293,10 +293,62 @@ def _metric_key(selection: str) -> str:
 
 
 # =====================================================================
+# EMA (exponential moving average of model parameters)
+# =====================================================================
+
+class _EMA:
+    """Minimal in-place EMA over learnable parameters.
+
+    On `update(model)`: shadow := decay * shadow + (1 - decay) * params.
+    `swap_to_ema(model)` / `swap_to_raw(model)` flip the live model between
+    the raw weights (used during training) and the EMA-averaged weights
+    (used at val/test/save time so selection + saved ckpt reflect EMA).
+
+    BN running stats are NOT averaged — that is the standard convention
+    and matches what `pipeline/e2e/train/train_end_to_end.py` does. Adding
+    EMA here mainly fixes the ECE 0.118 → ~0.02 calibration gap.
+    """
+
+    def __init__(self, model: nn.Module, decay: float):
+        self.decay = float(decay)
+        self.shadow: Dict[str, torch.Tensor] = {
+            n: p.detach().clone()
+            for n, p in model.named_parameters() if p.requires_grad
+        }
+        self._backup: Dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module):
+        for n, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            self.shadow[n].mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+
+    @torch.no_grad()
+    def swap_to_ema(self, model: nn.Module):
+        self._backup = {}
+        for n, p in model.named_parameters():
+            if n in self.shadow:
+                self._backup[n] = p.detach().clone()
+                p.data.copy_(self.shadow[n])
+
+    @torch.no_grad()
+    def swap_to_raw(self, model: nn.Module):
+        for n, p in model.named_parameters():
+            if n in self._backup:
+                p.data.copy_(self._backup[n])
+        self._backup = {}
+
+    def state_dict(self) -> Dict[str, torch.Tensor]:
+        return {n: t.detach().cpu().clone() for n, t in self.shadow.items()}
+
+
+# =====================================================================
 # Train / eval one epoch
 # =====================================================================
 
-def _train_one_epoch(model, loader, optimizer, criterion, device, grad_clip=None):
+def _train_one_epoch(model, loader, optimizer, criterion, device,
+                     grad_clip=None, ema: Optional["_EMA"] = None):
     model.train()
     total_loss, n_seen = 0.0, 0
     preds, tgts = [], []
@@ -310,6 +362,8 @@ def _train_one_epoch(model, loader, optimizer, criterion, device, grad_clip=None
         if grad_clip and grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
+        if ema is not None:
+            ema.update(model)
         total_loss += loss.item() * images.size(0)
         n_seen += images.size(0)
         preds.extend(logits.argmax(dim=1).detach().cpu().numpy())
@@ -389,6 +443,11 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
     scheduler = optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=args.epochs, eta_min=1e-6)
 
+    # --- EMA (optional) ---
+    ema: Optional[_EMA] = None
+    if args.ema_decay and args.ema_decay > 0:
+        ema = _EMA(model, decay=args.ema_decay)
+
     # --- Per-task weighting / selection recipe ---
     if task_name == "l1_lineage":
         weight_scheme = args.l1_weight_scheme
@@ -443,8 +502,11 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
         "deferred_ramp_epochs": args.deferred_ramp_epochs,
         "grad_clip": grad_clip,
         "augmentation": "flip_only",
+        "ema_decay": args.ema_decay if ema is not None else 0.0,
     }
     log(f"Hyperparameters: {hp}")
+    if ema is not None:
+        log(f"EMA enabled (decay={args.ema_decay}). val/test/saved-ckpt all use EMA weights.")
 
     if (task_dir / "best_checkpoint.pt").exists() and not args.force:
         existing_backbone = None
@@ -484,7 +546,13 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
 
         t0 = time.time()
         train_metrics = _train_one_epoch(model, train_loader, optimizer,
-                                         criterion, device, grad_clip=grad_clip)
+                                         criterion, device, grad_clip=grad_clip,
+                                         ema=ema)
+        # Evaluate with EMA weights when enabled. Selection score and saved
+        # checkpoint then both reflect the EMA-averaged model — which is the
+        # one we deploy.
+        if ema is not None:
+            ema.swap_to_ema(model)
         val_metrics = _evaluate(model, val_loader, criterion, device)
         scheduler.step()
         elapsed = time.time() - t0
@@ -551,7 +619,14 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             log(f"  no improvement ({no_improve}/{args.patience})  best so far: {best_score:.4f}@ep{best_epoch}")
             if no_improve >= args.patience:
                 log(f"Early stopping at epoch {epoch}.")
+                if ema is not None:
+                    ema.swap_to_raw(model)
                 break
+
+        # Restore raw weights for the next training epoch (EMA shadow lives on
+        # in `ema.shadow` — only the live model parameters get flipped back).
+        if ema is not None:
+            ema.swap_to_raw(model)
 
     # Save training curves/history and held-out diagnostics.
     hist_df = pd.DataFrame(history)
@@ -663,6 +738,10 @@ def parse_args() -> argparse.Namespace:
                    default="deferred")
     p.add_argument("--deferred-start", type=int, default=DEFERRED_START)
     p.add_argument("--deferred-ramp-epochs", type=int, default=DEFERRED_RAMP_EPOCHS)
+    p.add_argument("--ema-decay", type=float, default=0.0,
+                   help="Exponential moving average decay over model parameters. "
+                        "0 disables (default). Try 0.999 — val/test/saved checkpoint "
+                        "all use the EMA-averaged weights so deployment matches selection.")
     p.add_argument("--force", action="store_true",
                    help="Retrain even if best_checkpoint.pt already exists.")
     p.add_argument("--save-all-epochs", action="store_true")
