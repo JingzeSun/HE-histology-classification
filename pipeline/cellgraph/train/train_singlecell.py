@@ -1,0 +1,278 @@
+"""M2 trainer — single-cell loop for the SingleCellModel baseline.
+
+Goal of M2: validate that mask-conditioned Virchow2 + ROI pool + morph
+features clears the M2 gate (hier_acc ≥ 0.65, no minority subtype with
+F1 < 0.05). Once it passes, M3-M4 add the graph layer.
+
+This trainer intentionally has NO graph batching / NO masked-cell SSL /
+NO EMA — those come in M5. Keeping it simple makes M2 debuggable.
+
+Parameter groups:
+    - patch_embed (always trained, even if backbone otherwise frozen):
+      lr × 2  — the new mask channels need fast learning.
+    - LoRA params: lr × 1
+    - heads + cell_head + lineage_head: lr × 2
+    - Frozen base backbone: lr = 0 (no opt entry)
+
+Loss:
+    L = focal_subtype + 0.3 * ce_lineage_aux
+
+Best checkpoint selection: macro_f1 on val, with a minority-floor penalty
+matching the e2e/v6 recipe (helps avoid Mac2/B_Cells/Mac1 collapse).
+"""
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+from sklearn.metrics import f1_score
+from torch import nn
+
+from pipeline.cellgraph.train.losses import (
+    ClassBalancedFocalLoss,
+    LineageAuxLoss,
+    flat_target_from_hierarchy,
+)
+
+
+def _move_to_device(batch: dict, device) -> dict:
+    out = {}
+    for k, v in batch.items():
+        if isinstance(v, torch.Tensor):
+            out[k] = v.to(device, non_blocking=True)
+        else:
+            out[k] = v
+    return out
+
+
+def _count_flat_classes(loader, flat_offsets):
+    counts = Counter()
+    for batch in loader:
+        flat = flat_target_from_hierarchy(batch["lineage"], batch["subtype"], flat_offsets)
+        counts.update(flat.tolist())
+    total = sum(counts.values())
+    return [counts[i] for i in range(len(flat_offsets) + counts and max(counts.keys()) + 1 or 0)] if False else \
+           [counts.get(i, 0) for i in range(13)]
+
+
+def class_counts_from_loader(loader, total_classes: int, flat_offsets):
+    counts = Counter()
+    for batch in loader:
+        flat = flat_target_from_hierarchy(batch["lineage"], batch["subtype"], flat_offsets)
+        counts.update(flat.tolist())
+    return [counts.get(i, 0) for i in range(total_classes)]
+
+
+# ------------------------------------------------------------
+# Build optimiser with grouped LRs
+# ------------------------------------------------------------
+
+def build_optimizer(model: nn.Module, lr_base: float = 2e-4, weight_decay: float = 1e-4):
+    """LR schedule:
+        backbone (frozen base attn weights)              : 0 (excluded entirely)
+        patch_embed (new N-channel conv + bias)          : lr × 2
+        LoRA params (lora_A, lora_B)                     : lr × 1
+        cell_head + subtype_head + lineage_head + pool   : lr × 2
+        anything else with requires_grad=True            : lr × 1
+    """
+    patch_embed_params, lora_params, head_params, other_params = [], [], [], []
+    head_modules = ("cell_head", "subtype_head", "lineage_head", "pool")
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "patch_embed.proj" in name:
+            patch_embed_params.append(p)
+        elif "lora_A" in name or "lora_B" in name:
+            lora_params.append(p)
+        elif any(name.startswith(h) for h in head_modules):
+            head_params.append(p)
+        else:
+            other_params.append(p)
+
+    groups = []
+    if patch_embed_params:
+        groups.append({"params": patch_embed_params, "lr": lr_base * 2.0})
+    if lora_params:
+        groups.append({"params": lora_params, "lr": lr_base})
+    if head_params:
+        groups.append({"params": head_params, "lr": lr_base * 2.0})
+    if other_params:
+        groups.append({"params": other_params, "lr": lr_base})
+    return torch.optim.AdamW(groups, weight_decay=weight_decay)
+
+
+# ------------------------------------------------------------
+# Eval pass
+# ------------------------------------------------------------
+
+@torch.no_grad()
+def evaluate(model, loader, flat_offsets, device, total_classes: int = 13):
+    model.eval()
+    all_targets, all_preds = [], []
+    all_lin_t, all_lin_p = [], []
+    loss_total, n_total = 0.0, 0
+    ce = nn.CrossEntropyLoss()
+    for batch in loader:
+        batch = _move_to_device(batch, device)
+        out = model(batch)
+        flat_target = flat_target_from_hierarchy(batch["lineage"], batch["subtype"], flat_offsets)
+        loss = ce(out["subtype_logits"], flat_target)
+        loss_total += float(loss) * batch["lineage"].size(0)
+        n_total += batch["lineage"].size(0)
+        all_preds.extend(out["subtype_logits"].argmax(dim=-1).cpu().tolist())
+        all_targets.extend(flat_target.cpu().tolist())
+        all_lin_p.extend(out["lineage_logits"].argmax(dim=-1).cpu().tolist())
+        all_lin_t.extend(batch["lineage"].cpu().tolist())
+
+    arr_t = np.asarray(all_targets); arr_p = np.asarray(all_preds)
+    arr_lt = np.asarray(all_lin_t); arr_lp = np.asarray(all_lin_p)
+    flat_acc = float((arr_t == arr_p).mean()) if len(arr_t) else 0.0
+    lineage_acc = float((arr_lt == arr_lp).mean()) if len(arr_lt) else 0.0
+    macro_f1 = float(f1_score(arr_t, arr_p, average="macro", labels=list(range(total_classes)),
+                              zero_division=0))
+    f1_per_class = f1_score(arr_t, arr_p, average=None, labels=list(range(total_classes)),
+                            zero_division=0).tolist()
+    minority_floor = float(min(f1_per_class)) if f1_per_class else 0.0
+    return {
+        "loss": loss_total / max(n_total, 1),
+        "flat_acc": flat_acc,
+        "lineage_acc": lineage_acc,
+        "macro_f1": macro_f1,
+        "minority_floor": minority_floor,
+        "f1_per_class": f1_per_class,
+    }
+
+
+# ------------------------------------------------------------
+# Train loop
+# ------------------------------------------------------------
+
+def train_singlecell(
+    model: nn.Module,
+    loaders: dict,
+    *,
+    flat_offsets,
+    device,
+    epochs: int = 25,
+    lr_base: float = 2e-4,
+    weight_decay: float = 1e-4,
+    warmup_epochs: int = 1,
+    grad_clip: float = 1.0,
+    focal_gamma: float = 2.0,
+    label_smoothing: float = 0.05,
+    lineage_aux_weight: float = 0.3,
+    minority_weight: float = 0.3,
+    checkpoint_dir: Optional[Path] = None,
+    log_every: int = 25,
+):
+    checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
+    if checkpoint_dir:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    train_loader, val_loader = loaders["train"], loaders["val"]
+
+    print("Counting class frequencies for class-balanced loss ...", flush=True)
+    flat_counts = class_counts_from_loader(train_loader, total_classes=13, flat_offsets=flat_offsets)
+    print(f"  flat-13 counts: {flat_counts}", flush=True)
+
+    subtype_loss = ClassBalancedFocalLoss(
+        class_counts=flat_counts, beta=0.999, gamma=focal_gamma,
+        label_smoothing=label_smoothing,
+    ).to(device)
+    lineage_loss = LineageAuxLoss(weight=lineage_aux_weight).to(device)
+
+    optimizer = build_optimizer(model, lr_base=lr_base, weight_decay=weight_decay)
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Trainable params: {n_trainable / 1e6:.2f} M", flush=True)
+
+    total_steps = epochs * max(len(train_loader), 1)
+    warmup_steps = warmup_epochs * max(len(train_loader), 1)
+
+    def lr_factor(step: int) -> float:
+        if step < warmup_steps:
+            return step / max(warmup_steps, 1)
+        progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+        return 0.5 * (1.0 + float(np.cos(np.pi * progress)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+
+    best_score = -float("inf")
+    best_state = None
+    history = []
+
+    global_step = 0
+    for epoch in range(1, epochs + 1):
+        model.train()
+        t0 = time.time()
+        running_loss, running_n = 0.0, 0
+        for step, batch in enumerate(train_loader, start=1):
+            batch = _move_to_device(batch, device)
+            optimizer.zero_grad(set_to_none=True)
+            out = model(batch)
+            flat_target = flat_target_from_hierarchy(batch["lineage"], batch["subtype"], flat_offsets)
+            loss_main = subtype_loss(out["subtype_logits"], flat_target)
+            loss_lin = lineage_loss(out["lineage_logits"], batch["lineage"])
+            loss = loss_main + loss_lin
+            loss.backward()
+            if grad_clip > 0:
+                nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            optimizer.step()
+            scheduler.step()
+            global_step += 1
+            running_loss += float(loss) * batch["lineage"].size(0)
+            running_n += batch["lineage"].size(0)
+            if step % log_every == 0 or step == len(train_loader):
+                lr_now = optimizer.param_groups[0]["lr"]
+                print(
+                    f"  epoch {epoch} step {step}/{len(train_loader)} "
+                    f"| loss={loss.item():.4f} (main={float(loss_main):.4f} lin={float(loss_lin):.4f}) "
+                    f"| lr={lr_now:.2e} "
+                    f"| {(running_n/(time.time()-t0)):.1f} samples/s",
+                    flush=True,
+                )
+
+        train_loss = running_loss / max(running_n, 1)
+        val_metrics = evaluate(model, val_loader, flat_offsets, device)
+        score = val_metrics["macro_f1"] + minority_weight * val_metrics["minority_floor"]
+        history.append({
+            "epoch": epoch, "train_loss": train_loss, "val_loss": val_metrics["loss"],
+            **{f"val_{k}": v for k, v in val_metrics.items() if k != "f1_per_class"},
+            "val_f1_per_class": val_metrics["f1_per_class"],
+            "score": score,
+        })
+        print(
+            f"epoch {epoch}/{epochs} done in {time.time()-t0:.1f}s | "
+            f"train_loss={train_loss:.4f} | "
+            f"val_loss={val_metrics['loss']:.4f} | "
+            f"val_macro_f1={val_metrics['macro_f1']:.4f} | "
+            f"val_lineage_acc={val_metrics['lineage_acc']:.4f} | "
+            f"min_class_f1={val_metrics['minority_floor']:.4f} | "
+            f"score={score:.4f}{'  ★ best' if score > best_score else ''}",
+            flush=True,
+        )
+        if score > best_score:
+            best_score = score
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
+            if checkpoint_dir:
+                ckpt = {
+                    "model_state": best_state,
+                    "epoch": epoch,
+                    "score": best_score,
+                    "val_metrics": val_metrics,
+                }
+                torch.save(ckpt, checkpoint_dir / "best_checkpoint.pt")
+        if checkpoint_dir:
+            with (checkpoint_dir / "history.json").open("w", encoding="utf-8") as fp:
+                json.dump(history, fp, indent=2)
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return model, history

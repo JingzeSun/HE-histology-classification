@@ -1,0 +1,216 @@
+"""Entry point for the cellgraph trainer.
+
+Phase routing:
+    --phase singlecell  -> M2 trainer (train_singlecell)
+    --phase tilegraph   -> M4/M5 trainer (filled in later)
+
+Default M2 config (designed for a single 24G GPU):
+    batch=32, epochs=25, lr=2e-4, focal_gamma=2.0, label_smoothing=0.05,
+    LoRA(rank=16, alpha=32, blocks=4), morph 16-d, 5-channel input.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+
+# Make pipeline.* importable when run as a script.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from pipeline.cellgraph.data.cell_dataset import build_singlecell_loaders
+from pipeline.cellgraph.data.tile_graph_dataset import build_tilegraph_loaders
+from pipeline.cellgraph.models.cellgraph_model import CellGraphModel, SingleCellModel
+from pipeline.cellgraph.train.train_singlecell import train_singlecell
+from pipeline.cellgraph.train.train_tilegraph import train_tilegraph
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--phase", choices=["singlecell", "tilegraph"], default="singlecell")
+    p.add_argument("--backbone", default="virchow2",
+                   choices=["virchow2", "uni2", "uni"])
+    p.add_argument("--pretrained-path", type=Path, default=None,
+                   help="Local Virchow2/UNI2 weights directory (preferred). "
+                        "If omitted, will download from HF hub.")
+    p.add_argument("--download-pretrained", action="store_true",
+                   help="If set and --pretrained-path is empty, fetch weights from HF hub.")
+    p.add_argument("--in-channels", type=int, default=5,
+                   help="3 RGB + 1 target mask + 1 neighbor mask.")
+    p.add_argument("--lora-blocks", type=int, default=4)
+    p.add_argument("--lora-rank", type=int, default=16)
+    p.add_argument("--lora-alpha", type=float, default=32.0)
+    p.add_argument("--embed-dim", type=int, default=768)
+    p.add_argument("--dropout", type=float, default=0.1)
+
+    p.add_argument("--epochs", type=int, default=25)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--warmup-epochs", type=int, default=1)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--focal-gamma", type=float, default=2.0)
+    p.add_argument("--label-smoothing", type=float, default=0.05)
+    p.add_argument("--lineage-aux-weight", type=float, default=0.3)
+    p.add_argument("--minority-weight", type=float, default=0.3)
+
+    p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
+    p.add_argument("--metadata-dir", type=Path, default=None)
+    p.add_argument("--tile-size", type=int, default=1024)
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--no-train-augment", action="store_true")
+    p.add_argument("--no-stain-aug", action="store_true")
+    p.add_argument("--neighbor-radius", type=float, default=80.0)
+    p.add_argument("--subset-fraction", type=float, default=1.0,
+                   help="Use a stratified subset of training cells (debug).")
+    p.add_argument("--seed", type=int, default=42)
+
+    p.add_argument("--checkpoint-dir", type=Path,
+                   default=Path("saved_models/cellgraph_m2"))
+    p.add_argument("--log-every", type=int, default=25)
+
+    # tilegraph (M5) specific
+    p.add_argument("--max-cells-per-tile", type=int, default=96)
+    p.add_argument("--graph-k", type=int, default=8)
+    p.add_argument("--graph-depth", type=int, default=4)
+    p.add_argument("--graph-heads", type=int, default=8)
+    p.add_argument("--edge-dropout", type=float, default=0.1)
+    p.add_argument("--ssl-mask-ratio", type=float, default=0.20)
+    p.add_argument("--ssl-weight", type=float, default=0.5)
+    p.add_argument("--ssl-warmup-epochs", type=int, default=3)
+    p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--no-ema", action="store_true")
+    return p.parse_args()
+
+
+def _flat_offsets_from_counts(subtype_counts):
+    offsets = [0]
+    for c in subtype_counts[:-1]:
+        offsets.append(offsets[-1] + c)
+    return offsets
+
+
+def main():
+    args = parse_args()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device} | phase: {args.phase}", flush=True)
+
+    if args.phase == "singlecell":
+        print("Building single-cell dataset / loaders ...", flush=True)
+        loaders = build_singlecell_loaders(
+            batch_size=args.batch_size,
+            image_size=224,
+            split_mode=args.split_mode,
+            metadata_dir=args.metadata_dir,
+            tile_size=args.tile_size,
+            seed=args.seed,
+            num_workers=args.num_workers,
+            train_augment=not args.no_train_augment,
+            stain_aug=not args.no_stain_aug,
+            neighbor_radius=args.neighbor_radius,
+            subset_fraction=args.subset_fraction,
+        )
+        subtype_counts = loaders["subtype_counts"]
+        flat_offsets = _flat_offsets_from_counts(subtype_counts)
+
+        model = SingleCellModel(
+            backbone_name=args.backbone,
+            pretrained_path=args.pretrained_path,
+            download_pretrained=args.download_pretrained,
+            in_channels=args.in_channels,
+            morphology_dim=loaders["morphology_dim"],
+            embed_dim=args.embed_dim,
+            num_lineages=len(loaders["lineages"]),
+            subtype_counts=subtype_counts,
+            lora_blocks=args.lora_blocks,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            dropout=args.dropout,
+        ).to(device)
+
+        train_singlecell(
+            model, loaders,
+            flat_offsets=flat_offsets,
+            device=device,
+            epochs=args.epochs,
+            lr_base=args.lr,
+            weight_decay=args.weight_decay,
+            warmup_epochs=args.warmup_epochs,
+            grad_clip=args.grad_clip,
+            focal_gamma=args.focal_gamma,
+            label_smoothing=args.label_smoothing,
+            lineage_aux_weight=args.lineage_aux_weight,
+            minority_weight=args.minority_weight,
+            checkpoint_dir=args.checkpoint_dir,
+            log_every=args.log_every,
+        )
+    else:
+        # tilegraph phase
+        print("Building tile-graph dataset / loaders ...", flush=True)
+        loaders = build_tilegraph_loaders(
+            batch_size=args.batch_size,
+            image_size=224,
+            split_mode=args.split_mode,
+            metadata_dir=args.metadata_dir,
+            tile_size=args.tile_size,
+            seed=args.seed,
+            num_workers=args.num_workers,
+            train_augment=not args.no_train_augment,
+            stain_aug=not args.no_stain_aug,
+            neighbor_radius=args.neighbor_radius,
+            max_cells_per_tile=args.max_cells_per_tile,
+            graph_k=args.graph_k,
+            edge_dropout=args.edge_dropout,
+            subset_fraction=args.subset_fraction,
+        )
+        subtype_counts = loaders["subtype_counts"]
+        flat_offsets = _flat_offsets_from_counts(subtype_counts)
+
+        model = CellGraphModel(
+            backbone_name=args.backbone,
+            pretrained_path=args.pretrained_path,
+            download_pretrained=args.download_pretrained,
+            in_channels=args.in_channels,
+            morphology_dim=loaders["morphology_dim"],
+            embed_dim=args.embed_dim,
+            num_lineages=len(loaders["lineages"]),
+            subtype_counts=subtype_counts,
+            lora_blocks=args.lora_blocks,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            graph_depth=args.graph_depth,
+            graph_heads=args.graph_heads,
+            graph_edge_dim=8,
+            dropout=args.dropout,
+        ).to(device)
+
+        train_tilegraph(
+            model, loaders,
+            flat_offsets=flat_offsets,
+            device=device,
+            epochs=args.epochs,
+            lr_base=args.lr,
+            weight_decay=args.weight_decay,
+            warmup_epochs=args.warmup_epochs,
+            grad_clip=args.grad_clip,
+            focal_gamma=args.focal_gamma,
+            label_smoothing=args.label_smoothing,
+            lineage_aux_weight=args.lineage_aux_weight,
+            minority_weight=args.minority_weight,
+            ssl_mask_ratio=args.ssl_mask_ratio,
+            ssl_weight=args.ssl_weight,
+            ssl_warmup_epochs=args.ssl_warmup_epochs,
+            ema_decay=args.ema_decay,
+            use_ema=not args.no_ema,
+            checkpoint_dir=args.checkpoint_dir,
+            log_every=args.log_every,
+        )
+
+    print("Done.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
