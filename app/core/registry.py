@@ -13,8 +13,13 @@ from .types import BackboneKind, PipelineKind
 class ModelEntry:
     pipeline: PipelineKind
     backbone: BackboneKind
-    ckpt_path: Path                # local-first; HF used as fallback when missing
+    ckpt_path: Path                # primary local path (HF cache layout)
     label: str = ""
+    ckpt_path_alternatives: Tuple[Path, ...] = ()   # extra local paths to try
+                                                     # before falling back to HF.
+                                                     # E.g. server-side training-output
+                                                     # locations that don't match the
+                                                     # HF cache subdir layout.
     hf_repo: Optional[str] = None       # e.g. "jsun0632/data3888-image-13"
     hf_filename: Optional[str] = None   # path inside the repo (the "entry" ckpt)
     hf_aux_filenames: Tuple[str, ...] = ()   # companion files for multi-ckpt
@@ -29,9 +34,19 @@ class ModelEntry:
     def key(self) -> Tuple[PipelineKind, BackboneKind]:
         return (self.pipeline, self.backbone)
 
+    def resolve_local_path(self) -> Optional[Path]:
+        """First existing local path (primary or alternative). None if all miss."""
+        if self.ckpt_path.exists():
+            return self.ckpt_path
+        for alt in self.ckpt_path_alternatives:
+            if alt.exists():
+                return alt
+        return None
+
     @property
     def available(self) -> bool:
-        return self.ckpt_path.exists() or bool(self.hf_repo and self.hf_filename)
+        return (self.resolve_local_path() is not None
+                or bool(self.hf_repo and self.hf_filename))
 
 
 MODEL_REGISTRY: List[ModelEntry] = [
@@ -39,6 +54,10 @@ MODEL_REGISTRY: List[ModelEntry] = [
         pipeline="e2e",
         backbone="phikon",
         ckpt_path=SAVED_MODELS_ROOT / "phikon_v7_full_ema" / "best_checkpoint.pt",
+        ckpt_path_alternatives=(
+            # Server-side training output (matches the e2e --checkpoint-dir).
+            SAVED_MODELS_ROOT / "e2e" / "phikon_v7_full" / "best_checkpoint.pt",
+        ),
         label="e2e · Phikon v7 + EMA (image-only)",
         hf_repo="jsun0632/data3888-image-13",
         hf_filename="phikon_v7_full_ema/best_checkpoint.pt",
@@ -71,31 +90,31 @@ MODEL_REGISTRY: List[ModelEntry] = [
         ckpt_path=SAVED_MODELS_ROOT / "stagewise_vit" / "l1_lineage" / "best_checkpoint.pt",
         label="stagewise · ViT",
     ),
-    # Jianhao's stagewise (ResNet18, 4 ckpts in one dir, 13-class schema).
-    # L1 path here is the lineage head; L2s are siblings with naming
-    # `l2_{tumor,immune,stromal}_best_model.pth` (US spelling for tumor).
-    # All 4 files mirror the same HF subfolder; resolve_ckpt pulls them
-    # together so the sibling glob in load_stagewise_quartet keeps working.
+    # Stagewise ResNet18 + 5-dim spatial features (our reproducible best,
+    # hier acc 0.6084 on test). 4 wrapped checkpoints; resolve_ckpt pulls all
+    # of them into the same local dir so load_stagewise_quartet's sibling glob
+    # finds them.
     ModelEntry(
         pipeline="stagewise",
         backbone="resnet",
-        ckpt_path=SAVED_MODELS_ROOT / "stagewise" / "l1_lineage_best_acc_model.pth",
-        label="stagewise · ResNet18 (Jianhao)",
+        ckpt_path=SAVED_MODELS_ROOT / "stagewise_spatial" / "l1_lineage" / "best_checkpoint.pt",
+        label="stagewise · ResNet18 + spatial",
         hf_repo="jsun0632/data3888-image-13",
-        hf_filename="stagewise_resnet/l1_lineage_best_acc_model.pth",
+        hf_filename="stagewise_resnet_spatial/l1_lineage/best_checkpoint.pt",
         hf_aux_filenames=(
-            "stagewise_resnet/l2_tumor_best_model.pth",
-            "stagewise_resnet/l2_immune_best_model.pth",
-            "stagewise_resnet/l2_stromal_best_model.pth",
+            "stagewise_resnet_spatial/l2_tumour/best_checkpoint.pt",
+            "stagewise_resnet_spatial/l2_immune/best_checkpoint.pt",
+            "stagewise_resnet_spatial/l2_stromal/best_checkpoint.pt",
         ),
     ),
-    # flat v2: ViT-B/16 ImageNet, 13-class softmax. Server path; not on HF
-    # because the full training payload (optimizer + scheduler) is ~989 MB.
+    # flat v2: ViT-B/16 ImageNet, 13-class softmax. Single file on HF.
     ModelEntry(
         pipeline="flat",
         backbone="vit",
         ckpt_path=SAVED_MODELS_ROOT / "flat" / "vit_b128_v2_weights" / "best_checkpoint.pt",
         label="flat v2 · ViT-B/16",
+        hf_repo="jsun0632/data3888-image-13",
+        hf_filename="flat_vit_v2/best_checkpoint.pt",
     ),
 ]
 

@@ -301,15 +301,28 @@ def load_flat_from_ckpt(ckpt_path_str: str) -> Any:
 
 
 def load_for_entry(entry: ModelEntry):
-    """Pick the right loader for this entry's pipeline."""
+    """Pick the right loader for this entry's pipeline.
+
+    Lookup order:
+      1. Primary `ckpt_path` if it exists (HF cache layout).
+      2. Any `ckpt_path_alternatives` that exist (e.g. server training-output
+         paths that don't match the HF cache subdir naming).
+      3. Fall through to `resolve_ckpt` which downloads from HF if needed.
+    """
     if not entry.available:
         raise FileNotFoundError(f"Checkpoint missing: {entry.ckpt_path}")
-    ckpt = resolve_ckpt(
-        entry.hf_repo,
-        entry.hf_filename,
-        str(entry.ckpt_path),
-        aux_filenames=entry.hf_aux_filenames,
-    )
+
+    local = entry.resolve_local_path()
+    if local is not None:
+        # Skip HF entirely — server-side / locally-cached path wins.
+        ckpt = str(local)
+    else:
+        ckpt = resolve_ckpt(
+            entry.hf_repo,
+            entry.hf_filename,
+            str(entry.ckpt_path),
+            aux_filenames=entry.hf_aux_filenames,
+        )
     if entry.pipeline == "e2e":
         return load_e2e_from_ckpt(ckpt)
     if entry.pipeline == "stagewise":
