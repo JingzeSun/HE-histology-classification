@@ -165,6 +165,11 @@ def _infer_spatial_dim_from_state_dict(state_dict: dict) -> int:
     return int(w.shape[1])
 
 
+def _has_aux_imm_str_head(state_dict: dict) -> bool:
+    """L1 ckpts trained with --aux-imm-str-weight > 0 have `aux_imm_str.*` keys."""
+    return isinstance(state_dict, dict) and "aux_imm_str.weight" in state_dict
+
+
 def _load_names_from_split(splits_dir: Path, task: str) -> List[str]:
     if task == "l1_lineage":
         csv_name = "label_map_l1.csv"
@@ -215,12 +220,14 @@ def _load_stagewise_model(checkpoint_path: Path, device: torch.device,
         backbone = _infer_backbone_from_state_dict(state_dict)
         spatial_dim = _infer_spatial_dim_from_state_dict(state_dict)
 
+    has_aux = _has_aux_imm_str_head(state_dict)
     num_classes = len(class_names)
     model = create_stagewise_model(num_classes=num_classes, backbone=backbone,
-                                   spatial_dim=spatial_dim).to(device)
+                                   spatial_dim=spatial_dim,
+                                   with_aux_imm_str=has_aux).to(device)
     model.load_state_dict(state_dict)
     model.eval()
-    return model, class_names, task, backbone, spatial_dim
+    return model, class_names, task, backbone, spatial_dim, has_aux
 
 
 def _load_all_stagewise(model_dir: Path, device: torch.device,
@@ -236,8 +243,8 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
         model_dir / "l1_lineage" / "best_checkpoint.pt")
     if not l1_path.exists():
         raise FileNotFoundError(f"L1 checkpoint not found: {l1_path}")
-    l1_model, l1_names, _, l1_backbone, l1_spatial_dim = _load_stagewise_model(
-        l1_path, device, "l1_lineage", splits_dir)
+    (l1_model, l1_names, _, l1_backbone, l1_spatial_dim,
+     l1_has_aux) = _load_stagewise_model(l1_path, device, "l1_lineage", splits_dir)
     if l1_names != LINEAGE_ORDER:
         print(f"WARNING: L1 class order {l1_names} != expected {LINEAGE_ORDER}",
               file=sys.stderr)
@@ -256,7 +263,8 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
             model_dir / task / "best_checkpoint.pt")
         if not ckpt.exists():
             raise FileNotFoundError(f"L2 checkpoint missing: {ckpt}")
-        m, names, _, backbone, sp_dim = _load_stagewise_model(ckpt, device, task, splits_dir)
+        m, names, _, backbone, sp_dim, _l2_has_aux = _load_stagewise_model(
+            ckpt, device, task, splits_dir)
         l2_models[lineage] = m
         l2_names[lineage] = names
         l2_backbones[lineage] = backbone
@@ -265,6 +273,7 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
         "l1": str(l1_path),
         "l1_backbone": l1_backbone,
         "l1_spatial_dim": l1_spatial_dim,
+        "l1_has_aux_imm_str": l1_has_aux,
         **{lineage: str(Path(overrides[lineage]) if overrides.get(lineage)
                         else model_dir / L2_TASK_BY_LINEAGE[lineage] / "best_checkpoint.pt")
            for lineage in cfg.LINEAGES},
@@ -272,7 +281,8 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
         "l2_spatial_dims": l2_spatial_dims,
     }
     spatial_dims = {"l1": l1_spatial_dim, **l2_spatial_dims}
-    return l1_model, l1_names, l2_models, l2_names, checkpoint_info, spatial_dims
+    return (l1_model, l1_names, l2_models, l2_names,
+            checkpoint_info, spatial_dims, l1_has_aux)
 
 
 # =====================================================================
@@ -281,7 +291,8 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
 
 def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device,
                     l1_bias: Optional[np.ndarray] = None,
-                    tta: str = "none"):
+                    tta: str = "none",
+                    collect_l1_aux: bool = False):
     """Returns:
       lineage_logits: (n, 3)   — L1 logits PERMUTED to cfg.LINEAGES order
                                  (col i = logit for cfg.LINEAGES[i]). Optionally
@@ -311,6 +322,7 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
     }
 
     all_l1_logits = []
+    all_l1_aux_logits = [] if collect_l1_aux else None
     n_total = len(loader.dataset)
     n_l2 = {lineage: len(cfg.SUBTYPE_MAP[lineage]) for lineage in cfg.LINEAGES}
     l2_logits_buf = {lineage: np.zeros((n_total, n_l2[lineage]), dtype=np.float32)
@@ -334,6 +346,19 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
                 logits = 0.5 * (logits + model(torch.flip(x, dims=[-1])))
         return logits.cpu().numpy()
 
+    def _forward_l1_with_aux(x: torch.Tensor, spatial: Optional[torch.Tensor]):
+        """Forward L1 (with aux head) with optional TTA. Returns (main, aux)
+        as numpy arrays, both averaged over the TTA views."""
+        kwargs = {"return_aux": True}
+        if spatial is not None:
+            kwargs["spatial"] = spatial
+        m, a = l1_model(x, **kwargs)
+        if tta == "hflip":
+            m2, a2 = l1_model(torch.flip(x, dims=[-1]), **kwargs)
+            m = 0.5 * (m + m2)
+            a = 0.5 * (a + a2)
+        return m.cpu().numpy(), a.cpu().numpy()
+
     with torch.no_grad():
         for bidx, batch in enumerate(loader, 1):
             if isinstance(batch, (list, tuple)) and len(batch) == 2:
@@ -345,8 +370,14 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
             images = images.to(device)
             B = images.size(0)
             # L1 — permute alphabetical model output columns to cfg.LINEAGES order.
-            l1_logits_alpha = _forward_avg(l1_model, images, spatial)      # (B, 3) alphabetical
-            all_l1_logits.append(l1_logits_alpha[:, l1_perm])               # (B, 3) cfg-order
+            if collect_l1_aux:
+                l1_logits_alpha, l1_aux_alpha = _forward_l1_with_aux(images, spatial)
+                # Aux output is already in alphabetical [Imm, Str] order — same
+                # convention as the L1 main head's [Imm, Str, Tum]. No remap needed.
+                all_l1_aux_logits.append(l1_aux_alpha)                       # (B, 2)
+            else:
+                l1_logits_alpha = _forward_avg(l1_model, images, spatial)    # (B, 3) alphabetical
+            all_l1_logits.append(l1_logits_alpha[:, l1_perm])                # (B, 3) cfg-order
             # All 3 L2s — same permutation per lineage.
             for lineage in cfg.LINEAGES:
                 logits_alpha = _forward_avg(l2_models[lineage], images, spatial)
@@ -373,7 +404,41 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
         subtype_logits_per_sample.append(row)
 
     print(f"Inference complete in {time.time() - t0:.1f}s.", flush=True)
-    return lineage_logits, subtype_logits_per_sample, n_total
+    aux_logits = (np.concatenate(all_l1_aux_logits, axis=0)
+                  if collect_l1_aux else None)
+    return lineage_logits, subtype_logits_per_sample, n_total, aux_logits
+
+
+def _apply_aux_imm_str_fusion(lineage_logits: np.ndarray,
+                              aux_logits: np.ndarray,
+                              threshold: float) -> np.ndarray:
+    """Hard fusion: when |P(Imm) - P(Str)| < threshold AND main argmax is in
+    {Imm, Str}, override the lineage choice to follow the aux head. Mirrors
+    the e2e fusion in pipeline/e2e/run_evaluation.py:_apply_aux_fusion (mode='hard').
+
+    lineage_logits: (n, 3) in cfg.LINEAGES order (Tumour=0, Immune=1, Stromal=2).
+    aux_logits: (n, 2) in [Immune, Stromal] order (alphabetical, training default).
+    """
+    if threshold <= 0.0 or aux_logits is None or len(aux_logits) == 0:
+        return lineage_logits
+    imm_idx = cfg.LINEAGES.index("Immune")
+    str_idx = cfg.LINEAGES.index("Stromal")
+    main_probs = np_softmax(lineage_logits)
+    main_pred = lineage_logits.argmax(axis=1)
+    is_pair = (main_pred == imm_idx) | (main_pred == str_idx)
+    margin = np.abs(main_probs[:, imm_idx] - main_probs[:, str_idx])
+    uncertain = is_pair & (margin < threshold)
+    n_fused = int(uncertain.sum())
+    print(f"  Aux Imm-Str fusion: overriding {n_fused}/{len(lineage_logits)} "
+          f"uncertain predictions (threshold={threshold}).", flush=True)
+    if n_fused == 0:
+        return lineage_logits
+    aux_pred = aux_logits.argmax(axis=1)   # 0 = Immune, 1 = Stromal
+    new_lineage = np.where(aux_pred == 0, imm_idx, str_idx).astype(np.int64)
+    fused = lineage_logits.copy()
+    for i in np.where(uncertain)[0]:
+        fused[i, new_lineage[i]] = fused[i].max() + 5.0
+    return fused
 
 
 # =====================================================================
@@ -673,6 +738,11 @@ def parse_args() -> argparse.Namespace:
                         "with --calibrate bias in logit space.")
     p.add_argument("--cbr-path", type=str, default="Data/metadata_code/cbr.csv",
                    help="Path to cbr.csv (used only when checkpoints have spatial_dim > 0).")
+    p.add_argument("--aux-fusion-threshold", type=float, default=0.0,
+                   help="Hard fusion threshold for the L1 aux Imm-vs-Str head. "
+                        "0 disables (default). When |P(Imm) - P(Str)| < threshold "
+                        "and the main argmax is Imm/Str, override the lineage choice "
+                        "to follow the aux head. Try 0.10-0.20; >0.25 hurts Endothelial.")
     return p.parse_args()
 
 
@@ -704,8 +774,15 @@ def main():
     print(f"\nLoading stagewise models from {args.model_dir}...")
     splits_dir = Path(args.splits_dir)
     (l1_model, l1_class_names, l2_models, l2_class_names,
-     checkpoint_info, spatial_dims) = _load_all_stagewise(
+     checkpoint_info, spatial_dims, l1_has_aux) = _load_all_stagewise(
         Path(args.model_dir), device, splits_dir, args)
+    if l1_has_aux:
+        print(f"  L1 has aux Imm-vs-Str head. Fusion threshold = "
+              f"{args.aux_fusion_threshold} ({'enabled' if args.aux_fusion_threshold > 0 else 'disabled'}).",
+              flush=True)
+    elif args.aux_fusion_threshold > 0:
+        print(f"  WARNING: --aux-fusion-threshold {args.aux_fusion_threshold} "
+              f"requested but L1 ckpt has no aux head; fusion disabled.", flush=True)
     print(f"  L1 classes: {l1_class_names}")
     for lin, names in l2_class_names.items():
         print(f"  L2 [{lin}] classes: {names}")
@@ -750,9 +827,13 @@ def main():
             batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
         )
         val_lineage_t, val_subtype_t = _df_targets(df_val)
-        val_lineage_logits, val_subtype_ps, _ = _run_inference(
+        val_lineage_logits, val_subtype_ps, _, val_aux = _run_inference(
             val_loader, l1_model, l1_class_names, l2_models, l2_class_names,
-            device, l1_bias=None, tta=args.tta)
+            device, l1_bias=None, tta=args.tta,
+            collect_l1_aux=(l1_has_aux and args.aux_fusion_threshold > 0))
+        if val_aux is not None and args.aux_fusion_threshold > 0:
+            val_lineage_logits = _apply_aux_imm_str_fusion(
+                val_lineage_logits, val_aux, args.aux_fusion_threshold)
         l1_bias, bias_search_df = _calibrate_l1_bias(
             val_lineage_logits, val_subtype_ps, val_lineage_t, val_subtype_t,
             target_metric=args.target,
@@ -774,9 +855,13 @@ def main():
     print(f"\n=== Evaluation on {args.split} split (n={len(df_eval)}) ===", flush=True)
 
     lineage_targets, subtype_targets = _df_targets(df_eval)
-    lineage_logits, subtype_logits_ps, _ = _run_inference(
+    lineage_logits, subtype_logits_ps, _, eval_aux = _run_inference(
         eval_loader, l1_model, l1_class_names, l2_models, l2_class_names,
-        device, l1_bias=l1_bias, tta=args.tta)
+        device, l1_bias=l1_bias, tta=args.tta,
+        collect_l1_aux=(l1_has_aux and args.aux_fusion_threshold > 0))
+    if eval_aux is not None and args.aux_fusion_threshold > 0:
+        lineage_logits = _apply_aux_imm_str_fusion(
+            lineage_logits, eval_aux, args.aux_fusion_threshold)
 
     # ---- Apply Logit Adjustment after inference (composes with l1_bias above) ----
     if args.la_tau > 0:
@@ -931,7 +1016,9 @@ def main():
         fp.write(f"la_tau: {args.la_tau}")
         if args.la_tau > 0 and la_lineage_bias is not None:
             fp.write(f"  lineage_bias={la_lineage_bias.tolist()}")
-        fp.write("\n\n")
+        fp.write("\n")
+        fp.write(f"l1_has_aux_imm_str: {l1_has_aux}\n")
+        fp.write(f"aux_fusion_threshold: {args.aux_fusion_threshold}\n\n")
 
         fp.write("Lineage metrics:\n")
         for k, v in lineage_metrics.items():

@@ -105,6 +105,82 @@ class _ResNet18Spatial(nn.Module):
         return list(self.resnet.parameters())
 
 
+class _ResNet18L1Aux(nn.Module):
+    """L1 lineage classifier with an auxiliary Immune-vs-Stromal head.
+
+    Both heads share the same trunk + (optional) spatial encoder. Designed
+    only for the L1 task; L2 heads keep using `_ResNet18Spatial` /
+    `_make_resnet18`.
+
+    Architecture:
+        image → resnet18 (no fc) → 512
+        [optional] spatial → spatial_encoder → SPATIAL_EMB_DIM
+        fused = concat → main classifier (3-class) + aux_imm_str (2-class)
+
+    State_dict keys (with spatial):
+        resnet.* / spatial_encoder.* / classifier.* / aux_imm_str.*
+
+    forward returns the main 3-class logits by default to keep call sites
+    uniform with non-aux models. Pass return_aux=True to also get the
+    aux 2-class logits for inference-time fusion.
+    """
+
+    def __init__(self, num_classes: int = 3, spatial_dim: int = 0):
+        super().__init__()
+        if num_classes != 3:
+            raise ValueError(
+                f"_ResNet18L1Aux requires num_classes=3 (Immune/Stromal/Tumour); "
+                f"got {num_classes}."
+            )
+        self.spatial_dim = int(spatial_dim)
+        self.resnet = tv_models.resnet18(weights=tv_models.ResNet18_Weights.IMAGENET1K_V1)
+        feature_dim = self.resnet.fc.in_features
+        self.resnet.fc = nn.Identity()
+        if self.spatial_dim > 0:
+            self.spatial_encoder = nn.Sequential(
+                nn.Linear(self.spatial_dim, 32),
+                nn.GELU(),
+                nn.Dropout(p=0.2),
+                nn.Linear(32, SPATIAL_EMB_DIM),
+                nn.GELU(),
+            )
+            head_in = feature_dim + SPATIAL_EMB_DIM
+        else:
+            self.spatial_encoder = None
+            head_in = feature_dim
+        self.classifier = nn.Linear(head_in, num_classes)
+        self.aux_imm_str = nn.Linear(head_in, 2)
+
+    def _features(self, x: torch.Tensor, spatial: Optional[torch.Tensor]) -> torch.Tensor:
+        feat = self.resnet(x)
+        if self.spatial_encoder is None:
+            return feat
+        if spatial is None:
+            spatial = torch.zeros(x.size(0), self.spatial_dim,
+                                  device=x.device, dtype=x.dtype)
+        return torch.cat([feat, self.spatial_encoder(spatial)], dim=1)
+
+    def forward(self, x: torch.Tensor, spatial: Optional[torch.Tensor] = None,
+                return_aux: bool = False):
+        feat = self._features(x, spatial)
+        main = self.classifier(feat)
+        if return_aux:
+            return main, self.aux_imm_str(feat)
+        return main
+
+    @property
+    def head_params(self):
+        params = (list(self.classifier.parameters())
+                  + list(self.aux_imm_str.parameters()))
+        if self.spatial_encoder is not None:
+            params += list(self.spatial_encoder.parameters())
+        return params
+
+    @property
+    def backbone_params(self):
+        return list(self.resnet.parameters())
+
+
 def _make_resnet18(num_classes: int):
     model = tv_models.resnet18(weights=tv_models.ResNet18_Weights.IMAGENET1K_V1)
     model.fc = nn.Linear(model.fc.in_features, num_classes)
@@ -118,7 +194,8 @@ def _make_resnet18(num_classes: int):
 
 def create_stagewise_model(num_classes: int,
                            backbone: str = "resnet",
-                           spatial_dim: int = 0) -> nn.Module:
+                           spatial_dim: int = 0,
+                           with_aux_imm_str: bool = False) -> nn.Module:
     """Build a stagewise classifier.
 
     Args:
@@ -126,9 +203,13 @@ def create_stagewise_model(num_classes: int,
         backbone: "resnet" (Jianhao default) or "vit" (ablation).
         spatial_dim: 0 disables; >0 enables the spatial encoder branch (only
             implemented for the resnet backbone — vit path ignores it).
+        with_aux_imm_str: only meaningful for L1 (num_classes=3). Adds an
+            auxiliary 2-class Immune-vs-Stromal head sharing the trunk.
     """
     backbone = backbone.lower()
     if backbone == "resnet":
+        if with_aux_imm_str:
+            return _ResNet18L1Aux(num_classes=num_classes, spatial_dim=spatial_dim)
         if spatial_dim and spatial_dim > 0:
             return _ResNet18Spatial(num_classes=num_classes, spatial_dim=spatial_dim)
         return _make_resnet18(num_classes)

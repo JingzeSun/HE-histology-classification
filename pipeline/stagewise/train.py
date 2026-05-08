@@ -377,19 +377,46 @@ def _unpack_batch(batch, device):
 
 
 def _train_one_epoch(model, loader, optimizer, criterion, device,
-                     grad_clip=None, ema: Optional["_EMA"] = None):
+                     grad_clip=None, ema: Optional["_EMA"] = None,
+                     aux_weight: float = 0.0,
+                     aux_imm_label: int = 0, aux_str_label: int = 1):
+    """Train one epoch.
+
+    aux_weight > 0 expects `model` to expose an `aux_imm_str` head that
+    accepts `return_aux=True` and returns (main_logits, aux_logits). The
+    aux loss is computed only on samples whose label is `aux_imm_label`
+    (Immune) or `aux_str_label` (Stromal); Tumour samples are masked out.
+    Aux targets are remapped: Imm → 0, Str → 1.
+    """
     model.train()
-    total_loss, n_seen = 0.0, 0
+    total_loss, total_aux_loss, n_seen = 0.0, 0.0, 0
     preds, tgts = [], []
     out_features = None
+    use_aux = aux_weight > 0 and hasattr(model, "aux_imm_str")
     for batch in loader:
         images, spatial, labels = _unpack_batch(batch, device)
         optimizer.zero_grad(set_to_none=True)
-        if spatial is not None:
-            logits = model(images, spatial=spatial)
+        if use_aux:
+            if spatial is not None:
+                main_logits, aux_logits = model(images, spatial=spatial, return_aux=True)
+            else:
+                main_logits, aux_logits = model(images, return_aux=True)
+            main_loss = criterion(main_logits, labels)
+            mask = (labels == aux_imm_label) | (labels == aux_str_label)
+            if mask.any():
+                aux_targets = (labels[mask] == aux_str_label).long()  # Imm→0, Str→1
+                aux_loss = nn.functional.cross_entropy(aux_logits[mask], aux_targets)
+                loss = main_loss + aux_weight * aux_loss
+                total_aux_loss += aux_loss.item() * int(mask.sum().item())
+            else:
+                loss = main_loss
+            logits = main_logits
         else:
-            logits = model(images)
-        loss = criterion(logits, labels)
+            if spatial is not None:
+                logits = model(images, spatial=spatial)
+            else:
+                logits = model(images)
+            loss = criterion(logits, labels)
         loss.backward()
         if grad_clip and grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -403,6 +430,8 @@ def _train_one_epoch(model, loader, optimizer, criterion, device,
         out_features = logits.shape[1]
     metrics = _metrics_from_arrays(np.asarray(tgts), np.asarray(preds), out_features)
     metrics["loss"] = total_loss / max(1, n_seen)
+    if use_aux:
+        metrics["aux_loss"] = total_aux_loss / max(1, n_seen)
     return metrics
 
 
@@ -476,8 +505,16 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
                              num_workers=num_workers, pin_memory=device.type == "cuda")
 
     # --- Model + optimizer (differential LR) ---
+    # Aux Imm-vs-Str head is only meaningful for L1 (3-class lineage prediction).
+    use_aux_imm_str = (task_name == "l1_lineage"
+                       and args.aux_imm_str_weight and args.aux_imm_str_weight > 0
+                       and args.backbone == "resnet")
     model = create_stagewise_model(num_classes=num_classes, backbone=args.backbone,
-                                   spatial_dim=spatial_dim).to(device)
+                                   spatial_dim=spatial_dim,
+                                   with_aux_imm_str=use_aux_imm_str).to(device)
+    if use_aux_imm_str:
+        print(f"  L1 aux Imm-vs-Str head enabled "
+              f"(loss weight={args.aux_imm_str_weight}).", flush=True)
     optimizer = optim.Adam([
         {"params": model.backbone_params, "lr": args.backbone_lr},
         {"params": model.head_params,     "lr": args.head_lr},
@@ -545,6 +582,8 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
         "grad_clip": grad_clip,
         "augmentation": "flip_only",
         "ema_decay": args.ema_decay if ema is not None else 0.0,
+        "aux_imm_str_weight": float(args.aux_imm_str_weight) if use_aux_imm_str else 0.0,
+        "spatial_dim": int(spatial_dim),
     }
     log(f"Hyperparameters: {hp}")
     if ema is not None:
@@ -587,9 +626,11 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
         criterion = nn.CrossEntropyLoss(weight=cur_weights)
 
         t0 = time.time()
-        train_metrics = _train_one_epoch(model, train_loader, optimizer,
-                                         criterion, device, grad_clip=grad_clip,
-                                         ema=ema)
+        train_metrics = _train_one_epoch(
+            model, train_loader, optimizer, criterion, device,
+            grad_clip=grad_clip, ema=ema,
+            aux_weight=(args.aux_imm_str_weight if use_aux_imm_str else 0.0),
+        )
         # Evaluate with EMA weights when enabled. Selection score and saved
         # checkpoint then both reflect the EMA-averaged model — which is the
         # one we deploy.
@@ -638,6 +679,7 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             "class_names": class_names,
             "backbone": args.backbone,
             "spatial_dim": spatial_dim,
+            "aux_imm_str_weight": float(args.aux_imm_str_weight) if use_aux_imm_str else 0.0,
             "architecture": "stagewise",
             "recipe": "jianhao_final_resnet18_stagewise",
             "selection": selection,
@@ -792,6 +834,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cbr-path", type=str, default="Data/metadata_code/cbr.csv",
                    help="Path to cbr.csv (cell boundary vertices), used to "
                         "compute the 5-dim spatial features.")
+    p.add_argument("--aux-imm-str-weight", type=float, default=0.0,
+                   help="L1 task only. >0 adds an auxiliary 2-class "
+                        "Immune-vs-Stromal head trained alongside the main 3-class "
+                        "head with this loss weight (try 0.5). Targets the Imm/Str "
+                        "boundary where the main head currently mis-routes Mac1/Mac2/B "
+                        "into Stromal. Tumour samples are masked out of the aux loss.")
     p.add_argument("--force", action="store_true",
                    help="Retrain even if best_checkpoint.pt already exists.")
     p.add_argument("--save-all-epochs", action="store_true")
