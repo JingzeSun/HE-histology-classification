@@ -1,0 +1,29 @@
+Jianhao stagewise (ResNet18 quartet, alphabetical → canonical)
+======================================================================
+Test samples            : 20142
+Lineage accuracy        : 0.8219
+Subtype accuracy        : 0.6276
+Hierarchical accuracy   : 0.6276
+Subtype macro F1        : 0.3787
+Subtype weighted F1     : 0.5891
+
+Per-class precision / recall / F1 (subtype):
+                       precision    recall  f1-score   support
+
+       Invasive_Tumor     0.8011    0.8645    0.8316      4760
+Prolif_Invasive_Tumor     0.5727    0.1175    0.1950       536
+               DCIS_1     0.7376    0.8793    0.8022      1889
+               DCIS_2     0.7480    0.7844    0.7657      1521
+              T_Cells     0.0000    0.0000    0.0000      1469
+              B_Cells     0.2556    0.0819    0.1240       562
+        Macrophages_1     0.1502    0.2555    0.1892      1174
+        Macrophages_2     0.0205    0.0419    0.0275       215
+          Endothelial     0.5041    0.1072    0.1769      1147
+        Myoepi_ACTA2+     0.4533    0.4766    0.4647       856
+        Myoepi_KRT15+     0.6447    0.5147    0.5724       476
+    Perivascular-Like     0.1579    0.0270    0.0462       111
+              Stromal     0.6503    0.8247    0.7272      5426
+
+             accuracy                         0.6276     20142
+            macro avg     0.4382    0.3827    0.3787     20142
+         weighted avg     0.5856    0.6276    0.5891     20142
