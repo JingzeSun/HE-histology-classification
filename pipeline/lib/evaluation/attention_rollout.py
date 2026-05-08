@@ -61,13 +61,58 @@ def _detect_vit_kind(model) -> str:
 # ---------------------------------------------------------------------------
 
 def _phikon_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
-    """For Phikon: HF model accepts output_attentions=True and returns the
-    per-layer attention probabilities directly. No hooks needed.
+    """For Phikon: capture attention probabilities by monkey-patching each
+    HF self-attention block's forward to force ``output_attentions=True``
+    locally. Relying on HF's top-level ``output_attentions=True`` kwarg can
+    silently produce an empty attentions tuple under some configurations
+    (LoRA-wrapped query/value, custom wrappers, version skew); patching
+    each attention module is robust regardless.
     """
     hf = model.backbone.hf
-    with torch.no_grad():
-        out = hf(pixel_values=x, output_attentions=True)
-    return list(out.attentions)   # tuple → list of (B, heads, seq, seq)
+    if not hasattr(hf, "encoder") or not hasattr(hf.encoder, "layer"):
+        raise RuntimeError(
+            "Phikon HF model does not expose .encoder.layer; cannot install "
+            "attention-rollout hooks."
+        )
+
+    captured: List[torch.Tensor] = []
+    originals = []
+
+    for layer in hf.encoder.layer:
+        attn_module = layer.attention.attention   # ViTSelfAttention
+        originals.append(attn_module.forward)
+
+        def make_patched(orig_fwd):
+            def patched(*args, **kwargs):
+                # Force the inner attention to return attention_probs.
+                kwargs["output_attentions"] = True
+                outputs = orig_fwd(*args, **kwargs)
+                # outputs = (context_layer, attention_probs) when
+                # output_attentions=True. Capture the probs.
+                if isinstance(outputs, tuple) and len(outputs) >= 2:
+                    captured.append(outputs[1].detach())
+                # Return only context_layer in a 1-tuple so the caller
+                # (ViTLayer) sees the same shape as the unpatched path
+                # would have without output_attentions.
+                return (outputs[0],)
+            return patched
+
+        attn_module.forward = make_patched(attn_module.forward)
+
+    try:
+        with torch.no_grad():
+            _ = model(x)   # full forward triggers every layer
+    finally:
+        for layer, orig in zip(hf.encoder.layer, originals):
+            layer.attention.attention.forward = orig
+
+    if not captured:
+        raise RuntimeError(
+            "Attention rollout: no attention probs captured from Phikon. "
+            "Patches may not have fired — check that model.backbone.hf.encoder.layer "
+            "is the ModuleList of transformer blocks for this transformers version."
+        )
+    return captured
 
 
 def _torchvision_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
