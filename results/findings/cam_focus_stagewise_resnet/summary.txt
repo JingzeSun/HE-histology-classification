@@ -1,0 +1,18 @@
+CAM Central Focus Rate Summary
+================================
+Predictor       : stagewise / resnet
+Test CSV        : /root/autodl-tmp/DATA3888-image-13/pipeline/stagewise/splits/test.csv
+N samples       : 200
+Centre window   : 50×50 of 224×224
+Chance baseline : 0.0498
+
+Distribution:
+  mean   : 1.0000
+  std    : 0.0000
+  p25    : 1.0000
+  median : 1.0000
+  p75    : 1.0000
+  min    : 1.0000
+  max    : 1.0000
+
+Verdict: OK — CAM concentrates on the central cell as expected.

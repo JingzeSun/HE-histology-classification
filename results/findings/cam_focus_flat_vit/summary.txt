@@ -1,0 +1,18 @@
+CAM Central Focus Rate Summary
+================================
+Predictor       : flat / vit
+Test CSV        : /root/autodl-tmp/DATA3888-image-13/pipeline/stagewise/splits/test.csv
+N samples       : 200
+Centre window   : 50×50 of 224×224
+Chance baseline : 0.0498
+
+Distribution:
+  mean   : 0.0499
+  std    : 0.0075
+  p25    : 0.0466
+  median : 0.0500
+  p75    : 0.0541
+  min    : 0.0278
+  max    : 0.0750
+
+Verdict: CONCERNING — CAM mostly outside the centre, model may rely on context.

@@ -1,0 +1,18 @@
+CAM Central Focus Rate Summary
+================================
+Predictor       : e2e / phikon
+Test CSV        : /root/autodl-tmp/DATA3888-image-13/pipeline/stagewise/splits/test.csv
+N samples       : 200
+Centre window   : 50×50 of 224×224
+Chance baseline : 0.0498
+
+Distribution:
+  mean   : 0.0505
+  std    : 0.0071
+  p25    : 0.0461
+  median : 0.0501
+  p75    : 0.0550
+  min    : 0.0245
+  max    : 0.0748
+
+Verdict: CONCERNING — CAM mostly outside the centre, model may rely on context.
