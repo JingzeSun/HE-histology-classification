@@ -84,6 +84,10 @@ from torch.utils.data import DataLoader, Dataset  # noqa: E402
 from torchvision import transforms  # noqa: E402
 
 from pipeline.lib import config as cfg  # noqa: E402
+from pipeline.lib.data_utils import extract_cell_id  # noqa: E402
+from pipeline.lib.spatial_features import (  # noqa: E402
+    SPATIAL_FEATURE_DIM, build_spatial_feature_lookup,
+)
 from pipeline.stagewise.model import create_stagewise_model  # noqa: E402
 
 
@@ -157,9 +161,13 @@ TASK_SPECS: Dict[str, dict] = {
 # =====================================================================
 
 class StagewiseImageDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, label_col: str, train: bool):
+    def __init__(self, df: pd.DataFrame, label_col: str, train: bool,
+                 spatial_lookup: Optional[Dict[int, np.ndarray]] = None,
+                 spatial_dim: int = 0):
         self.df = df.reset_index(drop=True)
         self.label_col = label_col
+        self.spatial_lookup = spatial_lookup
+        self.spatial_dim = int(spatial_dim) if spatial_lookup is not None else 0
         if train:
             self.transform = transforms.Compose([
                 transforms.Resize((IMG_SIZE, IMG_SIZE)),
@@ -180,9 +188,20 @@ class StagewiseImageDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.df.iloc[idx]
-        with Image.open(row["filepath"]) as pil:
+        path = Path(row["filepath"])
+        with Image.open(path) as pil:
             image = pil.convert("RGB")
-        return self.transform(image), int(row[self.label_col])
+        image_t = self.transform(image)
+        label = int(row[self.label_col])
+        if self.spatial_lookup is None:
+            return image_t, label
+        cell_id = extract_cell_id(path)
+        vec = self.spatial_lookup.get(cell_id) if cell_id is not None else None
+        if vec is None:
+            spatial = np.zeros(self.spatial_dim, dtype=np.float32)
+        else:
+            spatial = np.asarray(vec, dtype=np.float32)
+        return image_t, torch.from_numpy(spatial), label
 
 
 # =====================================================================
@@ -347,16 +366,29 @@ class _EMA:
 # Train / eval one epoch
 # =====================================================================
 
+def _unpack_batch(batch, device):
+    """Loaders may return (image, label) (no spatial) or (image, spatial, label).
+    Normalise to a triple (image, spatial-or-None, label)."""
+    if len(batch) == 2:
+        images, labels = batch
+        return images.to(device), None, labels.to(device)
+    images, spatial, labels = batch
+    return images.to(device), spatial.to(device), labels.to(device)
+
+
 def _train_one_epoch(model, loader, optimizer, criterion, device,
                      grad_clip=None, ema: Optional["_EMA"] = None):
     model.train()
     total_loss, n_seen = 0.0, 0
     preds, tgts = [], []
-    for images, labels in loader:
-        images = images.to(device)
-        labels = labels.to(device)
+    out_features = None
+    for batch in loader:
+        images, spatial, labels = _unpack_batch(batch, device)
         optimizer.zero_grad(set_to_none=True)
-        logits = model(images)
+        if spatial is not None:
+            logits = model(images, spatial=spatial)
+        else:
+            logits = model(images)
         loss = criterion(logits, labels)
         loss.backward()
         if grad_clip and grad_clip > 0:
@@ -368,7 +400,8 @@ def _train_one_epoch(model, loader, optimizer, criterion, device,
         n_seen += images.size(0)
         preds.extend(logits.argmax(dim=1).detach().cpu().numpy())
         tgts.extend(labels.detach().cpu().numpy())
-    metrics = _metrics_from_arrays(np.asarray(tgts), np.asarray(preds), model.fc.out_features if hasattr(model, "fc") else logits.shape[1])
+        out_features = logits.shape[1]
+    metrics = _metrics_from_arrays(np.asarray(tgts), np.asarray(preds), out_features)
     metrics["loss"] = total_loss / max(1, n_seen)
     return metrics
 
@@ -377,18 +410,21 @@ def _evaluate(model, loader, criterion, device):
     model.eval()
     total_loss, n = 0.0, 0
     preds, tgts = [], []
+    out_features = None
     with torch.no_grad():
-        for images, labels in loader:
-            images = images.to(device)
-            labels = labels.to(device)
-            logits = model(images)
+        for batch in loader:
+            images, spatial, labels = _unpack_batch(batch, device)
+            if spatial is not None:
+                logits = model(images, spatial=spatial)
+            else:
+                logits = model(images)
             loss = criterion(logits, labels)
             total_loss += loss.item() * images.size(0)
             n += images.size(0)
             preds.extend(logits.argmax(dim=1).cpu().tolist())
             tgts.extend(labels.cpu().tolist())
-    num_classes = model.fc.out_features if hasattr(model, "fc") else logits.shape[1]
-    metrics = _metrics_from_arrays(np.asarray(tgts), np.asarray(preds), num_classes)
+            out_features = logits.shape[1]
+    metrics = _metrics_from_arrays(np.asarray(tgts), np.asarray(preds), out_features)
     metrics["loss"] = total_loss / max(1, n)
     metrics["preds"] = preds
     metrics["targets"] = tgts
@@ -403,7 +439,8 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
                df_all_test: pd.DataFrame,
                splits_dir: Path, output_dir: Path, device: torch.device,
                args: argparse.Namespace,
-               num_workers: int = 0):
+               num_workers: int = 0,
+               spatial_lookup: Optional[Dict[int, np.ndarray]] = None):
     """Train a single stagewise head. Saves best_checkpoint.pt with metadata."""
     spec = TASK_SPECS[task_name]
     print("\n" + "=" * 70)
@@ -424,9 +461,13 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
     print(f"  Train: {len(df_train)} | Val: {len(df_val)} | Test: {len(df_test)}", flush=True)
 
     # --- Build datasets / loaders ---
-    train_ds = StagewiseImageDataset(df_train, spec["label_col"], train=True)
-    val_ds = StagewiseImageDataset(df_val, spec["label_col"], train=False)
-    test_ds = StagewiseImageDataset(df_test, spec["label_col"], train=False)
+    spatial_dim = SPATIAL_FEATURE_DIM if (spatial_lookup is not None) else 0
+    train_ds = StagewiseImageDataset(df_train, spec["label_col"], train=True,
+                                      spatial_lookup=spatial_lookup, spatial_dim=spatial_dim)
+    val_ds = StagewiseImageDataset(df_val, spec["label_col"], train=False,
+                                    spatial_lookup=spatial_lookup, spatial_dim=spatial_dim)
+    test_ds = StagewiseImageDataset(df_test, spec["label_col"], train=False,
+                                     spatial_lookup=spatial_lookup, spatial_dim=spatial_dim)
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                               num_workers=num_workers, pin_memory=device.type == "cuda")
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
@@ -435,7 +476,8 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
                              num_workers=num_workers, pin_memory=device.type == "cuda")
 
     # --- Model + optimizer (differential LR) ---
-    model = create_stagewise_model(num_classes=num_classes, backbone=args.backbone).to(device)
+    model = create_stagewise_model(num_classes=num_classes, backbone=args.backbone,
+                                   spatial_dim=spatial_dim).to(device)
     optimizer = optim.Adam([
         {"params": model.backbone_params, "lr": args.backbone_lr},
         {"params": model.head_params,     "lr": args.head_lr},
@@ -595,6 +637,7 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             "num_classes": num_classes,
             "class_names": class_names,
             "backbone": args.backbone,
+            "spatial_dim": spatial_dim,
             "architecture": "stagewise",
             "recipe": "jianhao_final_resnet18_stagewise",
             "selection": selection,
@@ -742,6 +785,13 @@ def parse_args() -> argparse.Namespace:
                    help="Exponential moving average decay over model parameters. "
                         "0 disables (default). Try 0.999 — val/test/saved checkpoint "
                         "all use the EMA-averaged weights so deployment matches selection.")
+    p.add_argument("--use-spatial-features", action="store_true",
+                   help="Concat 5-dim cell-neighbourhood features into the L1/L2 "
+                        "classifier head (resnet backbone only). Lookup is built "
+                        "once from --cbr-path and shared across all tasks.")
+    p.add_argument("--cbr-path", type=str, default="Data/metadata_code/cbr.csv",
+                   help="Path to cbr.csv (cell boundary vertices), used to "
+                        "compute the 5-dim spatial features.")
     p.add_argument("--force", action="store_true",
                    help="Retrain even if best_checkpoint.pt already exists.")
     p.add_argument("--save-all-epochs", action="store_true")
@@ -814,13 +864,25 @@ def main():
     df_test = _attach_flat_13_label(df_test)
     print(f"Loaded train={len(df_train)} val={len(df_val)} from {splits_dir}", flush=True)
 
+    # Build the spatial feature lookup once and share it across all 4 tasks.
+    spatial_lookup: Optional[Dict[int, np.ndarray]] = None
+    if args.use_spatial_features:
+        if args.backbone != "resnet":
+            print(f"WARNING: --use-spatial-features only wired for resnet backbone; "
+                  f"backbone={args.backbone!r} will ignore the spatial branch.",
+                  flush=True)
+        spatial_lookup = build_spatial_feature_lookup(Path(args.cbr_path))
+        print(f"  Spatial lookup ready: {len(spatial_lookup)} cells × "
+              f"{SPATIAL_FEATURE_DIM} features.", flush=True)
+
     summary = []
     for task in tasks:
         if task not in TASK_SPECS:
             print(f"Unknown task: {task}", file=sys.stderr)
             continue
         result = train_task(task, df_train, df_val, df_test, splits_dir, output_dir,
-                            device, args=args, num_workers=args.num_workers)
+                            device, args=args, num_workers=args.num_workers,
+                            spatial_lookup=spatial_lookup)
         summary.append(result)
 
     # Final summary

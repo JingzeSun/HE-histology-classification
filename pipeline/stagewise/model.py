@@ -4,15 +4,27 @@ The stagewise branch is Jianhao's ResNet18 transfer-learning pipeline.  ViT is
 kept as an optional backbone for comparison with the shared E2E framework, but
 the default is deliberately ResNet18.
 
-For ResNet18 we return a plain torchvision ResNet object with its ``fc`` layer
-replaced.  That keeps the state_dict keys identical to Jianhao's standalone
-experiments (``conv1.weight``, ..., ``fc.weight``), so old ``best_model.pth``
-files can be loaded without any key translation.
+For ResNet18 (no spatial features), we return a plain torchvision ResNet object
+with its ``fc`` layer replaced.  That keeps the state_dict keys identical to
+Jianhao's standalone experiments (``conv1.weight``, ..., ``fc.weight``), so old
+``best_model.pth`` files can be loaded without any key translation.
+
+When spatial features are enabled (``spatial_dim > 0``), we wrap the resnet
+backbone with a small spatial encoder + a fused linear classifier head. The
+state_dict keys then become ``resnet.conv1.weight``, ..., ``spatial_encoder.*``,
+``classifier.*``. e2e_test.py's auto-detection looks for ``resnet.`` prefix to
+choose the right architecture.
 """
 from __future__ import annotations
 
+from typing import Optional
+
+import torch
 import torch.nn as nn
 import torchvision.models as tv_models
+
+
+SPATIAL_EMB_DIM = 32   # output dim of the spatial encoder; matches e2e
 
 
 class StagewiseViT(nn.Module):
@@ -31,7 +43,7 @@ class StagewiseViT(nn.Module):
         )
         self.classifier = nn.Linear(hidden_dim, num_classes)
 
-    def forward(self, x):
+    def forward(self, x, spatial=None):  # spatial unused; signature for uniform call site
         return self.classifier(self.projection(self.backbone(x)))
 
     @property
@@ -41,6 +53,56 @@ class StagewiseViT(nn.Module):
     @property
     def backbone_params(self):
         return list(self.backbone.parameters())
+
+
+class _ResNet18Spatial(nn.Module):
+    """ResNet18 + 5-dim spatial encoder + fused linear classifier.
+
+    Architecture:
+        image (B,3,224,224) → resnet18 (no fc) → (B, 512)
+        spatial (B, spatial_dim) → spatial_encoder → (B, 32)
+        concat → classifier Linear(544, num_classes)
+
+    head_params include the new classifier + spatial_encoder (trained at HEAD_LR).
+    backbone_params are the resnet trunk only (trained at BACKBONE_LR).
+
+    State_dict keys:
+        resnet.conv1.weight, resnet.bn1.*, ..., resnet.layer4.*.bn2.*,
+        spatial_encoder.0.weight, ..., classifier.weight, classifier.bias.
+    """
+
+    def __init__(self, num_classes: int, spatial_dim: int):
+        super().__init__()
+        self.spatial_dim = int(spatial_dim)
+        self.resnet = tv_models.resnet18(weights=tv_models.ResNet18_Weights.IMAGENET1K_V1)
+        feature_dim = self.resnet.fc.in_features    # 512
+        self.resnet.fc = nn.Identity()
+        self.spatial_encoder = nn.Sequential(
+            nn.Linear(self.spatial_dim, 32),
+            nn.GELU(),
+            nn.Dropout(p=0.2),
+            nn.Linear(32, SPATIAL_EMB_DIM),
+            nn.GELU(),
+        )
+        self.classifier = nn.Linear(feature_dim + SPATIAL_EMB_DIM, num_classes)
+
+    def forward(self, x: torch.Tensor, spatial: Optional[torch.Tensor] = None) -> torch.Tensor:
+        feat = self.resnet(x)                   # (B, 512)
+        if spatial is None:
+            spatial = torch.zeros(x.size(0), self.spatial_dim,
+                                  device=x.device, dtype=x.dtype)
+        emb = self.spatial_encoder(spatial)     # (B, SPATIAL_EMB_DIM)
+        fused = torch.cat([feat, emb], dim=1)
+        return self.classifier(fused)
+
+    @property
+    def head_params(self):
+        return (list(self.spatial_encoder.parameters())
+                + list(self.classifier.parameters()))
+
+    @property
+    def backbone_params(self):
+        return list(self.resnet.parameters())
 
 
 def _make_resnet18(num_classes: int):
@@ -54,9 +116,21 @@ def _make_resnet18(num_classes: int):
     return model
 
 
-def create_stagewise_model(num_classes: int, backbone: str = "resnet") -> nn.Module:
+def create_stagewise_model(num_classes: int,
+                           backbone: str = "resnet",
+                           spatial_dim: int = 0) -> nn.Module:
+    """Build a stagewise classifier.
+
+    Args:
+        num_classes: head output dim.
+        backbone: "resnet" (Jianhao default) or "vit" (ablation).
+        spatial_dim: 0 disables; >0 enables the spatial encoder branch (only
+            implemented for the resnet backbone — vit path ignores it).
+    """
     backbone = backbone.lower()
     if backbone == "resnet":
+        if spatial_dim and spatial_dim > 0:
+            return _ResNet18Spatial(num_classes=num_classes, spatial_dim=spatial_dim)
         return _make_resnet18(num_classes)
     if backbone == "vit":
         return StagewiseViT(num_classes=num_classes)
