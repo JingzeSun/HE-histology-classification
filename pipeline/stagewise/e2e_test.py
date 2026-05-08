@@ -151,10 +151,33 @@ class EvalDataset(Dataset):
 # =====================================================================
 
 def _infer_backbone_from_state_dict(state_dict: dict) -> str:
-    keys = state_dict.keys()
+    keys = list(state_dict.keys())
+    # Phikon (HuggingFace ViT wrapped via _PhikonWrap.hf) — most specific check first.
+    if any(k.startswith("backbone.hf.") for k in keys):
+        return "phikon"
     if any(k.startswith("backbone.") or k.startswith("projection.") for k in keys):
         return "vit"
     return "resnet"
+
+
+def _infer_lora_from_state_dict(state_dict: dict) -> Tuple[int, int]:
+    """Detect LoRA blocks count and rank from a Phikon ckpt.
+
+    Returns (n_blocks, rank). Both 0 if no LoRA keys present.
+    """
+    if not isinstance(state_dict, dict):
+        return 0, 0
+    block_indices = set()
+    rank = 0
+    for k, v in state_dict.items():
+        if k.endswith(".lora_A") and hasattr(v, "ndim") and v.ndim == 2:
+            # Phikon LoRA keys: backbone.hf.encoder.layer.<N>.attention.attention.<query|value>.lora_A
+            import re as _re
+            m = _re.search(r"\.layer\.(\d+)\.", k)
+            if m:
+                block_indices.add(int(m.group(1)))
+                rank = int(v.shape[0])
+    return len(block_indices), rank
 
 
 def _infer_spatial_dim_from_state_dict(state_dict: dict) -> int:
@@ -222,9 +245,29 @@ def _load_stagewise_model(checkpoint_path: Path, device: torch.device,
 
     has_aux = _has_aux_imm_str_head(state_dict)
     num_classes = len(class_names)
-    model = create_stagewise_model(num_classes=num_classes, backbone=backbone,
-                                   spatial_dim=spatial_dim,
-                                   with_aux_imm_str=has_aux).to(device)
+    build_kwargs = {
+        "num_classes": num_classes,
+        "backbone": backbone,
+        "spatial_dim": spatial_dim,
+        "with_aux_imm_str": has_aux,
+    }
+    if backbone == "phikon":
+        # Recover LoRA config + foundation source from the payload (preferred)
+        # or from state_dict shapes (fallback for hand-saved ckpts).
+        lora_blocks_pl = int(payload.get("lora_blocks", 0)) if isinstance(payload, dict) else 0
+        lora_rank_pl = int(payload.get("lora_rank", 0)) if isinstance(payload, dict) else 0
+        if lora_blocks_pl == 0 or lora_rank_pl == 0:
+            lora_blocks_pl, lora_rank_pl = _infer_lora_from_state_dict(state_dict)
+        foundation_checkpoint = (payload.get("foundation_checkpoint")
+                                 if isinstance(payload, dict) else None) or "owkin/phikon"
+        build_kwargs.update({
+            "foundation_checkpoint": foundation_checkpoint,
+            "lora_blocks": lora_blocks_pl,
+            "lora_rank": lora_rank_pl,
+            "lora_alpha": float(payload.get("lora_alpha", 16.0))
+                           if isinstance(payload, dict) else 16.0,
+        })
+    model = create_stagewise_model(**build_kwargs).to(device)
     model.load_state_dict(state_dict)
     model.eval()
     return model, class_names, task, backbone, spatial_dim, has_aux

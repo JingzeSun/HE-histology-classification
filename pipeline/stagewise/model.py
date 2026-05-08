@@ -25,6 +25,9 @@ import torchvision.models as tv_models
 
 
 SPATIAL_EMB_DIM = 32   # output dim of the spatial encoder; matches e2e
+DEFAULT_LORA_RANK = 8
+DEFAULT_LORA_ALPHA = 16.0
+DEFAULT_LORA_BLOCKS = 4
 
 
 class StagewiseViT(nn.Module):
@@ -192,19 +195,137 @@ def _make_resnet18(num_classes: int):
     return model
 
 
+class _PhikonStagewise(nn.Module):
+    """Phikon ViT-B/16 backbone (frozen + LoRA on last N blocks) + optional
+    spatial encoder + linear classifier + optional Imm-vs-Str aux head.
+
+    Same forward signature as `_ResNet18Spatial` / `_ResNet18L1Aux`, so the
+    train/eval loops are polymorphic across backbones.
+
+    State_dict structure:
+        backbone.hf.embeddings.*               # frozen
+        backbone.hf.encoder.layer.{0..7}.*     # frozen
+        backbone.hf.encoder.layer.{8..11}.attention.attention.{query,value}.base.*  # frozen
+        backbone.hf.encoder.layer.{8..11}.attention.attention.{query,value}.lora_A/B  # trainable
+        spatial_encoder.* / classifier.* / aux_imm_str.*  # trainable
+    """
+
+    def __init__(self, num_classes: int,
+                 foundation_checkpoint: str,
+                 spatial_dim: int = 0,
+                 with_aux_imm_str: bool = False,
+                 lora_blocks: int = DEFAULT_LORA_BLOCKS,
+                 lora_rank: int = DEFAULT_LORA_RANK,
+                 lora_alpha: float = DEFAULT_LORA_ALPHA):
+        super().__init__()
+        # Lazy imports keep model.py importable even when the e2e foundation
+        # stack (transformers etc.) isn't installed.
+        from pathlib import Path as _Path
+        from pipeline.e2e.models.foundation_loader import load_foundation_encoder
+
+        encoder, feature_dim = load_foundation_encoder("phikon", _Path(foundation_checkpoint))
+        # Freeze whole encoder; LoRA reopens grad on the wrapped Linear deltas only.
+        for p in encoder.parameters():
+            p.requires_grad = False
+        self.backbone = encoder
+        self.freeze_backbone = True   # apply_lora_to_foundation will flip this
+        self.feature_dim = int(feature_dim)
+        self.spatial_dim = int(spatial_dim)
+        self.lora_blocks = int(lora_blocks)
+        self.lora_rank = int(lora_rank)
+        self.lora_alpha = float(lora_alpha)
+
+        if self.spatial_dim > 0:
+            self.spatial_encoder = nn.Sequential(
+                nn.Linear(self.spatial_dim, 32),
+                nn.GELU(),
+                nn.Dropout(p=0.2),
+                nn.Linear(32, SPATIAL_EMB_DIM),
+                nn.GELU(),
+            )
+            head_in = self.feature_dim + SPATIAL_EMB_DIM
+        else:
+            self.spatial_encoder = None
+            head_in = self.feature_dim
+
+        self.classifier = nn.Linear(head_in, num_classes)
+        self.aux_imm_str = nn.Linear(head_in, 2) if with_aux_imm_str else None
+
+        if self.lora_blocks > 0:
+            from pipeline.e2e.models.lora import apply_lora_to_foundation
+            apply_lora_to_foundation(
+                self,
+                n_blocks=self.lora_blocks,
+                rank=self.lora_rank,
+                alpha=self.lora_alpha,
+            )
+
+    def _features(self, x: torch.Tensor, spatial: Optional[torch.Tensor]) -> torch.Tensor:
+        # Backbone is wrapped in _PhikonWrap which expects pixel_values.
+        # When freeze_backbone=True (no LoRA), avoid grad to save memory; with
+        # LoRA enabled apply_lora_to_foundation flips that flag.
+        if self.freeze_backbone:
+            with torch.no_grad():
+                feat = self.backbone(x)
+        else:
+            feat = self.backbone(x)
+        if self.spatial_encoder is None:
+            return feat
+        if spatial is None:
+            spatial = torch.zeros(x.size(0), self.spatial_dim,
+                                  device=x.device, dtype=x.dtype)
+        return torch.cat([feat, self.spatial_encoder(spatial)], dim=1)
+
+    def forward(self, x: torch.Tensor, spatial: Optional[torch.Tensor] = None,
+                return_aux: bool = False):
+        feat = self._features(x, spatial)
+        main = self.classifier(feat)
+        if return_aux:
+            if self.aux_imm_str is None:
+                raise ValueError(
+                    "return_aux=True but model was built without aux head."
+                )
+            return main, self.aux_imm_str(feat)
+        return main
+
+    @property
+    def backbone_params(self):
+        """LoRA adapters live inside the backbone but are the only params we
+        train there. Returned at backbone_lr by the optimizer setup."""
+        return [p for _, p in self.backbone.named_parameters() if p.requires_grad]
+
+    @property
+    def head_params(self):
+        params = list(self.classifier.parameters())
+        if self.spatial_encoder is not None:
+            params += list(self.spatial_encoder.parameters())
+        if self.aux_imm_str is not None:
+            params += list(self.aux_imm_str.parameters())
+        return params
+
+
 def create_stagewise_model(num_classes: int,
                            backbone: str = "resnet",
                            spatial_dim: int = 0,
-                           with_aux_imm_str: bool = False) -> nn.Module:
+                           with_aux_imm_str: bool = False,
+                           foundation_checkpoint: Optional[str] = None,
+                           lora_blocks: int = DEFAULT_LORA_BLOCKS,
+                           lora_rank: int = DEFAULT_LORA_RANK,
+                           lora_alpha: float = DEFAULT_LORA_ALPHA) -> nn.Module:
     """Build a stagewise classifier.
 
     Args:
         num_classes: head output dim.
-        backbone: "resnet" (Jianhao default) or "vit" (ablation).
-        spatial_dim: 0 disables; >0 enables the spatial encoder branch (only
-            implemented for the resnet backbone — vit path ignores it).
+        backbone: "resnet" (Jianhao default), "vit" (ablation), or "phikon"
+            (pathology SSL ViT-B/16 + LoRA).
+        spatial_dim: 0 disables; >0 enables the spatial encoder branch.
+            Implemented for resnet and phikon backbones; vit path ignores it.
         with_aux_imm_str: only meaningful for L1 (num_classes=3). Adds an
             auxiliary 2-class Immune-vs-Stromal head sharing the trunk.
+        foundation_checkpoint: required when backbone="phikon". Path or HF
+            repo id (e.g. "owkin/phikon" or local snapshot dir).
+        lora_blocks / lora_rank / lora_alpha: phikon-only LoRA settings;
+            applied to query+value Linear in the last n blocks.
     """
     backbone = backbone.lower()
     if backbone == "resnet":
@@ -215,4 +336,19 @@ def create_stagewise_model(num_classes: int,
         return _make_resnet18(num_classes)
     if backbone == "vit":
         return StagewiseViT(num_classes=num_classes)
+    if backbone == "phikon":
+        if not foundation_checkpoint:
+            raise ValueError(
+                "backbone='phikon' requires foundation_checkpoint (path to weights "
+                "or HF repo id like 'owkin/phikon')."
+            )
+        return _PhikonStagewise(
+            num_classes=num_classes,
+            foundation_checkpoint=foundation_checkpoint,
+            spatial_dim=spatial_dim,
+            with_aux_imm_str=with_aux_imm_str,
+            lora_blocks=lora_blocks,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
+        )
     raise ValueError(f"Unsupported stagewise backbone: {backbone}")

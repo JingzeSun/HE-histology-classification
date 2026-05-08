@@ -505,20 +505,36 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
                              num_workers=num_workers, pin_memory=device.type == "cuda")
 
     # --- Model + optimizer (differential LR) ---
-    # Aux Imm-vs-Str head is only meaningful for L1 (3-class lineage prediction).
+    # Aux Imm-vs-Str head is only meaningful for L1 (3-class lineage prediction)
+    # and is currently wired for resnet + phikon backbones.
     use_aux_imm_str = (task_name == "l1_lineage"
                        and args.aux_imm_str_weight and args.aux_imm_str_weight > 0
-                       and args.backbone == "resnet")
-    model = create_stagewise_model(num_classes=num_classes, backbone=args.backbone,
-                                   spatial_dim=spatial_dim,
-                                   with_aux_imm_str=use_aux_imm_str).to(device)
+                       and args.backbone in ("resnet", "phikon"))
+    model_kwargs = {
+        "num_classes": num_classes,
+        "backbone": args.backbone,
+        "spatial_dim": spatial_dim,
+        "with_aux_imm_str": use_aux_imm_str,
+    }
+    if args.backbone == "phikon":
+        model_kwargs.update({
+            "foundation_checkpoint": args.foundation_checkpoint,
+            "lora_blocks": args.lora_blocks,
+            "lora_rank": args.lora_rank,
+            "lora_alpha": args.lora_alpha,
+        })
+    model = create_stagewise_model(**model_kwargs).to(device)
     if use_aux_imm_str:
         print(f"  L1 aux Imm-vs-Str head enabled "
               f"(loss weight={args.aux_imm_str_weight}).", flush=True)
-    optimizer = optim.Adam([
-        {"params": model.backbone_params, "lr": args.backbone_lr},
-        {"params": model.head_params,     "lr": args.head_lr},
-    ], weight_decay=args.weight_decay)
+    # Build optimizer groups defensively — Phikon with --lora-blocks 0 leaves
+    # the backbone fully frozen, so backbone_params is empty in that case.
+    opt_groups = []
+    if model.backbone_params:
+        opt_groups.append({"params": model.backbone_params, "lr": args.backbone_lr})
+    if model.head_params:
+        opt_groups.append({"params": model.head_params,     "lr": args.head_lr})
+    optimizer = optim.Adam(opt_groups, weight_decay=args.weight_decay)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=args.epochs, eta_min=1e-6)
 
@@ -584,6 +600,9 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
         "ema_decay": args.ema_decay if ema is not None else 0.0,
         "aux_imm_str_weight": float(args.aux_imm_str_weight) if use_aux_imm_str else 0.0,
         "spatial_dim": int(spatial_dim),
+        "lora_blocks": int(args.lora_blocks) if args.backbone == "phikon" else 0,
+        "lora_rank": int(args.lora_rank) if args.backbone == "phikon" else 0,
+        "foundation_checkpoint": args.foundation_checkpoint if args.backbone == "phikon" else None,
     }
     log(f"Hyperparameters: {hp}")
     if ema is not None:
@@ -680,6 +699,10 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             "backbone": args.backbone,
             "spatial_dim": spatial_dim,
             "aux_imm_str_weight": float(args.aux_imm_str_weight) if use_aux_imm_str else 0.0,
+            "lora_blocks": int(args.lora_blocks) if args.backbone == "phikon" else 0,
+            "lora_rank": int(args.lora_rank) if args.backbone == "phikon" else 0,
+            "lora_alpha": float(args.lora_alpha) if args.backbone == "phikon" else 0.0,
+            "foundation_checkpoint": args.foundation_checkpoint if args.backbone == "phikon" else None,
             "architecture": "stagewise",
             "recipe": "jianhao_final_resnet18_stagewise",
             "selection": selection,
@@ -788,8 +811,20 @@ def parse_args() -> argparse.Namespace:
                    help="Directory with train.csv / val.csv / weights_*.csv etc.")
     p.add_argument("--output-dir", type=str, default="saved_models/stagewise",
                    help="Where to save trained model checkpoints.")
-    p.add_argument("--backbone", choices=["resnet", "vit"], default=DEFAULT_BACKBONE,
-                   help="Backbone for every stagewise model. Default is Jianhao's ResNet18.")
+    p.add_argument("--backbone", choices=["resnet", "vit", "phikon"], default=DEFAULT_BACKBONE,
+                   help="Backbone for every stagewise model. Default is Jianhao's "
+                        "ResNet18. 'phikon' enables Phikon ViT-B/16 (frozen) + LoRA.")
+    p.add_argument("--foundation-checkpoint", type=str, default="owkin/phikon",
+                   help="Path or HF repo id for Phikon weights "
+                        "(default: 'owkin/phikon', auto-downloaded by transformers).")
+    p.add_argument("--lora-blocks", type=int, default=4,
+                   help="Phikon-only. Number of trailing transformer blocks to "
+                        "wrap with LoRA (q/v Linears). 0 disables LoRA, leaving the "
+                        "encoder fully frozen. Default 4 matches the e2e setup.")
+    p.add_argument("--lora-rank", type=int, default=8,
+                   help="Phikon-only. LoRA rank.")
+    p.add_argument("--lora-alpha", type=float, default=16.0,
+                   help="Phikon-only. LoRA scaling alpha (effective scale = alpha/rank).")
     p.add_argument("--tasks", nargs="+", default=DEFAULT_TASKS,
                    help=("Tasks to train. Defaults to the hierarchy only. Accepted aliases: "
                          "all, hierarchy, flat, l1, l1_lineage, l2, immune, stromal, tumour/tumor."))
