@@ -101,19 +101,51 @@ def load_spatial_lookup(cbr_path_str: str | None = None) -> dict:
     return build_spatial_feature_lookup(cbr_path)
 
 
+def _looks_like_hf_snapshot(path: Path) -> bool:
+    """Heuristic: a usable HF snapshot has config.json + at least one weight file."""
+    if not path.is_dir():
+        return False
+    if not (path / "config.json").exists():
+        return False
+    return any(
+        (path / fn).exists()
+        for fn in ("pytorch_model.bin", "model.safetensors",
+                   "tf_model.h5", "flax_model.msgpack")
+    )
+
+
 @_cache
 def resolve_foundation_dir(foundation_name: str) -> str:
-    """Snapshot-download the foundation encoder repo to a flat local dir.
+    """Return a local directory that holds the foundation encoder snapshot.
 
-    Returns an absolute local path. Using local_dir (instead of cache_dir's
-    blobs+snapshots+symlinks layout) avoids the Windows symlink permission
-    requirement and avoids transformers receiving a string with backslashes
-    where it expects a repo id.
+    Lookup order:
+      1. `pretrained/<name>/` — server-side pre-downloaded directory used by
+         training (`--foundation-checkpoint pretrained/phikon`). Avoids the HF
+         round-trip when the user already has the snapshot locally.
+      2. `_hf_cache/<owner>--<repo>/` — previously-downloaded snapshot.
+      3. Fresh HF download via `snapshot_download` (one-time cost).
+
+    Using `local_dir` (instead of HF's blobs+snapshots+symlinks cache layout)
+    avoids the Windows symlink permission requirement and side-steps the path
+    string mangling that transformers does when it receives a repo id with '/'.
     """
+    # 1. Server-side pretrained directory (matches the training flag convention).
+    pretrained_path = PROJECT_ROOT / "pretrained" / foundation_name
+    if _looks_like_hf_snapshot(pretrained_path):
+        print(f"[model_loader] Using local foundation snapshot: {pretrained_path}",
+              flush=True)
+        return str(pretrained_path)
+
+    # 2 + 3. HF cache hit or fresh download.
     from huggingface_hub import snapshot_download
     repo_id = _FOUNDATION_HF_IDS[foundation_name]
     target_dir = _repo_dir(repo_id)
+    if _looks_like_hf_snapshot(target_dir):
+        print(f"[model_loader] Using HF cache: {target_dir}", flush=True)
+        return str(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[model_loader] Downloading foundation snapshot {repo_id} → {target_dir}",
+          flush=True)
     return snapshot_download(repo_id=repo_id, local_dir=str(target_dir))
 
 
