@@ -237,13 +237,25 @@ class StagewisePredictor(Predictor):
         subtype_pred = int(global_probs.argmax())
         lineage_pred = lineage_of_subtype(subtype_pred)
 
+        # CAM target = L1 model (the gate) targeting the predicted lineage.
+        # Map canonical lineage_pred (Tum=0, Imm=1, Str=2) back to Jianhao's
+        # alphabetical L1 output index (Imm=0, Str=1, Tum=2): canonical[i] =
+        # jianhao[_L1_PERM[i]], so the head index for `lineage_pred` is
+        # _L1_PERM[lineage_pred].
+        cam = None
+        if with_cam:
+            jianhao_target = self._L1_PERM[lineage_pred]
+            backbone_kind = _detect_stagewise_backbone(models["l1"])
+            cam = _compute_cam(models["l1"], x, target_lineage=jianhao_target,
+                               backbone=backbone_kind)
+
         result = PredictionResult(
             lineage_probs=lineage_probs.astype(np.float64),
             subtype_probs_global=global_probs,
             lineage_pred=lineage_pred,
             subtype_pred=subtype_pred,
             confidence=float(global_probs[subtype_pred]),
-            cam=None,                # CAM for stagewise deferred (would target L1 model)
+            cam=cam,
             backbone=self.entry.backbone,
             pipeline=self.entry.pipeline,
             extras={"routing": "soft"},
@@ -253,9 +265,47 @@ class StagewisePredictor(Predictor):
 
 
 class FlatPredictor(Predictor):
+    """Single ViT softmax over 13 subtypes. Lineage probs are derived by
+    summing each lineage's subtype mass; lineage_pred = lineage_of_subtype
+    of the argmax. Score-CAM targets the predicted subtype index."""
+
     def predict(self, image: Image.Image, with_cam: bool = True,
                 **_unused) -> PredictionResult:
-        raise NotImplementedError("FlatPredictor pending source decision")
+        from .model_loader import load_for_entry
+
+        model = load_for_entry(self.entry)
+        x = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+        with torch.no_grad():
+            logits = model(x)[0].cpu().numpy()           # (13,)
+        probs = _softmax(logits)
+        subtype_pred = int(probs.argmax())
+        lineage_pred = lineage_of_subtype(subtype_pred)
+
+        # Per-lineage probability mass (Tum 0:4, Imm 4:8, Str 8:13).
+        lineage_probs = np.array([
+            probs[SUBTYPE_OFFSETS[0]:SUBTYPE_OFFSETS[1]].sum(),
+            probs[SUBTYPE_OFFSETS[1]:SUBTYPE_OFFSETS[2]].sum(),
+            probs[SUBTYPE_OFFSETS[2]:].sum(),
+        ], dtype=np.float64)
+        lineage_probs = lineage_probs / max(lineage_probs.sum(), 1e-12)
+
+        cam = (_compute_cam(model, x, target_lineage=subtype_pred,
+                            backbone=self.entry.backbone)
+               if with_cam else None)
+
+        result = PredictionResult(
+            lineage_probs=lineage_probs,
+            subtype_probs_global=probs,
+            lineage_pred=lineage_pred,
+            subtype_pred=subtype_pred,
+            confidence=float(probs[subtype_pred]),
+            cam=cam,
+            backbone=self.entry.backbone,
+            pipeline=self.entry.pipeline,
+            extras={"flat": True},
+        )
+        result.validate()
+        return result
 
 
 _PREDICTOR_CLASSES = {
@@ -311,6 +361,18 @@ def _apply_aux_imm_str(
     fused = lineage_logits.copy()
     fused[aux_pick] = fused.max() + 5.0
     return fused, True
+
+
+def _detect_stagewise_backbone(l1_model) -> BackboneKind:
+    """Stagewise quartet's L1 may be vanilla torchvision ResNet18, the project's
+    StagewiseViT, or _ResNet18Spatial. Pick the right CAM dispatch."""
+    import torchvision.models as tv_models
+    from pipeline.stagewise.model import StagewiseViT, _ResNet18Spatial, _ResNet18L1Aux
+    if isinstance(l1_model, (tv_models.ResNet, _ResNet18Spatial, _ResNet18L1Aux)):
+        return "resnet"
+    if isinstance(l1_model, StagewiseViT):
+        return "vit"
+    return "resnet"   # safest default
 
 
 def _compute_cam(model, x: torch.Tensor, target_lineage: int,

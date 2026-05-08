@@ -275,6 +275,31 @@ def load_stagewise_quartet(l1_ckpt_path_str: str) -> dict:
     }
 
 
+@_cache
+def load_flat_from_ckpt(ckpt_path_str: str) -> Any:
+    """Load the flat-13 ViT model. Accepts both wrapped checkpoints (full
+    training payload with optimizer state) and raw torchvision-style state
+    dicts. Builds a `StagewiseViT(num_classes=13)`."""
+    from pipeline.stagewise.model import create_stagewise_model
+    from .types import NUM_SUBTYPES
+
+    payload = torch.load(ckpt_path_str, map_location=DEVICE)
+    if isinstance(payload, dict):
+        for key in ("model_state_dict", "model_state", "state_dict", "model"):
+            if key in payload and isinstance(payload[key], dict):
+                state_dict = payload[key]
+                break
+        else:
+            state_dict = payload
+    else:
+        state_dict = payload
+
+    model = create_stagewise_model(num_classes=NUM_SUBTYPES, backbone="vit")
+    model.load_state_dict(state_dict, strict=True)
+    model.eval().to(DEVICE)
+    return model
+
+
 def load_for_entry(entry: ModelEntry):
     """Pick the right loader for this entry's pipeline."""
     if not entry.available:
@@ -289,4 +314,6 @@ def load_for_entry(entry: ModelEntry):
         return load_e2e_from_ckpt(ckpt)
     if entry.pipeline == "stagewise":
         return load_stagewise_quartet(ckpt)
+    if entry.pipeline == "flat":
+        return load_flat_from_ckpt(ckpt)
     raise NotImplementedError(f"Loader for {entry.pipeline} not implemented yet")

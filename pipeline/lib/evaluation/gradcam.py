@@ -11,11 +11,29 @@ from torchvision.transforms import Resize
 
 def select_target_layer(model, model_name: str):
     if model_name == "mobilenet":
-        return model.features[-1]
+        if hasattr(model, "features"):
+            return model.features[-1]
+        if hasattr(model, "backbone") and hasattr(model.backbone, "features"):
+            return model.backbone.features[-1]
+        raise ValueError("mobilenet: cannot locate features module on this wrapper.")
     if model_name == "vit":
-        return model.backbone.conv_proj
+        if hasattr(model, "backbone") and hasattr(model.backbone, "conv_proj"):
+            return model.backbone.conv_proj         # StagewiseViT / e2e ViT
+        if hasattr(model, "conv_proj"):
+            return model.conv_proj                  # raw torchvision ViT
+        raise ValueError("vit: cannot locate conv_proj on this wrapper.")
     if model_name == "resnet":
-        return model.backbone.layer4[-1]
+        # Three wrappers in the wild:
+        #   1) Jianhao's L1 — vanilla torchvision ResNet18 with fc swapped → top-level layer4
+        #   2) _ResNet18Spatial (pipeline.stagewise.model) → resnet.layer4
+        #   3) e2e ResNet (pipeline.e2e.models.resnet_hierarchy) → backbone.layer4
+        if hasattr(model, "layer4"):
+            return model.layer4[-1]
+        if hasattr(model, "resnet") and hasattr(model.resnet, "layer4"):
+            return model.resnet.layer4[-1]
+        if hasattr(model, "backbone") and hasattr(model.backbone, "layer4"):
+            return model.backbone.layer4[-1]
+        raise ValueError("resnet: cannot locate layer4 on this wrapper.")
     if model_name == "foundation":
         # Pathology foundation backbones expose a different attribute layout:
         # - Phikon (HuggingFace ViT wrapped via _PhikonWrap.hf):
@@ -63,7 +81,8 @@ class GradCAM:
     def __call__(self, input_tensor: torch.Tensor, target_index: int = None):
         self.model.zero_grad()
         output = self.model(input_tensor)
-        logits = output["lineage"]
+        # e2e/foundation models return a dict; stagewise/flat return a tensor.
+        logits = output["lineage"] if isinstance(output, dict) else output
         if target_index is None:
             target_index = int(torch.argmax(logits, dim=1)[0])
         score = logits[0, target_index]
@@ -123,7 +142,8 @@ class ScoreCAM:
             output = self.model(input_tensor)
         handle.remove()
 
-        logits = output["lineage"]
+        # e2e/foundation models return a dict; stagewise/flat return a tensor.
+        logits = output["lineage"] if isinstance(output, dict) else output
         if target_index is None:
             target_index = int(torch.argmax(logits, dim=1)[0])
 
@@ -154,7 +174,8 @@ class ScoreCAM:
             for start in range(0, k, self.batch_size):
                 batch = masked[start : start + self.batch_size]
                 out = self.model(batch)
-                probs = torch.softmax(out["lineage"], dim=1)
+                out_logits = out["lineage"] if isinstance(out, dict) else out
+                probs = torch.softmax(out_logits, dim=1)
                 scores[start : start + self.batch_size] = probs[:, target_index]
 
         # Step 5: weighted sum → ReLU → normalise

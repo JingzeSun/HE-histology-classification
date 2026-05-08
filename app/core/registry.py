@@ -89,11 +89,13 @@ MODEL_REGISTRY: List[ModelEntry] = [
             "stagewise_resnet/l2_stromal_best_model.pth",
         ),
     ),
+    # flat v2: ViT-B/16 ImageNet, 13-class softmax. Server path; not on HF
+    # because the full training payload (optimizer + scheduler) is ~989 MB.
     ModelEntry(
         pipeline="flat",
         backbone="vit",
-        ckpt_path=SAVED_MODELS_ROOT / "flat_vit" / "best_checkpoint.pt",
-        label="flat · ViT (legacy)",
+        ckpt_path=SAVED_MODELS_ROOT / "flat" / "vit_b128_v2_weights" / "best_checkpoint.pt",
+        label="flat v2 · ViT-B/16",
     ),
 ]
 
