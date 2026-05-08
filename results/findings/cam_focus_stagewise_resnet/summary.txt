@@ -7,12 +7,12 @@ Centre window   : 50×50 of 224×224
 Chance baseline : 0.0498
 
 Distribution:
-  mean   : 1.0000
-  std    : 0.0000
-  p25    : 1.0000
-  median : 1.0000
-  p75    : 1.0000
-  min    : 1.0000
-  max    : 1.0000
+  mean   : 0.0927
+  std    : 0.0412
+  p25    : 0.0612
+  median : 0.0944
+  p75    : 0.1188
+  min    : 0.0005
+  max    : 0.1936
 
-Verdict: OK — CAM concentrates on the central cell as expected.
+Verdict: CONCERNING — CAM mostly outside the centre, model may rely on context.
