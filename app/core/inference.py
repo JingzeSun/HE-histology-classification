@@ -411,7 +411,19 @@ def _compute_cam(model, x: torch.Tensor, target_lineage: int,
         cam, _ = cam_fn(x, target_index=target_lineage)
     finally:
         cam_fn.release()
-    return cam.astype(np.float32)
+
+    # ScoreCAM internally upsamples to (H, W) = input dims; GradCAM returns
+    # the target layer's native spatial dims (e.g. 7×7 for ResNet18 layer4).
+    # Force a consistent 224×224 output so downstream code (focus rate,
+    # overlay_cam) gets the same shape regardless of CAM method.
+    cam = np.asarray(cam, dtype=np.float32)
+    if cam.shape != (IMAGE_SIZE, IMAGE_SIZE):
+        import torch.nn.functional as F
+        cam_t = torch.from_numpy(cam).unsqueeze(0).unsqueeze(0).float()
+        cam_t = F.interpolate(cam_t, size=(IMAGE_SIZE, IMAGE_SIZE),
+                              mode="bilinear", align_corners=False)
+        cam = cam_t.squeeze(0).squeeze(0).numpy()
+    return cam
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
