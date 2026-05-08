@@ -377,45 +377,35 @@ def _detect_stagewise_backbone(l1_model) -> BackboneKind:
 
 def _compute_cam(model, x: torch.Tensor, target_lineage: int,
                  backbone: BackboneKind) -> np.ndarray:
-    """Pick the right CAM method based on backbone kind.
+    """Pick the right saliency method based on backbone kind.
 
-    - **ViT / Phikon / UNI** → Score-CAM (gradient-free, masked-input averaging
-      on patch-embedding feature map). Grad-CAM is unstable on attention-only
-      ViT branches because there's no natural spatial conv to backprop through.
-    - **ResNet / MobileNet** → Grad-CAM (gradient-based, much faster on CNN
-      stacks; the spatial conv feature map at the last block is well-formed).
+    - **ViT / Phikon** → Attention Rollout (Abnar & Zuidema 2020) over all
+      transformer blocks. Score-CAM at the patch-embed layer was empirically
+      indistinguishable from chance because that layer is not class-
+      discriminative; rollout uses the deep self-attention machinery instead.
+    - **ResNet / MobileNet** → Grad-CAM (gradient-based, fast on CNN stacks;
+      the spatial conv feature map at the last block is well-formed).
 
     Returns a (224, 224) float32 array in [0, 1] for the predicted lineage.
     """
-    from pipeline.lib.evaluation.gradcam import (
-        GradCAM, ScoreCAM, select_target_layer,
-    )
-
-    # Map app's BackboneKind to the gradcam helper's model-name argument.
-    model_name = {
-        "phikon": "foundation",
-        "uni": "foundation",
-        "vit": "vit",
-        "resnet": "resnet",
-        "mobilenet": "mobilenet",
-    }[backbone]
-
-    target_layer = select_target_layer(model, model_name)
-
     if backbone in ("phikon", "uni", "vit"):
-        cam_fn = ScoreCAM(model, target_layer, batch_size=16, top_k=64)
-    else:  # resnet / mobilenet
-        cam_fn = GradCAM(model, target_layer)
+        from pipeline.lib.evaluation.attention_rollout import attention_rollout
+        cam, _ = attention_rollout(model, x, target_index=target_lineage)
+        return cam.astype(np.float32)
 
+    # ResNet / MobileNet: Grad-CAM at the last conv block.
+    from pipeline.lib.evaluation.gradcam import GradCAM, select_target_layer
+    model_name = {"resnet": "resnet", "mobilenet": "mobilenet"}[backbone]
+    target_layer = select_target_layer(model, model_name)
+    cam_fn = GradCAM(model, target_layer)
     try:
         cam, _ = cam_fn(x, target_index=target_lineage)
     finally:
         cam_fn.release()
 
-    # ScoreCAM internally upsamples to (H, W) = input dims; GradCAM returns
-    # the target layer's native spatial dims (e.g. 7×7 for ResNet18 layer4).
-    # Force a consistent 224×224 output so downstream code (focus rate,
-    # overlay_cam) gets the same shape regardless of CAM method.
+    # Grad-CAM returns the target layer's native spatial dims (e.g. 7×7 for
+    # ResNet18 layer4). Upsample to 224×224 so the focus-rate window math is
+    # comparable across backbones.
     cam = np.asarray(cam, dtype=np.float32)
     if cam.shape != (IMAGE_SIZE, IMAGE_SIZE):
         import torch.nn.functional as F
