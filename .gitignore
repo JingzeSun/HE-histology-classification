@@ -32,3 +32,4 @@ Thumbs.db
 # Markdown
 EXPERIMENT_PLAYBOOK.md
 results/e2e/E2E_BOTTLENECK_PLAN.md
+pipeline/stagewise/OPTIMIZATION_RUNBOOK.md

@@ -98,7 +98,7 @@ L2_TASK_BY_LINEAGE = {
 }
 
 DEFAULT_ROUTING = "soft"
-DEFAULT_CALIBRATE = True
+DEFAULT_CALIBRATE = False     # opt-in; calibration takes ~5 min on full val
 DEFAULT_TARGET = "hierarchical_accuracy"
 DEFAULT_BIAS_MIN = -1.25
 DEFAULT_BIAS_MAX = -0.55
@@ -246,7 +246,8 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
 # =====================================================================
 
 def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device,
-                    l1_bias: Optional[np.ndarray] = None):
+                    l1_bias: Optional[np.ndarray] = None,
+                    tta: str = "none"):
     """Returns:
       lineage_logits: (n, 3)   — L1 logits PERMUTED to cfg.LINEAGES order
                                  (col i = logit for cfg.LINEAGES[i]). Optionally
@@ -284,16 +285,26 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
     sample_offset = 0
     t0 = time.time()
     n_batches = len(loader)
+
+    def _forward_avg(model, x: torch.Tensor) -> np.ndarray:
+        """Forward with optional hflip TTA. Average logits, not probabilities,
+        so the result still composes with the bias / LA additions downstream.
+        """
+        logits = model(x)
+        if tta == "hflip":
+            logits = 0.5 * (logits + model(torch.flip(x, dims=[-1])))
+        return logits.cpu().numpy()
+
     with torch.no_grad():
         for bidx, images in enumerate(loader, 1):
             images = images.to(device)
             B = images.size(0)
             # L1 — permute alphabetical model output columns to cfg.LINEAGES order.
-            l1_logits_alpha = l1_model(images).cpu().numpy()      # (B, 3) alphabetical
+            l1_logits_alpha = _forward_avg(l1_model, images)      # (B, 3) alphabetical
             all_l1_logits.append(l1_logits_alpha[:, l1_perm])     # (B, 3) cfg-order
             # All 3 L2s — same permutation per lineage.
             for lineage in cfg.LINEAGES:
-                logits_alpha = l2_models[lineage](images).cpu().numpy()
+                logits_alpha = _forward_avg(l2_models[lineage], images)
                 l2_logits_buf[lineage][sample_offset:sample_offset + B] = (
                     logits_alpha[:, l2_perm[lineage]])
             sample_offset += B
@@ -318,6 +329,62 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
 
     print(f"Inference complete in {time.time() - t0:.1f}s.", flush=True)
     return lineage_logits, subtype_logits_per_sample, n_total
+
+
+# =====================================================================
+# Logit Adjustment (Menon et al., ICLR 2021)
+# =====================================================================
+
+def _compute_la_biases(splits_dir: Path, tau: float):
+    """Compute the per-lineage and per-(lineage, subtype) log-prior biases.
+
+    Returns:
+        la_lineage_bias: (3,) — subtract from lineage_logits in cfg.LINEAGES order
+        la_subtype_bias: dict lineage → (k,) — subtract from each L2 head logits
+                         in cfg.SUBTYPE_MAP[lineage] order
+
+    The decomposition exploits log P(global) = log P(lineage) + log P(sub | lineage),
+    which lets us push LA into existing additive bias slots and compose with
+    --calibrate's L1 bias for free.
+    """
+    if tau <= 0.0:
+        return None, None
+
+    df = pd.read_csv(splits_dir / "train.csv")
+    counts = df["class_name"].value_counts().to_dict()
+
+    # Within-lineage subtype priors (k-dim probability vectors per lineage).
+    la_subtype_bias: Dict[str, np.ndarray] = {}
+    lineage_counts = np.zeros(len(cfg.LINEAGES), dtype=np.float64)
+    for i, lineage in enumerate(cfg.LINEAGES):
+        sub_classes = cfg.SUBTYPE_MAP[lineage]
+        sub_counts = np.array(
+            [max(1, int(counts.get(s, 0))) for s in sub_classes],
+            dtype=np.float64,
+        )
+        lineage_counts[i] = sub_counts.sum()
+        sub_probs = sub_counts / sub_counts.sum()
+        la_subtype_bias[lineage] = (-tau * np.log(sub_probs)).astype(np.float32)
+
+    # Lineage-level priors.
+    lineage_probs = lineage_counts / lineage_counts.sum()
+    la_lineage_bias = (-tau * np.log(lineage_probs)).astype(np.float32)
+
+    return la_lineage_bias, la_subtype_bias
+
+
+def _apply_la_to_subtype_ps(subtype_ps, la_subtype_bias: Dict[str, np.ndarray]):
+    """Add per-(lineage, subtype) LA bias to each per-sample subtype logit dict.
+
+    Mutates and returns the list for in-place efficiency on large eval splits.
+    """
+    if la_subtype_bias is None:
+        return subtype_ps
+    head_to_lineage = {f"lineage_{i}": cfg.LINEAGES[i] for i in range(len(cfg.LINEAGES))}
+    for row in subtype_ps:
+        for head, logits in row.items():
+            row[head] = logits + la_subtype_bias[head_to_lineage[head]]
+    return subtype_ps
 
 
 # =====================================================================
@@ -538,9 +605,10 @@ def parse_args() -> argparse.Namespace:
                    dest="l2_tumour_checkpoint", type=str, default=None)
     p.add_argument("--calibrate", dest="calibrate", action="store_true",
                    default=DEFAULT_CALIBRATE,
-                   help="Search additive L1 bias on val before scoring. Enabled by default.")
+                   help="Search additive L1 bias on val before scoring. "
+                        "Off by default (~5 min cost on full val). Pass to enable.")
     p.add_argument("--no-calibrate", dest="calibrate", action="store_false",
-                   help="Disable L1 bias calibration.")
+                   help="Explicitly disable L1 bias calibration (for back-compat).")
     p.add_argument("--target", choices=["hierarchical_accuracy", "lineage_macro_f1",
                                          "subtype_macro_f1", "subtype_weighted_f1"],
                    default=DEFAULT_TARGET,
@@ -550,6 +618,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bias-step", type=float, default=DEFAULT_BIAS_STEP)
     p.add_argument("--full-bias-grid", action="store_true",
                    help="Search all three lineage biases. Default keeps Tumour bias at 0 and searches Immune/Stromal only.")
+    p.add_argument("--tta", choices=["none", "hflip"], default="none",
+                   help="Test-time augmentation. 'hflip' = average logits over (x, flip(x)). "
+                        "Universal cheap +0.3-1pp on most architectures. 2× inference cost.")
+    p.add_argument("--la-tau", type=float, default=0.0,
+                   help="Logit Adjustment strength: subtract τ * log(prior) from final 13-class "
+                        "log-probabilities. 0 disables. Try 0.05-0.25 to trade accuracy for "
+                        "minority recall (per Menon et al., ICLR 2021). Composes additively "
+                        "with --calibrate bias in logit space.")
     return p.parse_args()
 
 
@@ -587,7 +663,18 @@ def main():
         print(f"  L2 [{lin}] classes: {names}")
     print(f"  Checkpoints: {checkpoint_info}")
 
+    # ---- LA priors (computed once from train.csv) ----
+    la_lineage_bias, la_subtype_bias = _compute_la_biases(splits_dir, args.la_tau)
+    if args.la_tau > 0:
+        print(f"\nLogit Adjustment τ={args.la_tau}", flush=True)
+        print(f"  lineage bias: {la_lineage_bias.tolist()}", flush=True)
+        for lin, b in la_subtype_bias.items():
+            print(f"  {lin} subtype bias: {b.tolist()}", flush=True)
+
     # ---- Calibration on val (optional) ----
+    # Calibration searches L1 bias WITHOUT LA active so it captures the
+    # model's own miscalibration. LA is applied uniformly post-hoc; the two
+    # biases compose additively in logit space.
     l1_bias = None
     if args.calibrate:
         print("\n=== L1 calibration ===", flush=True)
@@ -597,7 +684,7 @@ def main():
         val_lineage_t, val_subtype_t = _df_targets(df_val)
         val_lineage_logits, val_subtype_ps, _ = _run_inference(
             val_loader, l1_model, l1_class_names, l2_models, l2_class_names,
-            device, l1_bias=None)
+            device, l1_bias=None, tta=args.tta)
         l1_bias, bias_search_df = _calibrate_l1_bias(
             val_lineage_logits, val_subtype_ps, val_lineage_t, val_subtype_t,
             target_metric=args.target,
@@ -618,7 +705,12 @@ def main():
     lineage_targets, subtype_targets = _df_targets(df_eval)
     lineage_logits, subtype_logits_ps, _ = _run_inference(
         eval_loader, l1_model, l1_class_names, l2_models, l2_class_names,
-        device, l1_bias=l1_bias)
+        device, l1_bias=l1_bias, tta=args.tta)
+
+    # ---- Apply Logit Adjustment after inference (composes with l1_bias above) ----
+    if args.la_tau > 0:
+        lineage_logits = lineage_logits + la_lineage_bias.reshape(1, -1)
+        subtype_logits_ps = _apply_la_to_subtype_ps(subtype_logits_ps, la_subtype_bias)
 
     # ---- Metrics (reusing pipeline.lib.evaluation helpers — same as pipeline/e2e) ----
     lineage_metrics = compute_lineage_metrics(lineage_logits, lineage_targets)
@@ -763,6 +855,11 @@ def main():
         fp.write(f"calibrated: {args.calibrate}")
         if args.calibrate and l1_bias is not None:
             fp.write(f"  bias={l1_bias.tolist()}  target={args.target}")
+        fp.write("\n")
+        fp.write(f"tta: {args.tta}\n")
+        fp.write(f"la_tau: {args.la_tau}")
+        if args.la_tau > 0 and la_lineage_bias is not None:
+            fp.write(f"  lineage_bias={la_lineage_bias.tolist()}")
         fp.write("\n\n")
 
         fp.write("Lineage metrics:\n")
