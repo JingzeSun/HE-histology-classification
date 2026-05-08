@@ -1,0 +1,44 @@
+Stagewise evaluation (test split)
+model_dir: saved_models/stagewise_spatial_aux_mixed
+routing: soft
+checkpoints: {'l1': 'saved_models/stagewise_spatial_aux_mixed/l1_lineage/best_checkpoint.pt', 'l1_backbone': 'resnet', 'l1_spatial_dim': 5, 'l1_has_aux_imm_str': True, 'Tumour': 'saved_models/stagewise_spatial_aux_mixed/l2_tumour/best_checkpoint.pt', 'Immune': 'saved_models/stagewise_spatial_aux_mixed/l2_immune/best_checkpoint.pt', 'Stromal': 'saved_models/stagewise_spatial_aux_mixed/l2_stromal/best_checkpoint.pt', 'l2_backbones': {'Tumour': 'resnet', 'Immune': 'resnet', 'Stromal': 'resnet'}, 'l2_spatial_dims': {'Tumour': 5, 'Immune': 5, 'Stromal': 5}}
+calibrated: False
+tta: hflip
+la_tau: 0.0
+l1_has_aux_imm_str: True
+aux_fusion_threshold: 0.1
+
+Lineage metrics:
+macro_f1: 0.6987105061420108
+balanced_accuracy: 0.6880807588960383
+top2_accuracy: 0.9445933869526363
+
+Subtype metrics:
+macro_f1: 0.3108225537677584
+precision_per_class: [0.7616209773539928, 0.0, 0.5527844209087803, 0.6686286050618011, 0.45302593659942364, 0.23333333333333334, 0.17543859649122806, 0.0, 0.24843423799582465, 0.3154875717017208, 0.31716417910447764, 0.0, 0.6006988120195668]
+recall_per_class: [0.8054621848739496, 0.0, 0.8565378507146638, 0.7468770545693623, 0.5350578624914908, 0.012455516014234875, 0.04258943781942078, 0.0, 0.1037489102005231, 0.1927570093457944, 0.17857142857142858, 0.0, 0.7921120530777737]
+f1_per_class: [0.782928323463345, 0.0, 0.6719269102990033, 0.7055900621118012, 0.49063670411985016, 0.02364864864864865, 0.06854009595613433, 0.0, 0.14637146371463713, 0.23930384336475707, 0.22849462365591397, 0.0, 0.6832525236467689]
+support_per_class: [4760, 536, 1889, 1521, 1469, 562, 1174, 215, 1147, 856, 476, 111, 5426]
+predictions: [12 12  2 ...  2  3 12]
+
+Hierarchical metrics:
+lineage_acc: 0.7493297587131368
+subtype_acc: 0.6418429153013604
+hierarchical_accuracy: 0.6006354880349518
+
+ECE: 0.07164976011291062
+
+Lineage-level recall per subtype:
+  Tumour/Invasive_Tumor            (n= 4760) -> recall=0.866  [Tumour=0.87, Immune=0.02, Stromal=0.12]
+  Tumour/Prolif_Invasive_Tumor     (n=  536) -> recall=0.894  [Tumour=0.89, Immune=0.00, Stromal=0.10]
+  Tumour/DCIS_1                    (n= 1889) -> recall=0.848  [Tumour=0.85, Immune=0.00, Stromal=0.15]
+  Tumour/DCIS_2                    (n= 1521) -> recall=0.874  [Tumour=0.87, Immune=0.02, Stromal=0.11]
+  Immune/T_Cells                   (n= 1469) -> recall=0.614  [Tumour=0.08, Immune=0.61, Stromal=0.30]
+  Immune/B_Cells                   (n=  562) -> recall=0.468  [Tumour=0.04, Immune=0.47, Stromal=0.49]
+  Immune/Macrophages_1             (n= 1174) -> recall=0.274  [Tumour=0.24, Immune=0.27, Stromal=0.49]
+  Immune/Macrophages_2             (n=  215) -> recall=0.195  [Tumour=0.02, Immune=0.20, Stromal=0.79]
+  Stromal/Endothelial               (n= 1147) -> recall=0.698  [Tumour=0.16, Immune=0.14, Stromal=0.70]
+  Stromal/Myoepi_ACTA2+             (n=  856) -> recall=0.558  [Tumour=0.41, Immune=0.04, Stromal=0.56]
+  Stromal/Myoepi_KRT15+             (n=  476) -> recall=0.410  [Tumour=0.59, Immune=0.00, Stromal=0.41]
+  Stromal/Perivascular-Like         (n=  111) -> recall=0.622  [Tumour=0.08, Immune=0.30, Stromal=0.62]
+  Stromal/Stromal                   (n= 5426) -> recall=0.827  [Tumour=0.08, Immune=0.09, Stromal=0.83]
