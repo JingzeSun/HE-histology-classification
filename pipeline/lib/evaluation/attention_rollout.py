@@ -88,14 +88,30 @@ def _phikon_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
     handles = []
 
     def make_capture_hook(attn_module):
+        # Resolve head config defensively — names vary across transformers
+        # versions (some have `num_attention_heads`, some `num_heads`, etc.).
+        num_heads = getattr(attn_module, "num_attention_heads",
+                            getattr(attn_module, "num_heads", None))
+        head_dim = getattr(attn_module, "attention_head_size",
+                           getattr(attn_module, "head_dim", None))
+        if num_heads is None or head_dim is None:
+            raise RuntimeError(
+                f"Cannot resolve head config on {type(attn_module).__name__}. "
+                f"Available attrs: {[a for a in dir(attn_module) if 'head' in a.lower()]}"
+            )
+        scale = math.sqrt(head_dim)
+
         def hook(module, inputs):
             # `inputs[0]` is hidden_states (B, N, hidden_dim).
             hidden_states = inputs[0]
-            # Use the layer's own (LoRA-wrapped) projections + transpose helper.
-            q = attn_module.transpose_for_scores(attn_module.query(hidden_states))
-            k = attn_module.transpose_for_scores(attn_module.key(hidden_states))
+            B, N, _ = hidden_states.shape
+            # Layer's own (LoRA-wrapped) Q, K projections; reshape into heads
+            # manually to avoid relying on HF helper method names that have
+            # changed between transformers versions.
+            q = attn_module.query(hidden_states).view(B, N, num_heads, head_dim).transpose(1, 2)
+            k = attn_module.key(hidden_states).view(B, N, num_heads, head_dim).transpose(1, 2)
             # (B, H, N, N)
-            attn_scores = (q @ k.transpose(-2, -1)) / math.sqrt(attn_module.attention_head_size)
+            attn_scores = (q @ k.transpose(-2, -1)) / scale
             attn_probs = torch.softmax(attn_scores, dim=-1)
             captured.append(attn_probs.detach())
         return hook
