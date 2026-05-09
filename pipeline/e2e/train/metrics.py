@@ -6,7 +6,8 @@ from pipeline.lib import config
 def hierarchical_accuracy(outputs, lineage_targets, subtype_targets,
                           subtype_counts=None, subtype_ood_class=False):
     lineage_preds = outputs["lineage"].argmax(dim=1)
-    lineage_correct = (lineage_preds == lineage_targets).sum().item()
+    lineage_correct_mask = lineage_preds == lineage_targets
+    lineage_correct = lineage_correct_mask.sum().item()
 
     subtype_preds = torch.zeros_like(subtype_targets)
     for lineage_idx, _ in enumerate(config.LINEAGES):
@@ -19,8 +20,15 @@ def hierarchical_accuracy(outputs, lineage_targets, subtype_targets,
                 head_logits = head_logits[:, : subtype_counts[lineage_idx]]
             subtype_preds[mask] = head_logits.argmax(dim=1)
 
-    subtype_correct = (subtype_preds == subtype_targets).sum().item()
+    subtype_match_mask = subtype_preds == subtype_targets
+    subtype_correct = subtype_match_mask.sum().item()
+    # Hierarchical correct: BOTH lineage AND (subtype-from-correct-lineage) match.
+    # Mathematically equivalent to (lineage_correct AND subtype_match) because
+    # when lineage is wrong, lineage_correct_mask kills that sample regardless
+    # of whether subtype_match accidentally aligns via local-index collision.
+    hier_correct = (lineage_correct_mask & subtype_match_mask).sum().item()
     return {
         "lineage_correct": lineage_correct,
         "subtype_correct": subtype_correct,
+        "hier_correct": hier_correct,
     }

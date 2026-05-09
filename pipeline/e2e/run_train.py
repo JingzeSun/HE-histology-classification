@@ -65,9 +65,14 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default=None, help="Directory to save checkpoints.")
     parser.add_argument("--output", type=str, default=None, help="Final model output path.")
     parser.add_argument("--patience", type=int, default=15, help="Early stopping patience (epochs with no val loss improvement).")
-    parser.add_argument("--best-criterion", choices=["weighted_acc", "weighted_f1", "loss", "minority_f1"], default="weighted_f1",
-                        help="Criterion for selecting best_checkpoint. Use weighted lineage/subtype val metrics or val loss. "
-                             "'minority_f1' adds min(prolif_f1, mac2_f1) term to penalise collapse of rare subtypes.")
+    parser.add_argument("--best-criterion",
+                        choices=["weighted_acc", "weighted_f1", "loss", "minority_f1", "hier_acc"],
+                        default="weighted_f1",
+                        help="Criterion for selecting best_checkpoint. "
+                             "'hier_acc' uses true hierarchical accuracy (both lineage AND subtype "
+                             "must be correct) — closest to deployment metric. "
+                             "'minority_f1' adds min(prolif_f1, mac2_f1) floor to penalise collapse. "
+                             "'weighted_acc' / 'weighted_f1' average lineage and subtype metrics. ")
     parser.add_argument("--best-lineage-weight", type=float, default=0.5,
                         help="Lineage weight in weighted best criterion.")
     parser.add_argument("--best-subtype-weight", type=float, default=0.5,

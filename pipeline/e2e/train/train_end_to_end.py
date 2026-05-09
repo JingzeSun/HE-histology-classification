@@ -392,6 +392,7 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
     running_loss = 0.0
     lineage_correct = 0
     subtype_correct = 0
+    hier_correct = 0
     start_time = time.time()
     all_lineage_targets = []
     all_lineage_preds = []
@@ -425,6 +426,7 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
             )
             lineage_correct += batch_results["lineage_correct"]
             subtype_correct += batch_results["subtype_correct"]
+            hier_correct += batch_results.get("hier_correct", 0)
 
             # Fused lineage prediction (uses aux Immune-vs-Stromal and Tumour-vs-Stromal
             # heads when main is uncertain on the respective boundary).
@@ -480,6 +482,7 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
         "loss": running_loss / total,
         "lineage_acc": lineage_correct / total,
         "subtype_acc": subtype_correct / total,
+        "hier_acc": hier_correct / total,
         "lineage_macro_f1": lineage_macro_f1,
         "subtype_macro_f1": subtype_macro_f1,
         "prolif_f1": prolif_f1,
@@ -674,6 +677,7 @@ def train_model(
             f"subtype_acc={val_metrics['subtype_acc']:.4f} | "
             f"lineage_f1={val_metrics['lineage_macro_f1']:.4f} | "
             f"subtype_f1={val_metrics['subtype_macro_f1']:.4f} | "
+            f"hier_acc={val_metrics['hier_acc']:.4f} | "
             f"prolif_f1={val_metrics['prolif_f1']:.4f} | "
             f"mac2_f1={val_metrics['mac2_f1']:.4f} | "
             f"focal_gamma={focal_gamma:.2f} | "
@@ -703,6 +707,10 @@ def train_model(
             current_score = minority_f1_score
         elif best_criterion == "weighted_f1":
             current_score = weighted_f1_score
+        elif best_criterion == "hier_acc":
+            # True hierarchical accuracy: BOTH lineage and subtype must be
+            # correct. Most stringent / closest to deployment metric.
+            current_score = val_metrics["hier_acc"]
         else:
             current_score = weighted_acc_score
         if best_criterion == "loss":
