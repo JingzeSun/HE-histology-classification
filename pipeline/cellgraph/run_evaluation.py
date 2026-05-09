@@ -36,6 +36,7 @@ from pipeline.cellgraph.data.cell_dataset import build_singlecell_loaders
 from pipeline.cellgraph.data.tile_graph_dataset import build_tilegraph_loaders
 from pipeline.cellgraph.models.cellgraph_model import CellGraphModel, SingleCellModel
 from pipeline.cellgraph.train.losses import flat_target_from_hierarchy
+from pipeline.cellgraph.train.train_singlecell import amp_context, resolve_amp_dtype
 
 
 def parse_args():
@@ -65,6 +66,9 @@ def parse_args():
     p.add_argument("--tile-size", type=int, default=1024)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--save-dir", type=Path, required=True)
+    p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="bf16",
+                   help="Autocast dtype. Match training-time precision for closest "
+                        "numerical reproduction; bf16 is safe across the board.")
     return p.parse_args()
 
 
@@ -87,7 +91,7 @@ def _flat_class_names():
 # ------------------------------------------------------------
 
 @torch.no_grad()
-def collect_predictions(model, loader, flat_offsets, device, phase: str):
+def collect_predictions(model, loader, flat_offsets, device, phase: str, amp_dtype=None):
     import time
     model.eval()
     flat_t, flat_p = [], []
@@ -95,12 +99,14 @@ def collect_predictions(model, loader, flat_offsets, device, phase: str):
     n_total = 0
     t0 = time.time()
     n_batches = len(loader)
-    print(f"Running inference on {n_batches} batches ...", flush=True)
+    print(f"Running inference on {n_batches} batches "
+          f"(amp={amp_dtype}) ...", flush=True)
     for batch_idx, batch in enumerate(loader, start=1):
         batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
         if batch["lineage"].numel() == 0:
             continue
-        out = model(batch)
+        with amp_context(amp_dtype):
+            out = model(batch)
         flat = flat_target_from_hierarchy(batch["lineage"], batch["subtype"], flat_offsets)
         flat_t.extend(flat.cpu().tolist())
         flat_p.extend(out["subtype_logits"].argmax(dim=-1).cpu().tolist())
@@ -302,8 +308,9 @@ def main():
 
     flat_offsets = _flat_offsets_from_counts(loaders["subtype_counts"])
     class_names = _flat_class_names()
+    amp_dtype = resolve_amp_dtype(args.precision)
     flat_t, flat_p, lin_t, lin_p = collect_predictions(
-        model, eval_loader, flat_offsets, device, phase=args.phase,
+        model, eval_loader, flat_offsets, device, phase=args.phase, amp_dtype=amp_dtype,
     )
     print(f"Collected {len(flat_t)} predictions on '{args.split}'", flush=True)
 

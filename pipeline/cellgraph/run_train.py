@@ -122,6 +122,17 @@ def parse_args():
     p.add_argument("--ssl-warmup-epochs", type=int, default=3)
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--no-ema", action="store_true")
+
+    # Mixed precision + torch.compile
+    p.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="bf16",
+                   help="Autocast dtype. bf16 (default) gives ~2x speedup on Ampere+ "
+                        "without GradScaler. fp16 needs GradScaler. fp32 = legacy.")
+    p.add_argument("--no-compile", action="store_true",
+                   help="Disable torch.compile. Compile gives ~1.3x extra speedup on top "
+                        "of bf16 but adds ~30-60s startup time.")
+    p.add_argument("--compile-mode", default="reduce-overhead",
+                   choices=["default", "reduce-overhead", "max-autotune"],
+                   help="torch.compile mode. reduce-overhead is the sweet spot.")
     return p.parse_args()
 
 
@@ -237,6 +248,9 @@ def main():
             target_class_weight=target_class_weight,
             deferred_reweight_start=args.deferred_reweight_start,
             deferred_reweight_ramp_epochs=args.deferred_reweight_ramp_epochs,
+            precision=args.precision,
+            use_compile=not args.no_compile,
+            compile_mode=args.compile_mode,
             checkpoint_dir=args.checkpoint_dir,
             resume_path=resume_path,
             log_every=args.log_every,
@@ -299,6 +313,9 @@ def main():
             target_class_weight=target_class_weight,
             deferred_reweight_start=args.deferred_reweight_start,
             deferred_reweight_ramp_epochs=args.deferred_reweight_ramp_epochs,
+            precision=args.precision,
+            use_compile=not args.no_compile,
+            compile_mode=args.compile_mode,
             ssl_mask_ratio=args.ssl_mask_ratio,
             ssl_weight=args.ssl_weight,
             ssl_warmup_epochs=args.ssl_warmup_epochs,
