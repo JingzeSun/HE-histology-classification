@@ -1,6 +1,30 @@
-scikit-learn
-pillow
-matplotlib
+# torch and torchvision are installed by install.sh from the CUDA 12.8 index;
+# do not list them here.
+
 numpy
 pandas
+scipy
+scikit-learn
+scikit-image
+pillow
+opencv-python
+matplotlib
 tqdm
+
+# pathology backbones (Phikon / UNI / Virchow2) and ImageNet ViT/ResNet
+timm
+transformers
+huggingface_hub
+safetensors
+
+# remote zip streaming for Xenium bundles
+remotezip
+
+# results/HE_LIMITATIONS.docx generation
+python-docx
+
+# streamlit demo (also pinned in app/requirements-app.txt)
+streamlit
+
+# tests
+pytest
