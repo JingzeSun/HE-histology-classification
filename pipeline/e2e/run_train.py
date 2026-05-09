@@ -36,7 +36,7 @@ def parse_args():
                         help="Backbone model to train. 'foundation' = pathology SSL encoder (UNI/Phikon/...) — "
                              "see models.foundation_loader for supported encoders. Requires --foundation-name "
                              "and --foundation-checkpoint.")
-    parser.add_argument("--foundation-name", choices=["uni", "phikon"], default=None,
+    parser.add_argument("--foundation-name", choices=["uni", "phikon", "virchow2"], default=None,
                         help="Which foundation model to use when --model foundation. Loaders are in "
                              "models.foundation_loader.")
     parser.add_argument("--foundation-checkpoint", type=str, default=None,

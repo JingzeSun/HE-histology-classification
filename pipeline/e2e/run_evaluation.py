@@ -44,7 +44,7 @@ from pipeline.e2e.models import create_model  # noqa: E402
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
     parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet", "foundation"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint. Pass 'foundation' explicitly together with --foundation-name and --foundation-checkpoint.")
-    parser.add_argument("--foundation-name", choices=["uni", "phikon"], default=None,
+    parser.add_argument("--foundation-name", choices=["uni", "phikon", "virchow2"], default=None,
                         help="Required when --model foundation. Which pathology SSL encoder was used.")
     parser.add_argument("--foundation-checkpoint", type=str, default=None,
                         help="Required when --model foundation. Path to encoder weights (file for UNI, directory for Phikon).")
@@ -156,7 +156,11 @@ def _infer_model_from_state_dict(state_dict):
     # Phikon (HuggingFace AutoModel wrapped via _PhikonWrap.self.hf)
     if any(k.startswith("backbone.hf.") for k in keys):
         return "foundation"
-    # UNI / other timm-based foundation backbones — they use cls_token (no underscore variant differs)
+    # Virchow2 wrapper exposes timm under `backbone.model.*`; check first so
+    # UNI's flat `backbone.cls_token` matcher below doesn't claim it.
+    if any(k.startswith("backbone.model.") for k in keys):
+        return "foundation"
+    # UNI / other timm-based foundation backbones — flat keys, no wrapper.
     if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
         return "foundation"
     # torchvision vit_b_16
@@ -168,12 +172,18 @@ def _infer_model_from_state_dict(state_dict):
 
 
 def _infer_foundation_name_from_state_dict(state_dict):
-    """Heuristic: foundation/Phikon has 'backbone.hf.' prefix; UNI uses raw timm keys."""
+    """Heuristic key-prefix detection:
+        - 'backbone.hf.'    -> Phikon (HF AutoModel wrapper)
+        - 'backbone.model.' -> Virchow2 (_Virchow2Wrap exposes timm under `.model`)
+        - flat 'backbone.cls_token' -> UNI (raw timm encoder)
+    """
     if not isinstance(state_dict, dict):
         return None
     keys = state_dict.keys()
     if any(k.startswith("backbone.hf.") for k in keys):
         return "phikon"
+    if any(k.startswith("backbone.model.") for k in keys):
+        return "virchow2"
     if any(k.startswith("backbone.cls_token") or k.startswith("backbone.patch_embed.") for k in keys):
         return "uni"
     return None
