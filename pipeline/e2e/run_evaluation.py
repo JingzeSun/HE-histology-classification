@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import re
 import sys
 import time
@@ -51,6 +52,12 @@ def parse_args():
     parser.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
+    parser.add_argument("--num-workers", type=int, default=config.NUM_WORKERS,
+                        help="DataLoader workers. Pure I/O speed knob; checkpoints unaffected.")
+    parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32",
+                        help="Autocast dtype for the inference forward pass. bf16 is ~2x faster "
+                             "than fp32 on Ampere+ and gives nearly identical predictions. "
+                             "Default fp32 matches historical eval numerics exactly.")
     parser.add_argument("--split-mode", choices=["spatial", "random"], default="spatial", help="Split mode, should match training setup.")
     parser.add_argument("--split", choices=["val", "test"], default="test",
                         help="Which held-out partition to evaluate on. 'test' is the unbiased final report; 'val' replicates training-time monitoring.")
@@ -693,6 +700,7 @@ def main():
     print(f"Building loaders (evaluating on '{args.split}' split)...", flush=True)
     _, val_loader, test_loader, lineages, subtype_counts, _ = build_loaders(
         batch_size=args.batch_size,
+        num_workers=args.num_workers,
         include_hybrid=args.hybrid,
         build_train_loader=False,
         split_mode=args.split_mode,
@@ -789,8 +797,10 @@ def main():
                 cal_images, cal_spatial, cal_lin, _ = cal_batch
                 cal_images = cal_images.to(config.DEVICE)
                 cal_spatial = cal_spatial.to(config.DEVICE)
+                # Calibration always uses fp32 forward — autocast off — so
+                # the fitted T is comparable across precision settings.
                 cal_out = model(cal_images, spatial=cal_spatial)
-                cal_logits.append(cal_out["lineage"].cpu())
+                cal_logits.append(cal_out["lineage"].float().cpu())
                 cal_targets.append(cal_lin.cpu())
         cal_logits = torch.cat(cal_logits, dim=0).numpy()
         cal_targets = torch.cat(cal_targets, dim=0).numpy()
@@ -809,21 +819,37 @@ def main():
     aux_ts_logits_all = []
     flat_logits_all = []
     spatial_late_all = []
-    with torch.no_grad():
+    # Match training-time autocast for speed parity. Output logits are kept in
+    # the autocast dtype (bf16/fp16); we cast to float32 below before
+    # downstream metrics so cross-entropy / softmax stay numerically stable.
+    eval_amp_dtype = (
+        torch.bfloat16 if args.precision == "bf16"
+        else torch.float16 if args.precision == "fp16"
+        else None
+    )
+    eval_amp_ctx = (
+        torch.amp.autocast("cuda", dtype=eval_amp_dtype)
+        if eval_amp_dtype is not None
+        else contextlib.nullcontext()
+    )
+    print(f"Eval precision: {args.precision} "
+          f"(autocast {'on' if eval_amp_dtype is not None else 'off'})", flush=True)
+    with torch.no_grad(), eval_amp_ctx:
         for batch_idx, batch in enumerate(val_loader, 1):
             images, spatial, lineage_label_batch, subtype_label_batch = batch
             images = images.to(config.DEVICE)
             spatial = spatial.to(config.DEVICE)
             outputs = _forward_with_tta(model, images, spatial, args.tta)
-            lineage_logits.append(outputs["lineage"].cpu())
+            # numpy doesn't support bf16/fp16 — force fp32 before CPU transfer.
+            lineage_logits.append(outputs["lineage"].float().cpu())
             if "flat_logits" in outputs:
-                flat_logits_all.append(outputs["flat_logits"].cpu())
+                flat_logits_all.append(outputs["flat_logits"].float().cpu())
             if "aux_immune_stromal" in outputs:
-                aux_logits_all.append(outputs["aux_immune_stromal"].cpu())
+                aux_logits_all.append(outputs["aux_immune_stromal"].float().cpu())
             if "aux_tumour_stromal" in outputs:
-                aux_ts_logits_all.append(outputs["aux_tumour_stromal"].cpu())
+                aux_ts_logits_all.append(outputs["aux_tumour_stromal"].float().cpu())
             if "spatial_late_logits" in outputs:
-                spatial_late_all.append(outputs["spatial_late_logits"].cpu())
+                spatial_late_all.append(outputs["spatial_late_logits"].float().cpu())
             lineage_targets.append(lineage_label_batch.cpu())
             subtype_targets.append(subtype_label_batch.cpu())
             start_idx = (batch_idx - 1) * args.batch_size
@@ -832,7 +858,7 @@ def main():
             per_sample = []
             for i in range(images.size(0)):
                 row = {
-                    head: outputs["subtype_logits"][head][i].cpu().numpy()
+                    head: outputs["subtype_logits"][head][i].float().cpu().numpy()
                     for head in outputs["subtype_logits"].keys()
                 }
                 per_sample.append(row)

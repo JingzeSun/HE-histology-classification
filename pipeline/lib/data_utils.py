@@ -487,9 +487,11 @@ def _make_train_loader(
                 flush=True,
             )
         return DataLoader(dataset, batch_size=batch_size, sampler=sampler,
-                          num_workers=num_workers, pin_memory=False)
+                          num_workers=num_workers, pin_memory=True,
+                          persistent_workers=num_workers > 0)
     return DataLoader(dataset, batch_size=batch_size, shuffle=True,
-                      num_workers=num_workers, pin_memory=False)
+                      num_workers=num_workers, pin_memory=True,
+                      persistent_workers=num_workers > 0)
 
 
 def build_loaders(
@@ -649,14 +651,16 @@ def build_loaders(
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=False,
+        pin_memory=True,
+        persistent_workers=num_workers > 0,
     )
     test_loader = DataLoader(
         test_dataset,
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=False,
+        pin_memory=True,
+        persistent_workers=num_workers > 0,
     )
 
     per_class_counts = Counter((lin_idx, sub_idx) for _, lin_idx, sub_idx in train_samples)

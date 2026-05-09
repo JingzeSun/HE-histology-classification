@@ -46,6 +46,14 @@ def parse_args():
                              "Default: backbone is frozen (linear-probe-style fast training).")
     parser.add_argument("--epochs", type=int, default=12, help="Number of training epochs.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for training and validation.")
+    parser.add_argument("--num-workers", type=int, default=config.NUM_WORKERS,
+                        help="DataLoader workers per loader. Affects only data loading speed; "
+                             "checkpoints are independent of this value. Bump to 8 on AutoDL.")
+    parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32",
+                        help="Mixed-precision training. bf16 gives ~2x speedup on Ampere+ GPUs "
+                             "without GradScaler; fp16 needs GradScaler. Checkpoint format is "
+                             "unaffected: state_dict is always stored in fp32. Default keeps "
+                             "fp32 to match historical Phikon E2E runs exactly.")
     parser.add_argument("--lr", type=float, default=2e-4, help="Initial learning rate.")
     parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay.")
     parser.add_argument("--warmup-ratio", type=float, default=0.1, help="Fraction of total steps used for warmup.")
@@ -276,6 +284,7 @@ def _build_targeted_boosts(args) -> dict:
 def _build_loaders_from_args(args):
     return build_loaders(
         batch_size=args.batch_size,
+        num_workers=args.num_workers,
         include_hybrid=args.hybrid,
         augment=not args.no_augment,
         extra_aug=not args.no_extra_aug,
@@ -438,6 +447,7 @@ def main():
         subtype_ood_class=args.subtype_ood_class,
         use_ema=args.use_ema,
         ema_decay=args.ema_decay,
+        precision=args.precision,
     )
 
     print("Training completed. Saving final weights...", flush=True)

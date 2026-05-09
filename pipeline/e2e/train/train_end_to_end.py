@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import time
 from pathlib import Path
@@ -7,6 +8,29 @@ import torch
 import torch.nn.functional as F
 from sklearn.metrics import f1_score
 from torch import nn
+
+
+# ------------------------------------------------------------
+# Mixed-precision helpers (drop-in; ckpt format unchanged)
+# ------------------------------------------------------------
+
+def _resolve_amp_dtype(precision: str):
+    if precision == "fp32":
+        return None
+    if precision == "bf16":
+        return torch.bfloat16
+    if precision == "fp16":
+        return torch.float16
+    raise ValueError(f"Unknown precision {precision!r} (use fp32 / bf16 / fp16).")
+
+
+@contextlib.contextmanager
+def _amp_ctx(amp_dtype):
+    if amp_dtype is None:
+        yield
+    else:
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            yield
 
 from pipeline.lib import config
 from pipeline.lib.losses import classification_loss
@@ -219,7 +243,7 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
                 aux_immune_stromal_weight=0.0, aux_focal_gamma=2.0,
                 aux_tumour_stromal_weight=0.0, aux_tumour_stromal_focal_gamma=2.0,
                 spatial_late_weight=0.0, subtype_ood_class=False,
-                ema=None):
+                ema=None, amp_dtype=None, scaler=None):
     print("Starting train_epoch...", flush=True)
     model.train()
     running_loss = 0.0
@@ -237,21 +261,30 @@ def train_epoch(model, loader, optimizer, scheduler, device, subtype_counts,
         subtype_targets = subtype_targets.to(device)
 
         optimizer.zero_grad()
-        outputs = model(images, spatial=spatial)
-        loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
-                                          subtype_weight, lineage_weights, subtype_class_weights,
-                                          label_smoothing=label_smoothing, focal_gamma=focal_gamma,
-                                          flat_aux_weight=flat_aux_weight,
-                                          aux_immune_stromal_weight=aux_immune_stromal_weight,
-                                          aux_focal_gamma=aux_focal_gamma,
-                                          aux_tumour_stromal_weight=aux_tumour_stromal_weight,
-                                          aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma,
-                                          spatial_late_weight=spatial_late_weight,
-                                          subtype_ood_class=subtype_ood_class)
-        loss.backward()
-        if grad_clip_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
-        optimizer.step()
+        with _amp_ctx(amp_dtype):
+            outputs = model(images, spatial=spatial)
+            loss = _compute_hierarchical_loss(outputs, lineage_targets, subtype_targets, subtype_counts,
+                                              subtype_weight, lineage_weights, subtype_class_weights,
+                                              label_smoothing=label_smoothing, focal_gamma=focal_gamma,
+                                              flat_aux_weight=flat_aux_weight,
+                                              aux_immune_stromal_weight=aux_immune_stromal_weight,
+                                              aux_focal_gamma=aux_focal_gamma,
+                                              aux_tumour_stromal_weight=aux_tumour_stromal_weight,
+                                              aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma,
+                                              spatial_late_weight=spatial_late_weight,
+                                              subtype_ood_class=subtype_ood_class)
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            if grad_clip_norm > 0.0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            if grad_clip_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
+            optimizer.step()
         scheduler.step()
         if ema is not None:
             ema.update(model)
@@ -353,7 +386,7 @@ def _fuse_lineage_with_aux(lineage_logits,
 
 def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal_gamma=0.0,
                aux_fusion_threshold=0.0, aux_tumour_stromal_fusion_threshold=0.0,
-               subtype_ood_class=False):
+               subtype_ood_class=False, amp_dtype=None):
     print("Starting eval_epoch...", flush=True)
     model.eval()
     running_loss = 0.0
@@ -373,16 +406,17 @@ def eval_epoch(model, loader, device, subtype_counts, label_smoothing=0.0, focal
             lineage_targets = lineage_targets.to(device)
             subtype_targets = subtype_targets.to(device)
 
-            outputs = model(images, spatial=spatial)
-            loss = _compute_hierarchical_loss(
-                outputs,
-                lineage_targets,
-                subtype_targets,
-                subtype_counts,
-                label_smoothing=label_smoothing,
-                focal_gamma=focal_gamma,
-                subtype_ood_class=subtype_ood_class,
-            )
+            with _amp_ctx(amp_dtype):
+                outputs = model(images, spatial=spatial)
+                loss = _compute_hierarchical_loss(
+                    outputs,
+                    lineage_targets,
+                    subtype_targets,
+                    subtype_counts,
+                    label_smoothing=label_smoothing,
+                    focal_gamma=focal_gamma,
+                    subtype_ood_class=subtype_ood_class,
+                )
             running_loss += loss.item() * images.size(0)
 
             batch_results = hierarchical_accuracy(
@@ -493,6 +527,7 @@ def train_model(
     subtype_ood_class=False,
     use_ema=False,
     ema_decay=0.999,
+    precision="fp32",
 ):
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -565,6 +600,11 @@ def train_model(
     if ema is not None:
         print(f"EMA enabled (decay={ema_decay})", flush=True)
 
+    amp_dtype = _resolve_amp_dtype(precision)
+    scaler = torch.amp.GradScaler("cuda") if amp_dtype is torch.float16 else None
+    print(f"Precision: {precision} (autocast {'on' if amp_dtype is not None else 'off'}, "
+          f"GradScaler {'on' if scaler is not None else 'off'})", flush=True)
+
     def _scheduled_weight(target, alpha):
         return 1.0 + alpha * (target - 1.0)
 
@@ -610,7 +650,8 @@ def train_model(
                                  aux_tumour_stromal_focal_gamma=aux_tumour_stromal_focal_gamma,
                                  spatial_late_weight=spatial_late_weight,
                                  subtype_ood_class=subtype_ood_class,
-                                 ema=ema)
+                                 ema=ema,
+                                 amp_dtype=amp_dtype, scaler=scaler)
         val_metrics = eval_epoch(
             model,
             val_loader,
@@ -621,6 +662,7 @@ def train_model(
             aux_fusion_threshold=aux_fusion_threshold,
             aux_tumour_stromal_fusion_threshold=aux_tumour_stromal_fusion_threshold,
             subtype_ood_class=subtype_ood_class,
+            amp_dtype=amp_dtype,
         )
         elapsed = time.time() - start_time
 
