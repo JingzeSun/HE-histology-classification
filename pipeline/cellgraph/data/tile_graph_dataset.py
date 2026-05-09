@@ -337,7 +337,7 @@ def build_tilegraph_loaders(
     train_fraction: float = 0.70,
     val_fraction: float = 0.15,
     seed: int = 42,
-    num_workers: int = 4,
+    num_workers: int = 8,
     train_augment: bool = True,
     stain_aug: bool = True,
     neighbor_radius: float = 80.0,

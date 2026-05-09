@@ -88,10 +88,15 @@ def _flat_class_names():
 
 @torch.no_grad()
 def collect_predictions(model, loader, flat_offsets, device, phase: str):
+    import time
     model.eval()
     flat_t, flat_p = [], []
     lin_t, lin_p = [], []
-    for batch in loader:
+    n_total = 0
+    t0 = time.time()
+    n_batches = len(loader)
+    print(f"Running inference on {n_batches} batches ...", flush=True)
+    for batch_idx, batch in enumerate(loader, start=1):
         batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
         if batch["lineage"].numel() == 0:
             continue
@@ -101,6 +106,12 @@ def collect_predictions(model, loader, flat_offsets, device, phase: str):
         flat_p.extend(out["subtype_logits"].argmax(dim=-1).cpu().tolist())
         lin_t.extend(batch["lineage"].cpu().tolist())
         lin_p.extend(out["lineage_logits"].argmax(dim=-1).cpu().tolist())
+        n_total += int(batch["lineage"].size(0))
+        if batch_idx % 20 == 0 or batch_idx == n_batches:
+            elapsed = time.time() - t0
+            print(f"  eval batch {batch_idx}/{n_batches} | "
+                  f"samples={n_total} | {n_total/max(elapsed,1e-6):.1f} samples/s | "
+                  f"elapsed={elapsed:.1f}s", flush=True)
     return (np.asarray(flat_t), np.asarray(flat_p),
             np.asarray(lin_t), np.asarray(lin_p))
 

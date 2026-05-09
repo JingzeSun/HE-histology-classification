@@ -26,6 +26,11 @@ from pipeline.cellgraph.data.tile_graph_dataset import build_tilegraph_loaders
 from pipeline.cellgraph.models.cellgraph_model import CellGraphModel, SingleCellModel
 from pipeline.cellgraph.train.train_singlecell import train_singlecell
 from pipeline.cellgraph.train.train_tilegraph import train_tilegraph
+from pipeline.cellgraph.train.losses import (
+    build_target_class_weight,
+    parse_class_weight_string,
+)
+from pipeline.lib import config
 
 
 def parse_args():
@@ -62,6 +67,27 @@ def parse_args():
     p.add_argument("--min-epochs", type=int, default=0,
                    help="Earliest epoch at which early-stopping may fire. "
                         "Defaults to (warmup + small floor) inside the trainer.")
+
+    # Phikon-style explicit class weights + deferred reweight
+    p.add_argument("--class-weight", type=str, default=None,
+                   help="Explicit per-class subtype loss weights. Format: "
+                        "'Macrophages_2=5.5,Prolif_Invasive_Tumor=5.0,...'. Names "
+                        "must match config.SUBTYPE_MAP. Missing classes default to 1.0. "
+                        "When set, replaces the class-balanced focal recipe.")
+    p.add_argument("--deferred-reweight-start", type=int, default=1,
+                   help="Epoch at which class-weight ramp begins. 1 = from epoch 1.")
+    p.add_argument("--deferred-reweight-ramp-epochs", type=int, default=0,
+                   help="How many epochs to ramp from uniform (1.0) to target weights. "
+                        "0 = step change at deferred_reweight_start.")
+
+    # Phikon-style targeted sampler boosts
+    p.add_argument("--sampler-boost-mac2",         type=float, default=1.0)
+    p.add_argument("--sampler-boost-b-cells",      type=float, default=1.0)
+    p.add_argument("--sampler-boost-mac1",         type=float, default=1.0)
+    p.add_argument("--sampler-boost-prolif",       type=float, default=1.0)
+    p.add_argument("--sampler-boost-periv",        type=float, default=1.0)
+    p.add_argument("--sampler-boost-endothelial",  type=float, default=1.0)
+    p.add_argument("--sampler-boost-myoepi-krt15", type=float, default=1.0)
 
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
     p.add_argument("--metadata-dir", type=Path, default=None)
@@ -106,6 +132,26 @@ def _flat_offsets_from_counts(subtype_counts):
     return offsets
 
 
+def _flat_class_names_in_order():
+    out = []
+    for lin in config.LINEAGES:
+        out.extend(config.SUBTYPE_MAP[lin])
+    return out
+
+
+def _build_sampler_boosts(args) -> dict:
+    raw = {
+        "Macrophages_2":          args.sampler_boost_mac2,
+        "B_Cells":                args.sampler_boost_b_cells,
+        "Macrophages_1":          args.sampler_boost_mac1,
+        "Prolif_Invasive_Tumor":  args.sampler_boost_prolif,
+        "Perivascular-Like":      args.sampler_boost_periv,
+        "Endothelial":            args.sampler_boost_endothelial,
+        "Myoepi_KRT15+":          args.sampler_boost_myoepi_krt15,
+    }
+    return {k: v for k, v in raw.items() if abs(v - 1.0) > 1e-6}
+
+
 def _resolve_resume(args) -> Path | None:
     if args.resume is not None:
         return args.resume
@@ -122,8 +168,22 @@ def _resolve_resume(args) -> Path | None:
 def main():
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device} | phase: {args.phase}", flush=True)
+    print(f"Device: {device} | phase: {args.phase} | num-workers: {args.num_workers}",
+          flush=True)
     resume_path = _resolve_resume(args)
+
+    # Resolve target class weights once (used in both phases).
+    flat_class_names = _flat_class_names_in_order()
+    cw_map = parse_class_weight_string(args.class_weight)
+    target_class_weight = build_target_class_weight(cw_map, flat_class_names) if cw_map else None
+    if target_class_weight is not None:
+        nonone = {n: float(target_class_weight[i])
+                  for i, n in enumerate(flat_class_names)
+                  if abs(float(target_class_weight[i]) - 1.0) > 1e-6}
+        print(f"[run_train] target class weights: {nonone}", flush=True)
+    sampler_boosts = _build_sampler_boosts(args)
+    if sampler_boosts:
+        print(f"[run_train] sampler boosts: {sampler_boosts}", flush=True)
 
     if args.phase == "singlecell":
         print("Building single-cell dataset / loaders ...", flush=True)
@@ -139,6 +199,7 @@ def main():
             stain_aug=not args.no_stain_aug,
             neighbor_radius=args.neighbor_radius,
             subset_fraction=args.subset_fraction,
+            sampler_boosts=sampler_boosts,
         )
         subtype_counts = loaders["subtype_counts"]
         flat_offsets = _flat_offsets_from_counts(subtype_counts)
@@ -173,6 +234,9 @@ def main():
             minority_weight=args.minority_weight,
             patience=args.patience,
             min_epochs=args.min_epochs,
+            target_class_weight=target_class_weight,
+            deferred_reweight_start=args.deferred_reweight_start,
+            deferred_reweight_ramp_epochs=args.deferred_reweight_ramp_epochs,
             checkpoint_dir=args.checkpoint_dir,
             resume_path=resume_path,
             log_every=args.log_every,
@@ -232,6 +296,9 @@ def main():
             minority_weight=args.minority_weight,
             patience=args.patience,
             min_epochs=args.min_epochs,
+            target_class_weight=target_class_weight,
+            deferred_reweight_start=args.deferred_reweight_start,
+            deferred_reweight_ramp_epochs=args.deferred_reweight_ramp_epochs,
             ssl_mask_ratio=args.ssl_mask_ratio,
             ssl_weight=args.ssl_weight,
             ssl_warmup_epochs=args.ssl_warmup_epochs,

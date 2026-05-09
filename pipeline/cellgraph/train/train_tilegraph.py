@@ -31,6 +31,7 @@ from sklearn.metrics import f1_score
 from pipeline.cellgraph.train.losses import (
     ClassBalancedFocalLoss,
     LineageAuxLoss,
+    WeightedFocalLoss,
     flat_target_from_hierarchy,
 )
 from pipeline.cellgraph.train.train_singlecell import (
@@ -154,6 +155,9 @@ def train_tilegraph(
     minority_weight: float = 0.3,
     patience: int = 8,
     min_epochs: int = 0,
+    target_class_weight: Optional[torch.Tensor] = None,
+    deferred_reweight_start: int = 1,
+    deferred_reweight_ramp_epochs: int = 0,
     # M5 specifics
     ssl_mask_ratio: float = 0.20,
     ssl_weight: float = 0.5,
@@ -171,14 +175,26 @@ def train_tilegraph(
 
     train_loader, val_loader = loaders["train"], loaders["val"]
 
-    print("Counting class frequencies for class-balanced loss ...", flush=True)
-    flat_counts = class_counts_from_loader(train_loader, total_classes=13, flat_offsets=flat_offsets)
-    print(f"  flat-13 counts: {flat_counts}", flush=True)
-
-    subtype_loss = ClassBalancedFocalLoss(
-        class_counts=flat_counts, beta=0.999, gamma=focal_gamma,
-        label_smoothing=label_smoothing,
-    ).to(device)
+    if target_class_weight is None:
+        print("Counting class frequencies for class-balanced loss ...", flush=True)
+        flat_counts = class_counts_from_loader(train_loader, total_classes=13, flat_offsets=flat_offsets)
+        print(f"  flat-13 counts: {flat_counts}", flush=True)
+        subtype_loss = ClassBalancedFocalLoss(
+            class_counts=flat_counts, beta=0.999, gamma=focal_gamma,
+            label_smoothing=label_smoothing,
+        ).to(device)
+        use_explicit_weights = False
+    else:
+        print(f"Using explicit class weights (max={float(target_class_weight.max()):.2f}, "
+              f"min={float(target_class_weight.min()):.2f}); "
+              f"deferred reweight start={deferred_reweight_start}, "
+              f"ramp={deferred_reweight_ramp_epochs} epochs", flush=True)
+        subtype_loss = WeightedFocalLoss(
+            target_class_weight=target_class_weight,
+            gamma=focal_gamma, label_smoothing=label_smoothing,
+        ).to(device)
+        subtype_loss.set_alpha(0.0)
+        use_explicit_weights = True
     lineage_loss = LineageAuxLoss(weight=lineage_aux_weight).to(device)
 
     optimizer = build_optimizer(model, lr_base=lr_base, weight_decay=weight_decay)
@@ -226,9 +242,26 @@ def train_tilegraph(
               f"no_improve={no_improve})", flush=True)
 
     for epoch in range(start_epoch, epochs + 1):
+        # Deferred reweight ramp.
+        if use_explicit_weights:
+            if epoch < deferred_reweight_start:
+                alpha = 0.0
+            elif deferred_reweight_ramp_epochs <= 0:
+                alpha = 1.0
+            else:
+                alpha = min(
+                    1.0,
+                    float(epoch - deferred_reweight_start + 1) / float(deferred_reweight_ramp_epochs),
+                )
+            subtype_loss.set_alpha(alpha)
+            print(f"[reweight] epoch {epoch}: alpha={alpha:.2f}  "
+                  f"(eff w max={float(subtype_loss.effective_w.max()):.2f})",
+                  flush=True)
+
         model.train()
         t0 = time.time()
-        running = {"loss": 0.0, "main": 0.0, "lin": 0.0, "ssl": 0.0, "n": 0}
+        running = {"loss": 0.0, "main": 0.0, "lin": 0.0, "ssl": 0.0, "n": 0,
+                   "correct": 0, "lin_correct": 0}
         ssl_active = epoch > ssl_warmup_epochs
         for step, batch in enumerate(train_loader, start=1):
             batch = _move_to_device(batch, device)
@@ -260,6 +293,11 @@ def train_tilegraph(
                 ema.update(model)
 
             n = batch["lineage"].size(0)
+            with torch.no_grad():
+                pred_flat = out["subtype_logits"].argmax(dim=-1)
+                pred_lin = out["lineage_logits"].argmax(dim=-1)
+                running["correct"] += int((pred_flat == flat).sum())
+                running["lin_correct"] += int((pred_lin == batch["lineage"]).sum())
             running["loss"] += float(loss) * n
             running["main"] += float(loss_main) * n
             running["lin"]  += float(loss_lin) * n
@@ -267,10 +305,13 @@ def train_tilegraph(
             running["n"] += n
             if step % log_every == 0 or step == len(train_loader):
                 lr_now = optimizer.param_groups[0]["lr"]
+                acc = 100.0 * running["correct"] / max(running["n"], 1)
+                lin_acc = 100.0 * running["lin_correct"] / max(running["n"], 1)
                 print(
                     f"  epoch {epoch} step {step}/{len(train_loader)} "
                     f"| loss={loss.item():.4f} "
                     f"(main={float(loss_main):.4f} lin={float(loss_lin):.4f} ssl={float(loss_ssl):.4f}) "
+                    f"| acc={acc:.1f}% lin_acc={lin_acc:.1f}% "
                     f"| lr={lr_now:.2e} "
                     f"| {(running['n']/(time.time()-t0)):.1f} cells/s",
                     flush=True,

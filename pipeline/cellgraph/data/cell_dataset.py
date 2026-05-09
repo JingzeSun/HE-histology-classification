@@ -27,7 +27,7 @@ import numpy as np
 import torch
 from PIL import Image
 from sklearn.neighbors import NearestNeighbors
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from pipeline.lib import config
 from pipeline.lib.data_utils import (
@@ -174,6 +174,42 @@ def _resolve_metadata_dir(metadata_dir: Optional[Path]) -> Path:
     return Path(metadata_dir) if metadata_dir else (config.PROJECT_ROOT / "Data" / "metadata_code")
 
 
+def _flat_class_names():
+    out = []
+    for lin in config.LINEAGES:
+        out.extend(config.SUBTYPE_MAP[lin])
+    return out
+
+
+def _flat_index_for_sample(lineage_idx: int, subtype_local: int) -> int:
+    offset = 0
+    for i in range(int(lineage_idx)):
+        offset += len(config.SUBTYPE_MAP[config.LINEAGES[i]])
+    return offset + int(subtype_local)
+
+
+def _build_sampler_weights(
+    samples_train,
+    sampler_boosts: Optional[dict] = None,
+):
+    """Return a sample-level weight list for WeightedRandomSampler, or None.
+
+    sampler_boosts: dict mapping flat class name (e.g. 'Macrophages_2') -> float
+    boost factor. Missing classes get 1.0. If all are 1.0 (or dict empty),
+    we return None (sampler disabled).
+    """
+    if not sampler_boosts:
+        return None
+    if all(abs(v - 1.0) < 1e-6 for v in sampler_boosts.values()):
+        return None
+    flat_names = _flat_class_names()
+    weights = []
+    for _path, lin_idx, sub_local in samples_train:
+        flat = _flat_index_for_sample(lin_idx, sub_local)
+        weights.append(float(sampler_boosts.get(flat_names[flat], 1.0)))
+    return weights
+
+
 def build_singlecell_loaders(
     batch_size: int = 32,
     image_size: int = 224,
@@ -183,12 +219,13 @@ def build_singlecell_loaders(
     train_fraction: float = 0.70,
     val_fraction: float = 0.15,
     seed: int = 42,
-    num_workers: int = 4,
+    num_workers: int = 8,
     train_augment: bool = True,
     stain_aug: bool = True,
     neighbor_radius: float = 80.0,
     include_hybrid: bool = False,
     subset_fraction: float = 1.0,
+    sampler_boosts: Optional[dict] = None,
 ):
     """Build train/val/test DataLoaders for the cellgraph M2 baseline.
 
@@ -243,11 +280,24 @@ def build_singlecell_loaders(
     val_ds = make_dataset(val_idx, train=False)
     test_ds = make_dataset(test_idx, train=False)
 
-    def loader(ds, shuffle):
+    train_sample_list = [samples[i] for i in train_idx]
+    sample_weights = _build_sampler_weights(train_sample_list, sampler_boosts)
+    train_sampler = None
+    if sample_weights is not None:
+        train_sampler = WeightedRandomSampler(
+            weights=sample_weights, num_samples=len(sample_weights), replacement=True,
+        )
+        print(f"[cellgraph] WeightedRandomSampler enabled: "
+              f"{sum(1 for w in sample_weights if w != 1.0)}/{len(sample_weights)} "
+              f"samples have non-default boost (max boost={max(sample_weights):.2f}).",
+              flush=True)
+
+    def loader(ds, shuffle, sampler=None):
         return DataLoader(
             ds,
             batch_size=batch_size,
-            shuffle=shuffle,
+            shuffle=shuffle and sampler is None,
+            sampler=sampler,
             num_workers=num_workers,
             pin_memory=True,
             persistent_workers=num_workers > 0,
@@ -256,7 +306,7 @@ def build_singlecell_loaders(
 
     subtype_counts = [len(config.SUBTYPE_MAP[lin]) for lin in config.LINEAGES]
     return {
-        "train": loader(train_ds, True),
+        "train": loader(train_ds, True, sampler=train_sampler),
         "val": loader(val_ds, False),
         "test": loader(test_ds, False),
         "lineages": config.LINEAGES,
