@@ -1,0 +1,37 @@
+Cellgraph evaluation
+====================
+
+Lineage acc: 0.7390
+Flat (subtype) acc: 0.5771
+Hierarchical accuracy: 0.5771
+Subtype macro F1: 0.2750
+
+Per-class metrics:
+  Invasive_Tumor            support= 4760  P=0.645  R=0.852  F1=0.734
+  Prolif_Invasive_Tumor     support=  536  P=0.667  R=0.004  F1=0.007
+  DCIS_1                    support= 1889  P=0.574  R=0.689  F1=0.626
+  DCIS_2                    support= 1521  P=0.538  R=0.663  F1=0.594
+  T_Cells                   support= 1469  P=0.431  R=0.541  F1=0.479
+  B_Cells                   support=  562  P=0.000  R=0.000  F1=0.000
+  Macrophages_1             support= 1174  P=0.167  R=0.006  F1=0.012
+  Macrophages_2             support=  215  P=0.000  R=0.000  F1=0.000
+  Endothelial               support= 1147  P=0.261  R=0.005  F1=0.010
+  Myoepi_ACTA2+             support=  856  P=0.300  R=0.241  F1=0.267
+  Myoepi_KRT15+             support=  476  P=0.227  R=0.036  F1=0.062
+  Perivascular-Like         support=  111  P=0.318  R=0.063  F1=0.105
+  Stromal                   support= 5426  P=0.601  R=0.778  F1=0.678
+
+Lineage-level recall per ground-truth subtype:
+  Tumour/Invasive_Tumor            (n= 4760) -> recall=0.929  [Tumour=0.93, Immune=0.02, Stromal=0.06]
+  Tumour/Prolif_Invasive_Tumor     (n=  536) -> recall=0.950  [Tumour=0.95, Immune=0.01, Stromal=0.04]
+  Tumour/DCIS_1                    (n= 1889) -> recall=0.819  [Tumour=0.82, Immune=0.01, Stromal=0.17]
+  Tumour/DCIS_2                    (n= 1521) -> recall=0.895  [Tumour=0.89, Immune=0.01, Stromal=0.09]
+  Immune/T_Cells                   (n= 1469) -> recall=0.617  [Tumour=0.12, Immune=0.62, Stromal=0.26]
+  Immune/B_Cells                   (n=  562) -> recall=0.491  [Tumour=0.06, Immune=0.49, Stromal=0.45]
+  Immune/Macrophages_1             (n= 1174) -> recall=0.261  [Tumour=0.33, Immune=0.26, Stromal=0.41]
+  Immune/Macrophages_2             (n=  215) -> recall=0.237  [Tumour=0.04, Immune=0.24, Stromal=0.72]
+  Stromal/Endothelial               (n= 1147) -> recall=0.593  [Tumour=0.28, Immune=0.12, Stromal=0.59]
+  Stromal/Myoepi_ACTA2+             (n=  856) -> recall=0.473  [Tumour=0.48, Immune=0.04, Stromal=0.47]
+  Stromal/Myoepi_KRT15+             (n=  476) -> recall=0.296  [Tumour=0.70, Immune=0.00, Stromal=0.30]
+  Stromal/Perivascular-Like         (n=  111) -> recall=0.495  [Tumour=0.21, Immune=0.30, Stromal=0.50]
+  Stromal/Stromal                   (n= 5426) -> recall=0.779  [Tumour=0.13, Immune=0.09, Stromal=0.78]
