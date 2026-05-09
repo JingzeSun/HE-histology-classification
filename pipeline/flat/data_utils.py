@@ -5,9 +5,7 @@ so that the train/val partition is IDENTICAL to the hierarchical baseline. The
 only difference is at the dataset's `__getitem__` boundary: we return a flat
 label in [0, 14) instead of (lineage_idx, subtype_local_idx).
 """
-import importlib.util
 import random
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -17,26 +15,12 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-import config  # flat/config.py
-
-# Make sure the project root is importable so the loaded pipeline/lib/data_utils.py
-# can resolve its `from pipeline.lib import config` (and spatial_features / stain_aug).
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-# Re-use pipeline.lib's sample collection and spatial split.
-# Load pipeline/lib/data_utils.py via importlib by absolute path so we don't end
-# up importing this very file (flat/data_utils.py may be earlier on sys.path).
-_BASELINE_DU_PATH = (_PROJECT_ROOT / "pipeline" / "lib" / "data_utils.py").resolve()
-_du_spec = importlib.util.spec_from_file_location("_baseline_data_utils", _BASELINE_DU_PATH)
-_baseline_du = importlib.util.module_from_spec(_du_spec)
-sys.modules.setdefault("_baseline_data_utils", _baseline_du)
-_du_spec.loader.exec_module(_baseline_du)
-
-_collect_samples = _baseline_du._collect_samples
-_split_indices_spatial = _baseline_du._split_indices_spatial
-_split_indices_random = _baseline_du._split_indices_random
+from pipeline.flat import config
+from pipeline.lib.data_utils import (
+    _collect_samples,
+    _split_indices_spatial,
+    _split_indices_random,
+)
 
 
 class FlatCellDataset(Dataset):

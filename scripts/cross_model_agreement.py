@@ -166,12 +166,9 @@ def _predict_flat(weights_path: Path, args, device):
     head = _detect_head(state_dict, "flat")
     print(f"  flat: backbone={backbone}, head={head}", file=sys.stderr)
 
-    flat_dir = _PROJECT_ROOT / "flat"
-    sys.path = [p for p in sys.path if Path(p).resolve() != flat_dir]
-    sys.path.insert(0, str(flat_dir))
-    import config as flat_cfg  # noqa: E402
-    from data_utils import build_flat_loaders  # noqa: E402
-    from models import create_flat_model  # noqa: E402
+    from pipeline.flat import config as flat_cfg
+    from pipeline.flat.data_utils import build_flat_loaders
+    from pipeline.flat.models import create_flat_model
 
     _, val_loader, test_loader, _ = build_flat_loaders(
         batch_size=args.batch_size,

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from sklearn.metrics import f1_score
 from torch.optim.lr_scheduler import LambdaLR
 
-import config
+from pipeline.flat import config
 
 
 def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):

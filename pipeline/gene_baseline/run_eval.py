@@ -8,7 +8,7 @@ alongside flat / e2e / stagewise outputs without any special-casing.
 The model produces flat 13-class logits. To populate the lineage- and
 hierarchical-metric sections, we max-pool the flat logits within each
 lineage group (so lineage_pred = lineage(flat_argmax) — consistent and
-matches what flat/run_evaluation.py does).
+matches what pipeline.flat.run_evaluation does).
 
 Usage:
     python -m pipeline.gene_baseline.run_eval \\

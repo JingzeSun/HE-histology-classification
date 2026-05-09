@@ -2,7 +2,7 @@
 
 Usage example (from project root):
 
-    python flat/run_train.py \\
+    python -m pipeline.flat.run_train \\
         --model vit \\
         --epochs 30 --batch-size 128 --lr 2.83e-4 \\
         --split-mode spatial --metadata-dir Data/metadata_code \\
@@ -11,29 +11,14 @@ Usage example (from project root):
         --class-weights inverse-sqrt
 """
 import argparse
-import sys
 from pathlib import Path
 
-# Make flat/ importable and ensure the project root is on sys.path so that
-# pipeline.lib.* package imports resolve from inside flat/config.py and
-# flat/data_utils.py. flat/ must take precedence so `import config` finds
-# flat/config.py (which loads pipeline.lib.config + adds flat encoding).
-_HERE = Path(__file__).resolve().parent
-_PROJECT_ROOT = _HERE.parent
-_p = str(_PROJECT_ROOT)
-if _p not in sys.path:
-    sys.path.insert(0, _p)
-_h = str(_HERE)
-# Always remove any stale entry first, then re-insert at front to guarantee precedence.
-sys.path = [p for p in sys.path if Path(p).resolve() != _HERE]
-sys.path.insert(0, _h)
+import torch
 
-import torch  # noqa: E402
-
-import config  # noqa: E402  (flat/config.py)
-from data_utils import build_flat_loaders, compute_inverse_sqrt_class_weights  # noqa: E402
-from models import create_flat_model  # noqa: E402
-from train import train_flat  # noqa: E402
+from pipeline.flat import config
+from pipeline.flat.data_utils import build_flat_loaders, compute_inverse_sqrt_class_weights
+from pipeline.flat.models import create_flat_model
+from pipeline.flat.train import train_flat
 
 
 def parse_args():

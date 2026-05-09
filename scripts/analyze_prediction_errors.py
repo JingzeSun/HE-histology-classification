@@ -246,20 +246,9 @@ def _run_stagewise(args, device, stagewise_dir: Path):
 
 def _run_flat(state_dict, args, device, backbone, head):
     """Inference loop for flat 13-class checkpoints. Returns (gt_flat, pred_flat) lists."""
-    # flat/ uses bare imports (`import config`, `from data_utils import ...`, `from models import ...`)
-    # mirroring the sys.path bootstrap that flat/run_train.py does. We must replicate that
-    # before importing flat's modules, otherwise flat/data_utils.py:20 fails with
-    # `ModuleNotFoundError: No module named 'config'`.
-    flat_dir = _PROJECT_ROOT / "flat"
-    flat_str = str(flat_dir)
-    sys.path = [p for p in sys.path if Path(p).resolve() != flat_dir]
-    sys.path.insert(0, flat_str)
-
-    # The three imports below resolve to flat/config.py, flat/data_utils.py,
-    # flat/models/__init__.py because flat/ was just pushed onto sys.path[0].
-    import config as flat_cfg  # noqa: E402
-    from data_utils import build_flat_loaders  # noqa: E402
-    from models import create_flat_model  # noqa: E402
+    from pipeline.flat import config as flat_cfg
+    from pipeline.flat.data_utils import build_flat_loaders
+    from pipeline.flat.models import create_flat_model
 
     _, val_loader, test_loader, _ = build_flat_loaders(
         batch_size=args.batch_size,

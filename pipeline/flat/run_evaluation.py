@@ -1,6 +1,6 @@
 """CLI entry point for evaluating a flat 14-class checkpoint.
 
-Mirrors pipeline/baseline/run_evaluation.py's output set:
+Mirrors pipeline/e2e/run_evaluation.py's output set:
   * Aggregate metrics (accuracy, macro/weighted F1, ECE, top-2 accuracy)
   * Flat 14-class confusion matrix + per-class P/R/F1 bars
   * Derived per-lineage metrics (mapping each flat class back to its lineage)
@@ -11,33 +11,21 @@ Mirrors pipeline/baseline/run_evaluation.py's output set:
   * CAM overlays: ScoreCAM for ViT, GradCAM for ResNet (auto-picked)
 
 Usage:
-    python flat/run_evaluation.py \\
+    python -m pipeline.flat.run_evaluation \\
         --weights saved_models/flat/vit_b128/best_checkpoint.pt \\
         --save-dir results/flat/vit_b128 \\
         [--model auto|vit|resnet] [--head auto|linear|mlp] [--cam-count 6]
 """
 import argparse
 import re
-import sys
 import time
 from pathlib import Path
 
-# Path bootstrapping. Flat must take precedence; project root is also added so
-# pipeline.lib.* package imports resolve (mirrors run_train.py).
-_HERE = Path(__file__).resolve().parent
-_PROJECT_ROOT = _HERE.parent
-_p = str(_PROJECT_ROOT)
-if _p not in sys.path:
-    sys.path.insert(0, _p)
-_h = str(_HERE)
-sys.path = [p for p in sys.path if Path(p).resolve() != _HERE]
-sys.path.insert(0, _h)
-
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-from PIL import Image  # noqa: E402
-from sklearn.metrics import (  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from PIL import Image
+from sklearn.metrics import (
     accuracy_score,
     balanced_accuracy_score,
     confusion_matrix as sk_confusion_matrix,
@@ -47,10 +35,10 @@ from sklearn.metrics import (  # noqa: E402
     top_k_accuracy_score,
 )
 
-import config  # noqa: E402  (flat/config.py)
-from data_utils import build_flat_loaders  # noqa: E402
-from gradcam import GradCAM, ScoreCAM, select_target_layer  # noqa: E402
-from models import create_flat_model  # noqa: E402
+from pipeline.flat import config
+from pipeline.flat.data_utils import build_flat_loaders
+from pipeline.flat.gradcam import GradCAM, ScoreCAM, select_target_layer
+from pipeline.flat.models import create_flat_model
 
 
 # -------------------------------------------------------------------- args ---

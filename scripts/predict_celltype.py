@@ -196,10 +196,10 @@ def _detect_num_classes(state_dict, architecture: str) -> int:
 
 def _build_flat_model(backbone: str, num_classes: int, mlp_head: bool):
     if backbone == "vit":
-        from flat.models.vit_flat import FlatViT
+        from pipeline.flat.models.vit_flat import FlatViT
         return FlatViT(num_classes=num_classes, mlp_head=mlp_head)
     if backbone == "resnet":
-        from flat.models.resnet_flat import FlatResNet18
+        from pipeline.flat.models.resnet_flat import FlatResNet18
         return FlatResNet18(num_classes=num_classes, mlp_head=mlp_head)
     raise ValueError(f"Unsupported flat backbone: {backbone}")
 
