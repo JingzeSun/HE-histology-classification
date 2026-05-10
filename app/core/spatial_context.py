@@ -83,8 +83,15 @@ def cell_class_map() -> Dict[int, Tuple[str, str]]:
         lineage = plib_config.SUBTYPE_TO_LINEAGE.get(canonical)
         if lineage is None:
             continue       # excluded class (Hybrid / Mast / Unlabeled)
-        for png in class_dir.glob("cell_*_100.png"):
-            m = pat.search(png.name)
+        # Avoid Path.glob() — Python 3.12.x has a pathlib bug
+        # (`AttributeError: 'tuple_iterator' object has no attribute 'append'`)
+        # that surfaces under streamlit's caching wrapper. iterdir + name
+        # filtering is functionally equivalent and unaffected.
+        for entry in class_dir.iterdir():
+            name = entry.name
+            if not (name.startswith("cell_") and name.endswith("_100.png")):
+                continue
+            m = pat.search(name)
             if not m:
                 continue
             cid = int(m.group(1))

@@ -59,6 +59,9 @@ _MARKER_META: Dict[str, dict] = {
     "CD163":  dict(target="Membrane", colour="#A0522D",
                    description="Scavenger receptor of M2-polarised macrophages "
                                "(anti-inflammatory phenotype). Elevated in Mac_2."),
+    "CD206":  dict(target="Membrane", colour="#6D4C41",
+                   description="Mannose receptor (MRC1). Confirms M2 polarisation; "
+                               "often paired with CD163 to lock in Mac_2 identity."),
     "CD20":   dict(target="Membrane", colour="#1565C0",
                    description="Pan B-cell membrane marker. Negative on T-cells."),
     "CD3":    dict(target="Membrane", colour="#0D47A1",

@@ -90,13 +90,142 @@ def triage(
 
 
 # ------------------------------------------------------------
+# Confusion clusters (from the report's H&E-irreducible analysis)
+# ------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ConfusionCluster:
+    cluster_id: int
+    name: str                       # short label, e.g. "Lymphocyte triad"
+    members: Tuple[str, ...]        # subtype names belonging to the cluster
+    top_pairs: Tuple[Tuple[str, str, float], ...]  # (a, b, mutual_rate)
+    biology: str                    # one-line "why H&E can't tell them apart"
+    markers: Tuple[str, ...]        # IHC panel for the cluster
+    rationale: str                  # marker-level rationale displayed to user
+
+
+# Five clusters captured from the report (see "Cluster decomposition" figure).
+# These are the H&E-irreducible groups — IHC is the recommended next step.
+CONFUSION_CLUSTERS: Tuple[ConfusionCluster, ...] = (
+    ConfusionCluster(
+        cluster_id=1,
+        name="Tumour proliferation",
+        members=("Invasive_Tumor", "Prolif_Invasive_Tumor"),
+        top_pairs=(("Invasive_Tumor", "Prolif_Invasive_Tumor", 0.193),),
+        biology=(
+            "Same cell, mitotic vs interphase. Discriminating the two is a "
+            "proliferation-fraction question, not a morphology one."
+        ),
+        markers=("Ki67",),
+        rationale=(
+            "Ki67 nuclear positivity ≥14 % flags the Prolif subset; below "
+            "that threshold it is the standard Invasive_Tumor."
+        ),
+    ),
+    ConfusionCluster(
+        cluster_id=2,
+        name="Lymphocyte triad",
+        members=("T_Cells", "B_Cells", "Macrophages_1"),
+        top_pairs=(
+            ("T_Cells", "B_Cells", 0.147),
+            ("T_Cells", "Macrophages_1", 0.107),
+        ),
+        biology=(
+            "All small immune nuclei look near-identical in H&E. Lineage "
+            "assignment is marker-defined, not morphological."
+        ),
+        markers=("CD3", "CD20", "CD68"),
+        rationale=(
+            "CD3 marks T-cells, CD20 marks B-cells, CD68 marks macrophages — "
+            "the canonical TIL panel."
+        ),
+    ),
+    ConfusionCluster(
+        cluster_id=3,
+        name="Stromal-vascular",
+        members=("Endothelial", "Stromal", "T_Cells"),
+        top_pairs=(
+            ("Endothelial", "Stromal", 0.131),
+            ("T_Cells", "Stromal", 0.104),
+        ),
+        biology=(
+            "Elongated nuclei in 2-D section blur the boundary between "
+            "vessel-lining endothelium and surrounding fibroblasts."
+        ),
+        markers=("CD31", "CD34"),
+        rationale=(
+            "CD31 (PECAM-1) is the most sensitive vascular endothelial "
+            "marker; CD34 confirms. Stromal fibroblasts stay negative."
+        ),
+    ),
+    ConfusionCluster(
+        cluster_id=4,
+        name="DCIS-Myoepi duct",
+        members=("DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"),
+        top_pairs=(
+            ("DCIS_2", "Myoepi_ACTA2+", 0.129),
+            ("DCIS_1", "Myoepi_KRT15+", 0.085),
+        ),
+        biology=(
+            "Four layers of one anatomical structure (the duct). Multi-label "
+            "annotation may fit better than single-class assignment."
+        ),
+        markers=("SMA", "p63", "ER", "Ki67"),
+        rationale=(
+            "SMA + p63 confirm myoepithelial identity (continuous rim → DCIS, "
+            "absent → invasive). ER + Ki67 stratify the DCIS_1 vs DCIS_2 split."
+        ),
+    ),
+    ConfusionCluster(
+        cluster_id=5,
+        name="Mac2 black hole",
+        members=("Macrophages_2",),
+        top_pairs=(),                # single-direction outflow — no mutual partner
+        biology=(
+            "M2 polarisation is marker-defined (CD163 / CD206), not "
+            "morphological — Mac_2 leaks into many other classes in H&E."
+        ),
+        markers=("CD163", "CD68"),
+        rationale=(
+            "CD163 is the M2-skewed scavenger receptor that defines Mac_2; "
+            "CD68 confirms macrophage lineage upstream."
+        ),
+    ),
+)
+
+
+_CLUSTERS_BY_ID = {c.cluster_id: c for c in CONFUSION_CLUSTERS}
+
+
+def find_cluster(top1: str, top2: str) -> Optional[ConfusionCluster]:
+    """Return the cluster the (top1, top2) pair belongs to, if any.
+
+    Mac_2 always routes to cluster 5 ("black hole"): even when it is paired
+    with another subtype, the bias is single-direction (Mac_2 leaks out, not
+    in), so the IHC answer is the M2 panel regardless of partner.
+
+    For clusters 1-4, both top-1 and top-2 must be in the same cluster's
+    members. Returns None if no cluster matches — caller should fall back
+    to the curated pair table.
+    """
+    if "Macrophages_2" in (top1, top2):
+        return _CLUSTERS_BY_ID[5]
+    for c in CONFUSION_CLUSTERS:
+        if c.cluster_id == 5:
+            continue
+        if top1 in c.members and top2 in c.members:
+            return c
+    return None
+
+
+# ------------------------------------------------------------
 # IHC recommendation
 # ------------------------------------------------------------
 
 # (frozenset of two subtype names, ...) → list of IHC markers that
 # biologically distinguish that pair. Symmetric — frozenset means order
-# doesn't matter. Sources: standard breast pathology references
-# (CD68/CD163 for macrophage subsets, SMA/p63 for myoepithelium, etc.)
+# doesn't matter. Used as a fallback when the (top-1, top-2) pair does
+# not fit any of the 5 confusion clusters above.
 _IHC_PAIRS = {
     frozenset({"Macrophages_1", "Macrophages_2"}): {
         "markers": ["CD68", "CD163"],
@@ -190,15 +319,21 @@ class IHCRecommendation:
     pair: Tuple[str, str]
     markers: List[str]
     rationale: str
+    cluster: Optional[ConfusionCluster] = None     # populated when cluster-matched
 
 
 def recommend_ihc(subtype_probs: np.ndarray) -> Optional[IHCRecommendation]:
-    """Return an IHC suggestion when the top-2 lies on a known confusion pair.
+    """Return an IHC suggestion when the top-2 lies on a known confusion zone.
+
+    Resolution order:
+        1. Try one of the 5 confusion clusters from the report — the cluster's
+           panel + biology text wins if both top-1 and top-2 are members
+           (Mac_2 is a special case — always routes to cluster 5).
+        2. Fall back to the curated (top-1, top-2) pair table.
 
     Returns None when:
         - top-1 confidence ≥ 0.85 AND margin ≥ 0.20 (high-confidence — no IHC needed)
-        - the (top-1, top-2) pair is not in our curated table (no
-          H&E-irreducible biological dichotomy known)
+        - neither path matches.
     """
     sorted_idx = np.argsort(-subtype_probs)
     p1, p2 = float(subtype_probs[sorted_idx[0]]), float(subtype_probs[sorted_idx[1]])
@@ -207,6 +342,16 @@ def recommend_ihc(subtype_probs: np.ndarray) -> Optional[IHCRecommendation]:
 
     n1 = SUBTYPES_FLAT[int(sorted_idx[0])]
     n2 = SUBTYPES_FLAT[int(sorted_idx[1])]
+
+    cluster = find_cluster(n1, n2)
+    if cluster is not None:
+        return IHCRecommendation(
+            pair=(n1, n2),
+            markers=list(cluster.markers),
+            rationale=cluster.rationale,
+            cluster=cluster,
+        )
+
     pair_key = frozenset({n1, n2})
     info = _IHC_PAIRS.get(pair_key)
     if info is None:
