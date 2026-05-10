@@ -50,6 +50,28 @@ class ModelEntry:
 
 
 MODEL_REGISTRY: List[ModelEntry] = [
+    # Virchow2 v9: deployment SOTA. Same e2e recipe as Phikon v7 (hierarchical
+    # heads + soft routing + flat blend + Imm-Str aux head + EMA + spatial),
+    # only the backbone is upgraded Phikon (768) → Virchow2 (1280) and the
+    # immune-weight bumped 1.15 → 1.3 + best-criterion=hier_acc + batch=64.
+    # Test (held-out, spatial split): hier_acc 0.6097, subtype macro F1 0.3202.
+    # NOTE: Virchow2 base weights (paige-ai/Virchow2) are gated on HF; the app
+    # will need either a local `pretrained/virchow2/` snapshot OR an
+    # authenticated HF session with the license accepted.
+    ModelEntry(
+        pipeline="e2e",
+        backbone="virchow2",
+        ckpt_path=SAVED_MODELS_ROOT / "virchow2_v9" / "best_checkpoint.pt",
+        ckpt_path_alternatives=(
+            # Server-side training output dir from `--checkpoint-dir`.
+            SAVED_MODELS_ROOT / "e2e" / "virchow2_v9_immune13_b64_hieracc" / "best_checkpoint.pt",
+        ),
+        label="e2e · Virchow2 v9 + EMA + spatial (deployment SOTA)",
+        hf_repo="Jsun0632/data3888-image-13",
+        hf_filename="virchow2_v9/best_checkpoint.pt",
+        routing="soft",
+        flat_blend_weight=0.4,
+    ),
     ModelEntry(
         pipeline="e2e",
         backbone="phikon",
@@ -58,37 +80,11 @@ MODEL_REGISTRY: List[ModelEntry] = [
             # Server-side training output (matches the e2e --checkpoint-dir).
             SAVED_MODELS_ROOT / "e2e" / "phikon_v7_full" / "best_checkpoint.pt",
         ),
-        label="e2e · Phikon v7 + EMA (image-only)",
+        label="e2e · Phikon v7 + EMA",
         hf_repo="jsun0632/data3888-image-13",
         hf_filename="phikon_v7_full_ema/best_checkpoint.pt",
         routing="soft",
         flat_blend_weight=0.4,
-    ),
-    # Existing entries kept for completeness — these have no HF mirror yet,
-    # so they stay "unavailable" until checkpoints land or you add hf_repo.
-    ModelEntry(
-        pipeline="e2e",
-        backbone="vit",
-        ckpt_path=SAVED_MODELS_ROOT / "_smoke_phase1_baseline" / "best_checkpoint.pt",
-        label="e2e · ViT (smoke)",
-    ),
-    ModelEntry(
-        pipeline="e2e",
-        backbone="resnet",
-        ckpt_path=SAVED_MODELS_ROOT / "resnet_hierarchical.pt",
-        label="e2e · ResNet18",
-    ),
-    ModelEntry(
-        pipeline="e2e",
-        backbone="mobilenet",
-        ckpt_path=SAVED_MODELS_ROOT / "mobilenet_hierarchical.pt",
-        label="e2e · MobileNetV2",
-    ),
-    ModelEntry(
-        pipeline="stagewise",
-        backbone="vit",
-        ckpt_path=SAVED_MODELS_ROOT / "stagewise_vit" / "l1_lineage" / "best_checkpoint.pt",
-        label="stagewise · ViT",
     ),
     # Stagewise ResNet18 + 5-dim spatial features (our reproducible best,
     # hier acc 0.6084 on test). 4 wrapped checkpoints; resolve_ckpt pulls all

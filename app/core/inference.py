@@ -203,17 +203,46 @@ class StagewisePredictor(Predictor):
     _L2_STROMAL_PERM = (0, 1, 2, 3, 4)
 
     def predict(self, image: Image.Image, with_cam: bool = True,
+                cell_id: Optional[int] = None,
+                spatial_vec: Optional[np.ndarray] = None,
                 **_unused) -> PredictionResult:
-        from .model_loader import load_for_entry
+        from .model_loader import load_for_entry, load_spatial_lookup
 
         models = load_for_entry(self.entry)   # dict: l1, tumour, immune, stromal
 
         x = _PREPROCESS(image).unsqueeze(0).to(DEVICE)
+
+        # Resolve spatial input (same priority order as E2EPredictor):
+        # explicit `spatial_vec` > cell_id lookup > None (model auto-zeros).
+        # Each L1/L2 sub-model has its own optional spatial encoder; we feed
+        # the same vector to all four. If a given sub-model was trained
+        # without spatial (Jianhao baseline), `spatial=...` is silently
+        # ignored by the forward signature.
+        spatial_t = None
+        spatial_used = False
+        if spatial_vec is not None:
+            spatial_t = torch.from_numpy(np.asarray(spatial_vec, dtype=np.float32)
+                                         ).unsqueeze(0).to(DEVICE)
+            spatial_used = True
+        elif cell_id is not None:
+            lookup = load_spatial_lookup()
+            vec = lookup.get(int(cell_id)) if lookup else None
+            if vec is not None:
+                spatial_t = torch.from_numpy(np.asarray(vec, dtype=np.float32)
+                                             ).unsqueeze(0).to(DEVICE)
+                spatial_used = True
+
+        def _run(name: str):
+            m = models[name]
+            if spatial_t is not None and getattr(m, "spatial_dim", 0) > 0:
+                return m(x, spatial=spatial_t)[0].cpu().numpy()
+            return m(x)[0].cpu().numpy()
+
         with torch.no_grad():
-            l1_raw = models["l1"](x)[0].cpu().numpy()
-            tum_raw = models["tumour"](x)[0].cpu().numpy()
-            imm_raw = models["immune"](x)[0].cpu().numpy()
-            str_raw = models["stromal"](x)[0].cpu().numpy()
+            l1_raw = _run("l1")
+            tum_raw = _run("tumour")
+            imm_raw = _run("immune")
+            str_raw = _run("stromal")
 
         # Permute every head into canonical order so the rest of the function
         # can treat indices the same way E2EPredictor does.
@@ -258,7 +287,10 @@ class StagewisePredictor(Predictor):
             cam=cam,
             backbone=self.entry.backbone,
             pipeline=self.entry.pipeline,
-            extras={"routing": "soft"},
+            extras={
+                "routing": "soft",
+                "spatial_used": spatial_used,
+            },
         )
         result.validate()
         return result
@@ -388,7 +420,7 @@ def _compute_cam(model, x: torch.Tensor, target_lineage: int,
 
     Returns a (224, 224) float32 array in [0, 1] for the predicted lineage.
     """
-    if backbone in ("phikon", "uni", "vit"):
+    if backbone in ("phikon", "uni", "vit", "virchow2"):
         from pipeline.lib.evaluation.attention_rollout import attention_rollout
         cam, _ = attention_rollout(model, x, target_index=target_lineage)
         return cam.astype(np.float32)

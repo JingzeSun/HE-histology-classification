@@ -41,8 +41,12 @@ def create_model(model_name: str, num_lineages: int, subtype_counts: list,
         "lineage_adapter_dim": lineage_adapter_dim,
     }
     if model_name == "foundation":
-        if foundation_name is None or foundation_checkpoint is None:
-            raise ValueError("--model foundation requires --foundation-name and --foundation-checkpoint")
+        if foundation_name is None:
+            raise ValueError("--model foundation requires --foundation-name")
+        # foundation_checkpoint=None is allowed (skeleton-only build); the
+        # caller is then responsible for loading a downstream-trained
+        # state_dict that overwrites the random backbone init. See app/
+        # core/model_loader.py for the inference path that uses this.
         from .foundation_loader import load_foundation_encoder
         encoder, feature_dim = load_foundation_encoder(foundation_name, foundation_checkpoint)
         return HierarchicalFoundationModel(

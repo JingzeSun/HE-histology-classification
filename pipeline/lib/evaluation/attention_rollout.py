@@ -42,18 +42,58 @@ import torch.nn.functional as F
 # ---------------------------------------------------------------------------
 
 def _detect_vit_kind(model) -> str:
-    """Return 'phikon' / 'torchvision_vit' / raise."""
+    """Return 'phikon' / 'torchvision_vit' / 'timm' / raise."""
     if hasattr(model, "backbone"):
         bb = model.backbone
         if hasattr(bb, "hf") and hasattr(bb.hf, "encoder"):
             return "phikon"
         if hasattr(bb, "encoder") and hasattr(bb.encoder, "layers"):
             return "torchvision_vit"
+        # timm-style ViT: UNI (raw timm) or Virchow2 (_Virchow2Wrap exposing .model).
+        # Both have .blocks ModuleList where each block has .attn.qkv (packed).
+        timm_root = _timm_root(bb)
+        if timm_root is not None:
+            return "timm"
     raise ValueError(
         f"Cannot identify ViT-style backbone for attention rollout. "
         f"Model type: {type(model).__name__}; "
         f"backbone: {type(getattr(model, 'backbone', None)).__name__}"
     )
+
+
+def _timm_root(backbone):
+    """Return the underlying timm ViT module (with iterable .blocks), or None.
+
+    timm wraps blocks in `nn.Sequential` (not ModuleList) — we accept either,
+    plus any other indexable container of transformer blocks.
+    """
+    import torch.nn as nn
+
+    def _has_iterable_blocks(m):
+        blocks = getattr(m, "blocks", None)
+        if blocks is None:
+            return False
+        if isinstance(blocks, (nn.ModuleList, nn.Sequential)):
+            return len(blocks) > 0
+        # Last-resort duck check: anything iterable containing nn.Modules.
+        try:
+            return any(isinstance(b, nn.Module) for b in blocks)
+        except TypeError:
+            return False
+
+    # Virchow2's _Virchow2Wrap exposes the timm model under `.model`.
+    if hasattr(backbone, "model") and _has_iterable_blocks(backbone.model):
+        return backbone.model
+    # UNI / raw timm ViT: backbone is the timm model directly.
+    if _has_iterable_blocks(backbone):
+        return backbone
+    return None
+
+
+def _timm_num_skip_tokens(timm_root) -> int:
+    """1 (CLS) + num_register_tokens. Virchow2 has 4 register tokens, UNI has 0."""
+    reg = getattr(timm_root, "reg_token", None)
+    return 1 + int(reg.shape[1]) if reg is not None else 1
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +215,73 @@ def _torchvision_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
     return captured
 
 
+def _timm_attentions(model, x: torch.Tensor) -> List[torch.Tensor]:
+    """For timm-style ViT (UNI / Virchow2): pre-hook each `block.attn`,
+    recompute Q · Kᵀ / √d ourselves so the result is independent of the
+    fast-path attention backend (SDPA / Flash) which doesn't expose weights.
+
+    Notes:
+    - Each block's `attn.qkv` is a *packed* Linear(d → 3d). On Virchow2 with
+      LoRA wrapping, qkv is a `LoRALinear(base=Linear, lora_A, lora_B)` whose
+      forward already includes the LoRA delta — so calling `attn.qkv(x)`
+      from the hook gives us LoRA-modulated activations.
+    - The capture is computationally redundant (the actual attention forward
+      will recompute qkv), but with `torch.no_grad()` outside this is fine
+      for inference / a few seconds of overhead per CAM.
+    """
+    bb = model.backbone
+    timm_root = _timm_root(bb)
+    if timm_root is None:
+        raise RuntimeError(
+            f"timm ViT root not found on backbone {type(bb).__name__}; "
+            f"cannot install attention-rollout hooks."
+        )
+
+    captured: List[torch.Tensor] = []
+    handles = []
+
+    def make_capture_hook(attn_module):
+        # Resolve head config — timm uses `num_heads` and `head_dim`.
+        num_heads = int(getattr(attn_module, "num_heads"))
+        head_dim = int(getattr(attn_module, "head_dim",
+                              attn_module.qkv.out_features // (3 * num_heads)))
+        scale = head_dim ** -0.5
+
+        def hook(_module, args):
+            xx = args[0]                                         # (B, N, C)
+            B, N, _C = xx.shape
+            qkv = attn_module.qkv(xx).reshape(B, N, 3, num_heads, head_dim
+                                              ).permute(2, 0, 3, 1, 4)
+            q, k, _v = qkv.unbind(0)                             # (B, h, N, head_dim)
+            attn_scores = (q @ k.transpose(-2, -1)) * scale
+            attn_probs = torch.softmax(attn_scores, dim=-1)
+            captured.append(attn_probs.detach())
+            return None
+
+        return hook
+
+    for block in timm_root.blocks:
+        if not hasattr(block, "attn") or not hasattr(block.attn, "qkv"):
+            continue
+        handles.append(block.attn.register_forward_pre_hook(
+            make_capture_hook(block.attn), with_kwargs=False,
+        ))
+
+    try:
+        with torch.no_grad():
+            _ = model(x)
+    finally:
+        for h in handles:
+            h.remove()
+
+    if not captured:
+        raise RuntimeError(
+            "timm attention pre-hooks did not fire — check `backbone.model.blocks` "
+            "(Virchow2 wrap) or `backbone.blocks` (raw timm) layout."
+        )
+    return captured
+
+
 # ---------------------------------------------------------------------------
 # Rollout math
 # ---------------------------------------------------------------------------
@@ -264,19 +371,28 @@ def attention_rollout(model, x: torch.Tensor,
     kind = _detect_vit_kind(model)
     if kind == "phikon":
         attentions = _phikon_attentions(model, x)
-    else:
+        num_skip = 1                                  # CLS only
+    elif kind == "torchvision_vit":
         attentions = _torchvision_attentions(model, x)
+        num_skip = 1
+    elif kind == "timm":
+        attentions = _timm_attentions(model, x)
+        # Virchow2 has 4 register tokens (1 + 4 = skip 5 leading tokens to
+        # get just the patch grid). UNI has 0 register tokens.
+        num_skip = _timm_num_skip_tokens(_timm_root(model.backbone))
+    else:
+        raise RuntimeError(f"Unknown ViT kind: {kind}")
 
     rollout = _compute_rollout(attentions, head_fusion=head_fusion,
                                discard_ratio=discard_ratio)
-    # CLS-to-patch row from sample 0:
-    cls_to_patch = rollout[0, 0, 1:]                # (seq-1,)
+    # Drop CLS + register-token rows from sample 0:
+    cls_to_patch = rollout[0, 0, num_skip:]
     seq_len = int(cls_to_patch.numel())
     grid_size = int(round(seq_len ** 0.5))
     if grid_size * grid_size != seq_len:
         raise RuntimeError(
-            f"Patch grid not square: seq-1={seq_len} (expected 14×14=196 for "
-            f"ViT-B/16 at 224 input)."
+            f"Patch grid not square: seq-{num_skip}={seq_len} (expected "
+            f"14×14=196 for ViT-B/16, 16×16=256 for ViT-H/14 + 4 reg)."
         )
 
     patch_grid = cls_to_patch.reshape(1, 1, grid_size, grid_size).float()

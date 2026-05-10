@@ -46,9 +46,17 @@ _HF_CACHE_DIR = SAVED_MODELS_ROOT / "_hf_cache"
 # HF repo IDs for foundation-model encoder skeletons. The trained state_dict
 # overrides these weights at load time, but the architecture skeleton has to
 # come from somewhere.
+#
+# NOTE on Virchow2: paige-ai/Virchow2 is a *gated* HF repo. The first time the
+# app needs to materialise it locally it will require an authenticated token
+# (`huggingface-cli login` / `hf auth login`) AND the user must have accepted
+# Virchow2's license at https://huggingface.co/paige-ai/Virchow2 . On the AutoDL
+# server we used `pretrained/virchow2/` which `resolve_foundation_dir` checks
+# before falling back to HF — a local mirror sidesteps the gating entirely.
 _FOUNDATION_HF_IDS = {
     "phikon": "owkin/phikon",
     "uni": "MahmoodLab/UNI",
+    "virchow2": "paige-ai/Virchow2",
 }
 
 
@@ -206,9 +214,25 @@ def load_e2e_from_ckpt(ckpt_path_str: str) -> Any:
     # `_infer_head_from_state_dict` returns "linear"/"mlp" for subtype heads.
     mlp_head = _infer_head_from_state_dict(state) == "mlp"
 
-    foundation_checkpoint = (
-        resolve_foundation_dir(foundation_name) if foundation_name else None
-    )
+    # Skip the redundant base-weights download for inference: every deployed
+    # foundation ckpt already contains the full fine-tuned backbone (the
+    # `model.state_dict()` saved at training time covers backbone + LoRA +
+    # heads, frozen-or-not). Passing `foundation_checkpoint=None` triggers
+    # the foundation_loader's skeleton path (architecture + random init);
+    # `_load_eval_weights(model, state, ...)` then overwrites every
+    # parameter with the trained values.
+    #
+    # Cumulative savings on first-time-run:
+    #     - Virchow2: ~5 GB
+    #     - UNI:      ~1 GB
+    #     - Phikon:   ~350 MB
+    if foundation_name:
+        foundation_checkpoint = None
+        print(f"[model_loader] {foundation_name} skeleton mode "
+              f"(skipping base download; trained ckpt has full backbone).",
+              flush=True)
+    else:
+        foundation_checkpoint = None
 
     from .types import SUBTYPE_COUNTS
 

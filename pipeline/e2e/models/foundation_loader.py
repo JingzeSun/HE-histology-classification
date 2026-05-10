@@ -24,8 +24,13 @@ from pathlib import Path
 # Per-Model Loaders
 # ------------------------------------------------------------
 
-def _load_uni(checkpoint_path: Path):
-    """UNI = ViT-Large/16 with init_values=1e-5, output 1024-dim CLS token."""
+def _load_uni(checkpoint_path):
+    """UNI = ViT-Large/16 with init_values=1e-5, output 1024-dim CLS token.
+
+    `checkpoint_path=None` builds the architecture skeleton with random
+    weights (use when a downstream-trained state_dict will overwrite the
+    backbone afterwards — saves the ~1 GB UNI base download).
+    """
     try:
         import timm
         import torch
@@ -41,6 +46,10 @@ def _load_uni(checkpoint_path: Path):
         num_classes=0,
         dynamic_img_size=True,
     )
+    if checkpoint_path is None:
+        print("[uni] skeleton-only build (random init; expecting "
+              "downstream state_dict to overwrite).", flush=True)
+        return encoder, 1024
     sd = torch.load(checkpoint_path, map_location="cpu")
     if isinstance(sd, dict) and "state_dict" in sd:
         sd = sd["state_dict"]
@@ -48,17 +57,49 @@ def _load_uni(checkpoint_path: Path):
     return encoder, 1024
 
 
-def _load_phikon(checkpoint_path: Path):
-    """Phikon = ViT-Base/16, 768-dim. Loadable via transformers.AutoModel."""
+def _load_phikon(checkpoint_path):
+    """Phikon = ViT-Base/16, 768-dim. Loadable via transformers.AutoModel.
+
+    `checkpoint_path`:
+        - Path to a local dir / HF repo id (e.g. "owkin/phikon"): load the
+          base SSL weights via `AutoModel.from_pretrained`. **Required for
+          training** so the backbone starts from the Phikon SSL prior.
+        - `None`: build architecture skeleton via `ViTConfig` (random init).
+          Use this when a downstream-trained ckpt will overwrite the
+          backbone afterwards (app inference path). Saves the ~350 MB
+          owkin/phikon snapshot download.
+    """
     try:
-        from transformers import AutoModel
+        from transformers import AutoModel, ViTConfig, ViTModel
     except ImportError as exc:
         raise RuntimeError(
             "Phikon requires `transformers`. Install: pip install transformers"
         ) from exc
 
-    # Phikon weights can be loaded either from a local dir or from HF hub
-    encoder_hf = AutoModel.from_pretrained(str(checkpoint_path), trust_remote_code=False)
+    if checkpoint_path is None:
+        # Phikon's HF repo (owkin/phikon) defines a standard ViT-Base/16.
+        # Building from ViTConfig produces an architecturally-identical
+        # ViTModel; the trained ckpt's `backbone.hf.*` keys overwrite all
+        # weights, so the random init is harmless.
+        config = ViTConfig(
+            hidden_size=768,
+            num_hidden_layers=12,
+            num_attention_heads=12,
+            intermediate_size=3072,
+            hidden_act="gelu",
+            image_size=224,
+            patch_size=16,
+            num_channels=3,
+            initializer_range=0.02,
+            layer_norm_eps=1e-12,
+            qkv_bias=True,
+        )
+        encoder_hf = ViTModel(config, add_pooling_layer=False)
+        print("[phikon] skeleton-only build (random init; expecting "
+              "downstream state_dict to overwrite).", flush=True)
+    else:
+        # Load Phikon SSL weights from a local dir or HF hub.
+        encoder_hf = AutoModel.from_pretrained(str(checkpoint_path), trust_remote_code=False)
 
     # Wrap to expose forward(x) -> (B, 768)
     import torch.nn as nn
@@ -76,7 +117,7 @@ def _load_phikon(checkpoint_path: Path):
     return _PhikonWrap(encoder_hf), 768
 
 
-def _load_virchow2(checkpoint_path: Path):
+def _load_virchow2(checkpoint_path):
     """Virchow2 = ViT-H/14 with SwiGLU MLP, 4 register tokens, init_values=1e-5.
 
     `forward(x) -> (B, 1280)` returns the CLS token. (The Virchow2 model card
@@ -84,9 +125,15 @@ def _load_virchow2(checkpoint_path: Path):
     downstream tasks; we keep CLS-only here so it's a drop-in replacement for
     Phikon's 768-d / UNI's 1024-d wrappers in the e2e pipeline.)
 
-    `checkpoint_path` may be either a directory containing `model.safetensors`
-    (the layout produced by `huggingface-cli download paige-ai/Virchow2 --local-dir`)
-    or a direct path to that file.
+    `checkpoint_path`:
+        - Path to a directory containing `model.safetensors` (or a direct
+          `.safetensors` / `.bin` file): load the base SSL weights. **Required
+          for training** so the backbone starts from the Virchow2 SSL prior.
+        - `None`: build architecture skeleton only (random weights). Use this
+          path when you're going to overwrite the backbone with a *fully
+          trained* downstream checkpoint (e.g. inside the app loading a
+          deployment ckpt that already contains the fine-tuned backbone).
+          Saves ~5 GB of redundant download + load time.
     """
     try:
         import timm
@@ -108,40 +155,46 @@ def _load_virchow2(checkpoint_path: Path):
         mlp_layer=SwiGLUPacked, act_layer=nn.SiLU,
     )
 
-    cp = Path(checkpoint_path)
-    if cp.is_dir():
-        for fn in ("model.safetensors", "pytorch_model.bin"):
-            if (cp / fn).exists():
-                cp = cp / fn
-                break
-    if not cp.exists():
-        raise FileNotFoundError(
-            f"Virchow2 checkpoint not found: {checkpoint_path} "
-            f"(expected a directory with model.safetensors or a direct file path)"
-        )
-
-    if cp.suffix == ".safetensors":
-        from safetensors.torch import load_file
-        sd = load_file(str(cp))
+    if checkpoint_path is None:
+        # Skeleton-only build (random init). Caller will overwrite via a
+        # downstream-trained state_dict (e.g. app inference path).
+        print("[virchow2] skeleton-only build (random init; expecting "
+              "downstream state_dict to overwrite).", flush=True)
     else:
-        sd = torch.load(str(cp), map_location="cpu")
-        if isinstance(sd, dict):
-            for key in ("state_dict", "model_state", "model"):
-                if key in sd and isinstance(sd[key], dict):
-                    sd = sd[key]
+        cp = Path(checkpoint_path)
+        if cp.is_dir():
+            for fn in ("model.safetensors", "pytorch_model.bin"):
+                if (cp / fn).exists():
+                    cp = cp / fn
                     break
+        if not cp.exists():
+            raise FileNotFoundError(
+                f"Virchow2 checkpoint not found: {checkpoint_path} "
+                f"(expected a directory with model.safetensors or a direct file path)"
+            )
 
-    missing, unexpected = encoder.load_state_dict(sd, strict=False)
-    bad_unexpected = [k for k in unexpected if not k.startswith(("head.", "fc_norm."))]
-    if bad_unexpected:
-        raise RuntimeError(
-            f"Virchow2 unexpected keys: {bad_unexpected[:8]}"
-            f"{' ...' if len(bad_unexpected) > 8 else ''}"
+        if cp.suffix == ".safetensors":
+            from safetensors.torch import load_file
+            sd = load_file(str(cp))
+        else:
+            sd = torch.load(str(cp), map_location="cpu")
+            if isinstance(sd, dict):
+                for key in ("state_dict", "model_state", "model"):
+                    if key in sd and isinstance(sd[key], dict):
+                        sd = sd[key]
+                        break
+
+        missing, unexpected = encoder.load_state_dict(sd, strict=False)
+        bad_unexpected = [k for k in unexpected if not k.startswith(("head.", "fc_norm."))]
+        if bad_unexpected:
+            raise RuntimeError(
+                f"Virchow2 unexpected keys: {bad_unexpected[:8]}"
+                f"{' ...' if len(bad_unexpected) > 8 else ''}"
+            )
+        print(
+            f"[virchow2] loaded {cp.name}: missing={len(missing)} unexpected={len(unexpected)}",
+            flush=True,
         )
-    print(
-        f"[virchow2] loaded {cp.name}: missing={len(missing)} unexpected={len(unexpected)}",
-        flush=True,
-    )
 
     class _Virchow2Wrap(nn.Module):
         """Wrap Virchow2 to expose `(B, 3, H, W) -> (B, 1280)` plus `.blocks`
@@ -184,11 +237,18 @@ FOUNDATION_LOADERS = {
 }
 
 
-def load_foundation_encoder(name: str, checkpoint_path: Path):
-    """Returns (encoder, feature_dim) for the named foundation model."""
+def load_foundation_encoder(name: str, checkpoint_path):
+    """Returns (encoder, feature_dim) for the named foundation model.
+
+    `checkpoint_path` may be None to trigger the skeleton-only path
+    (random init; caller is expected to overwrite via a downstream
+    state_dict). See `_load_virchow2` etc. for per-model behaviour.
+    """
     name = name.lower()
     if name not in FOUNDATION_LOADERS:
         raise ValueError(
             f"Unknown foundation model '{name}'. Supported: {sorted(FOUNDATION_LOADERS.keys())}"
         )
+    if checkpoint_path is None:
+        return FOUNDATION_LOADERS[name](None)
     return FOUNDATION_LOADERS[name](Path(checkpoint_path))

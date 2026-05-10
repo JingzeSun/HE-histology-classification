@@ -8,7 +8,7 @@ import numpy as np
 
 
 PipelineKind = Literal["e2e", "stagewise", "flat"]
-BackboneKind = Literal["resnet", "vit", "mobilenet", "phikon", "uni"]
+BackboneKind = Literal["resnet", "vit", "mobilenet", "phikon", "uni", "virchow2"]
 
 
 # Class names. Keep in sync with pipeline/lib/config.py — 13-class schema

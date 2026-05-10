@@ -42,11 +42,18 @@ def select_target_layer(model, model_name: str):
         # - UNI (timm vit_large_patch16_224):
         #     backbone.patch_embed.proj
         #     Conv2d(3, 1024, kernel=16, stride=16) → output (B, 1024, 14, 14)
-        # Both produce (B, C, h, w) tensors that Score-CAM can hook the same way it
-        # hooks ViT's `conv_proj`.
+        # - Virchow2 (timm vit_huge_patch14_224 wrapped via _Virchow2Wrap.model):
+        #     backbone.model.patch_embed.proj
+        #     Conv2d(3, 1280, kernel=14, stride=14) → output (B, 1280, 16, 16)
+        # All three produce (B, C, h, w) tensors that Score-CAM can hook the same way
+        # it hooks ViT's `conv_proj`.
         backbone = model.backbone
         if hasattr(backbone, "hf") and hasattr(backbone.hf, "embeddings"):
             return backbone.hf.embeddings.patch_embeddings.projection  # Phikon
+        # Check Virchow2 wrap BEFORE plain timm — Virchow2 has both `.model` and
+        # would also satisfy the second branch via property `.blocks` if added.
+        if hasattr(backbone, "model") and hasattr(backbone.model, "patch_embed"):
+            return backbone.model.patch_embed.proj  # Virchow2 (_Virchow2Wrap)
         if hasattr(backbone, "patch_embed") and hasattr(backbone.patch_embed, "proj"):
             return backbone.patch_embed.proj  # UNI / timm-style ViT
         raise ValueError(

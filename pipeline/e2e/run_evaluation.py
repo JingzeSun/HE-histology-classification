@@ -296,6 +296,13 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
         "spatial_late_head.",         # Step 5 — spatial-only late-fusion head
         "lineage_adapters.",          # Step 9 — per-lineage residual adapter MLP
     )
+    # Unexpected keys that are safe to drop. The Phikon skeleton path builds
+    # ViTModel with add_pooling_layer=False, but older ckpts trained via
+    # AutoModel.from_pretrained have pooler weights — unused at inference
+    # (forward reads last_hidden_state[:, 0]).
+    BACKWARD_COMPAT_IGNORABLE_UNEXPECTED_PREFIXES = (
+        "backbone.hf.pooler.",
+    )
 
     try:
         model.load_state_dict(state_dict, strict=True)
@@ -307,22 +314,34 @@ def _load_eval_weights(model, state_dict, weights_path: Path):
     # Any unexpected missing/extra key still raises.
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     bad_missing = [k for k in missing if not k.startswith(BACKWARD_COMPAT_OPTIONAL_PREFIXES)]
-    if bad_missing or unexpected:
+    bad_unexpected = [
+        k for k in unexpected
+        if not k.startswith(BACKWARD_COMPAT_IGNORABLE_UNEXPECTED_PREFIXES)
+    ]
+    if bad_missing or bad_unexpected:
         msg = (
             f"Failed to load weights from {weights_path}.\n"
-            f"  unexpected keys: {unexpected}\n"
+            f"  unexpected keys: {bad_unexpected}\n"
             f"  unexpected-missing keys: {bad_missing}\n"
             "If model head differs, set --head mlp/linear to match training. "
             "If this checkpoint was trained with an older model implementation, retrain or export a compatible state_dict."
         )
         raise RuntimeError(msg)
-    # Only optional architecture additions are missing — accept with a warning.
-    print(
-        f"NOTE: checkpoint does not contain optional newer architecture parts {missing}. "
-        f"They were initialised randomly; aux fusion / spatial features will be no-ops "
-        f"or untrained. This is normal when re-evaluating older checkpoints.",
-        flush=True,
-    )
+    # Only optional architecture additions are missing / safely-ignorable extras present —
+    # accept with a warning.
+    if missing:
+        print(
+            f"NOTE: checkpoint does not contain optional newer architecture parts {missing}. "
+            f"They were initialised randomly; aux fusion / spatial features will be no-ops "
+            f"or untrained. This is normal when re-evaluating older checkpoints.",
+            flush=True,
+        )
+    if unexpected:
+        print(
+            f"NOTE: dropping unused checkpoint keys {unexpected} "
+            f"(harmless — these layers are not part of the inference forward pass).",
+            flush=True,
+        )
 
 
 # ------------------------------------------------------------
