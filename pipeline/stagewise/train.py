@@ -81,12 +81,18 @@ from sklearn.metrics import (  # noqa: E402
     recall_score,
 )
 from torch.utils.data import DataLoader, Dataset  # noqa: E402
-from torchvision import transforms  # noqa: E402
 
 from pipeline.lib import config as cfg  # noqa: E402
 from pipeline.lib.data_utils import extract_cell_id  # noqa: E402
+from pipeline.lib.input_transforms import (  # noqa: E402
+    AUGMENTATION_MODES,
+    IMG_SIZE,
+    INPUT_MODES,
+    build_image_transform,
+)
 from pipeline.lib.spatial_features import (  # noqa: E402
-    SPATIAL_FEATURE_DIM, build_spatial_feature_lookup,
+    build_combined_feature_lookup,
+    build_spatial_feature_lookup,
 )
 from pipeline.stagewise.model import create_stagewise_model  # noqa: E402
 
@@ -95,7 +101,6 @@ from pipeline.stagewise.model import create_stagewise_model  # noqa: E402
 # Hyperparameters (Jianhao's final ResNet18 recipe)
 # =====================================================================
 
-IMG_SIZE = 224
 BATCH_SIZE = 128
 BACKBONE_LR = 1e-4
 HEAD_LR = 1e-3
@@ -108,10 +113,6 @@ DEFERRED_START = 5
 DEFERRED_RAMP_EPOCHS = 3
 DEFAULT_BACKBONE = "resnet"
 DEFAULT_TASKS = ["l1_lineage", "l2_immune", "l2_stromal", "l2_tumour"]
-
-IMAGENET_MEAN = [0.485, 0.456, 0.406]
-IMAGENET_STD = [0.229, 0.224, 0.225]
-
 
 # =====================================================================
 # Task registry — what each of the 4 stagewise heads sees
@@ -163,25 +164,18 @@ TASK_SPECS: Dict[str, dict] = {
 class StagewiseImageDataset(Dataset):
     def __init__(self, df: pd.DataFrame, label_col: str, train: bool,
                  spatial_lookup: Optional[Dict[int, np.ndarray]] = None,
-                 spatial_dim: int = 0):
+                 spatial_dim: int = 0,
+                 augmentation: str = "flip_only",
+                 input_mode: str = "full"):
         self.df = df.reset_index(drop=True)
         self.label_col = label_col
         self.spatial_lookup = spatial_lookup
         self.spatial_dim = int(spatial_dim) if spatial_lookup is not None else 0
-        if train:
-            self.transform = transforms.Compose([
-                transforms.Resize((IMG_SIZE, IMG_SIZE)),
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.RandomVerticalFlip(p=0.5),
-                transforms.ToTensor(),
-                transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-            ])
-        else:
-            self.transform = transforms.Compose([
-                transforms.Resize((IMG_SIZE, IMG_SIZE)),
-                transforms.ToTensor(),
-                transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-            ])
+        self.transform = build_image_transform(
+            train=train,
+            augmentation=augmentation,
+            input_mode=input_mode,
+        )
 
     def __len__(self):
         return len(self.df)
@@ -277,6 +271,32 @@ def _compute_class_weights(df: pd.DataFrame, label_col: str, num_classes: int,
     weights = np.asarray(weights, dtype=np.float32)
     weights = weights / max(float(weights.mean()), 1e-12)
     return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
+def _parse_class_weight_multipliers(raw: str) -> Dict[str, float]:
+    """Parse class-specific multipliers, e.g. A=2.0,B=1.5."""
+    out: Dict[str, float] = {}
+    if not raw:
+        return out
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(
+                "--l2-class-weight-multipliers expects ClassName=value pairs, "
+                f"got {item!r}"
+            )
+        name, value = item.split("=", 1)
+        name = name.strip()
+        try:
+            multiplier = float(value)
+        except ValueError as exc:
+            raise ValueError(f"Invalid multiplier for {name!r}: {value!r}") from exc
+        if multiplier <= 0:
+            raise ValueError(f"Multiplier for {name!r} must be > 0, got {multiplier}")
+        out[name] = multiplier
+    return out
 
 
 def _scheduled_weights(target_weights, epoch: int, start: int, ramp_epochs: int):
@@ -490,13 +510,18 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
     print(f"  Train: {len(df_train)} | Val: {len(df_val)} | Test: {len(df_test)}", flush=True)
 
     # --- Build datasets / loaders ---
-    spatial_dim = SPATIAL_FEATURE_DIM if (spatial_lookup is not None) else 0
+    spatial_dim = (len(next(iter(spatial_lookup.values())))
+                   if spatial_lookup is not None and len(spatial_lookup) > 0 else 0)
     train_ds = StagewiseImageDataset(df_train, spec["label_col"], train=True,
-                                      spatial_lookup=spatial_lookup, spatial_dim=spatial_dim)
+                                      spatial_lookup=spatial_lookup, spatial_dim=spatial_dim,
+                                      augmentation=args.augmentation,
+                                      input_mode=args.input_mode)
     val_ds = StagewiseImageDataset(df_val, spec["label_col"], train=False,
-                                    spatial_lookup=spatial_lookup, spatial_dim=spatial_dim)
+                                    spatial_lookup=spatial_lookup, spatial_dim=spatial_dim,
+                                    input_mode=args.input_mode)
     test_ds = StagewiseImageDataset(df_test, spec["label_col"], train=False,
-                                     spatial_lookup=spatial_lookup, spatial_dim=spatial_dim)
+                                     spatial_lookup=spatial_lookup, spatial_dim=spatial_dim,
+                                     input_mode=args.input_mode)
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
                               num_workers=num_workers, pin_memory=device.type == "cuda")
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
@@ -567,9 +592,23 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
 
     target_weights = _compute_class_weights(
         df_train, spec["label_col"], num_classes, weight_scheme, device)
+    applied_multipliers: Dict[str, float] = {}
+    if task_name.startswith("l2_") and args.l2_class_weight_multipliers:
+        multipliers = _parse_class_weight_multipliers(args.l2_class_weight_multipliers)
+        if multipliers:
+            if target_weights is None:
+                target_weights = torch.ones(num_classes, dtype=torch.float32, device=device)
+            target_weights = target_weights.clone()
+            for i, class_name in enumerate(class_names):
+                if class_name in multipliers:
+                    target_weights[i] *= multipliers[class_name]
+                    applied_multipliers[class_name] = multipliers[class_name]
+            target_weights = target_weights / torch.clamp(target_weights.mean(), min=1e-12)
     if target_weights is not None:
         print(f"  {weight_scheme} weights: {target_weights.cpu().numpy().round(3).tolist()}",
               flush=True)
+    if applied_multipliers:
+        print(f"  class weight multipliers: {applied_multipliers}", flush=True)
 
     # --- Output directory ---
     task_dir = output_dir / task_name
@@ -596,9 +635,12 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
         "deferred_start": args.deferred_start,
         "deferred_ramp_epochs": args.deferred_ramp_epochs,
         "grad_clip": grad_clip,
-        "augmentation": "flip_only",
+        "augmentation": args.augmentation,
+        "input_mode": args.input_mode,
+        "feature_set": args.feature_set,
         "ema_decay": args.ema_decay if ema is not None else 0.0,
         "aux_imm_str_weight": float(args.aux_imm_str_weight) if use_aux_imm_str else 0.0,
+        "l2_class_weight_multipliers": applied_multipliers,
         "spatial_dim": int(spatial_dim),
         "lora_blocks": int(args.lora_blocks) if args.backbone == "phikon" else 0,
         "lora_rank": int(args.lora_rank) if args.backbone == "phikon" else 0,
@@ -698,6 +740,8 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             "class_names": class_names,
             "backbone": args.backbone,
             "spatial_dim": spatial_dim,
+            "input_mode": args.input_mode,
+            "feature_set": args.feature_set,
             "aux_imm_str_weight": float(args.aux_imm_str_weight) if use_aux_imm_str else 0.0,
             "lora_blocks": int(args.lora_blocks) if args.backbone == "phikon" else 0,
             "lora_rank": int(args.lora_rank) if args.backbone == "phikon" else 0,
@@ -708,6 +752,7 @@ def train_task(task_name: str, df_all_train: pd.DataFrame, df_all_val: pd.DataFr
             "selection": selection,
             "weight_scheme": weight_scheme,
             "weight_schedule": weight_schedule,
+            "l2_class_weight_multipliers": applied_multipliers,
             "history": history,
         }
         torch.save(payload, task_dir / "last_checkpoint.pt")
@@ -840,6 +885,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
     p.add_argument("--grad-clip-norm", type=float, default=GRAD_CLIP_NORM)
     p.add_argument("--immune-grad-clip-norm", type=float, default=IMMUNE_GRAD_CLIP_NORM)
+    p.add_argument("--augmentation",
+                   choices=list(AUGMENTATION_MODES),
+                   default="flip_only",
+                   help="Train-time augmentation preset. Light jitter keeps flips "
+                        "and adds very mild ColorJitter; no rotation or grayscale.")
+    p.add_argument("--input-mode", choices=list(INPUT_MODES), default="full",
+                   help="Image view used by the trained head. 'full' preserves the "
+                        "current crop. center_crop_* and center_mask_* are target-aware "
+                        "L1 experiments that reduce neighbour/background context.")
     p.add_argument("--l1-weight-scheme", choices=["none", "sqrt_inverse", "inverse"],
                    default="sqrt_inverse")
     p.add_argument("--l2-weight-scheme", choices=["none", "sqrt_inverse", "inverse"],
@@ -856,6 +910,11 @@ def parse_args() -> argparse.Namespace:
                    default="static")
     p.add_argument("--other-l2-weight-schedule", choices=["static", "deferred"],
                    default="deferred")
+    p.add_argument("--l2-class-weight-multipliers", type=str, default="",
+                   help="Optional comma-separated class-specific L2 loss multipliers, "
+                        "e.g. Prolif_Invasive_Tumor=2.0,Macrophages_2=2.0,"
+                        "Perivascular-Like=2.0. Applied after the base L2 "
+                        "weight scheme and renormalised to mean 1.")
     p.add_argument("--deferred-start", type=int, default=DEFERRED_START)
     p.add_argument("--deferred-ramp-epochs", type=int, default=DEFERRED_RAMP_EPOCHS)
     p.add_argument("--ema-decay", type=float, default=0.0,
@@ -866,6 +925,12 @@ def parse_args() -> argparse.Namespace:
                    help="Concat 5-dim cell-neighbourhood features into the L1/L2 "
                         "classifier head (resnet backbone only). Lookup is built "
                         "once from --cbr-path and shared across all tasks.")
+    p.add_argument("--feature-set", choices=["none", "spatial", "spatial_shape"],
+                   default="none",
+                   help="Metadata feature branch. 'spatial' = 5-dim neighbourhood "
+                        "features. 'spatial_shape' = spatial + 7-dim cell morphology "
+                        "features from cbr.csv. --use-spatial-features maps to "
+                        "'spatial' for backward compatibility.")
     p.add_argument("--cbr-path", type=str, default="Data/metadata_code/cbr.csv",
                    help="Path to cbr.csv (cell boundary vertices), used to "
                         "compute the 5-dim spatial features.")
@@ -947,16 +1012,23 @@ def main():
     df_test = _attach_flat_13_label(df_test)
     print(f"Loaded train={len(df_train)} val={len(df_val)} from {splits_dir}", flush=True)
 
-    # Build the spatial feature lookup once and share it across all 4 tasks.
+    if args.use_spatial_features and args.feature_set == "none":
+        args.feature_set = "spatial"
+
+    # Build the metadata feature lookup once and share it across all requested tasks.
     spatial_lookup: Optional[Dict[int, np.ndarray]] = None
-    if args.use_spatial_features:
+    if args.feature_set != "none":
         if args.backbone != "resnet":
-            print(f"WARNING: --use-spatial-features only wired for resnet backbone; "
+            print(f"WARNING: metadata features are only wired for resnet backbone; "
                   f"backbone={args.backbone!r} will ignore the spatial branch.",
                   flush=True)
-        spatial_lookup = build_spatial_feature_lookup(Path(args.cbr_path))
+        if args.feature_set == "spatial_shape":
+            spatial_lookup = build_combined_feature_lookup(Path(args.cbr_path))
+        else:
+            spatial_lookup = build_spatial_feature_lookup(Path(args.cbr_path))
+        feature_dim = len(next(iter(spatial_lookup.values()))) if spatial_lookup else 0
         print(f"  Spatial lookup ready: {len(spatial_lookup)} cells × "
-              f"{SPATIAL_FEATURE_DIM} features.", flush=True)
+              f"{feature_dim} features ({args.feature_set}).", flush=True)
 
     summary = []
     for task in tasks:

@@ -41,6 +41,7 @@ from sklearn.neighbors import NearestNeighbors
 
 SPATIAL_FEATURE_DIM = 5
 SHAPE_FEATURE_DIM = 7
+COMBINED_FEATURE_DIM = SPATIAL_FEATURE_DIM + SHAPE_FEATURE_DIM
 
 
 # ------------------------------------------------------------
@@ -243,4 +244,30 @@ def build_shape_feature_lookup(cbr_path: Path):
     print(f"  Computed shape features for {n} cells. "
           f"Feature stats: mean≈{feats.mean(axis=0).round(2)} "
           f"std≈{feats.std(axis=0).round(2)}", flush=True)
+    return lookup
+
+
+def build_combined_feature_lookup(cbr_path: Path, k: int = 10, radius: float = 100.0):
+    """Concatenate 5-dim neighbourhood and 7-dim morphology features.
+
+    Returns: dict mapping cell_id → np.ndarray shape (12,). The first 5
+    dimensions are exactly `build_spatial_feature_lookup`; the last 7 are
+    exactly `build_shape_feature_lookup`. This ordering lets evaluation reuse
+    the same lookup for mixed checkpoints, e.g. a new 12-dim L1 head with older
+    5-dim L2 heads.
+    """
+    spatial = build_spatial_feature_lookup(cbr_path, k=k, radius=radius)
+    shape = build_shape_feature_lookup(cbr_path)
+    all_ids = sorted(set(spatial) | set(shape))
+    zero_spatial = zero_features()
+    zero_shape = zero_shape_features()
+    lookup = {
+        int(cid): np.concatenate([
+            spatial.get(cid, zero_spatial),
+            shape.get(cid, zero_shape),
+        ]).astype(np.float32)
+        for cid in all_ids
+    }
+    print(f"  Combined feature lookup ready: {len(lookup)} cells × "
+          f"{COMBINED_FEATURE_DIM} features.", flush=True)
     return lookup

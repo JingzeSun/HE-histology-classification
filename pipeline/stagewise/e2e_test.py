@@ -67,7 +67,6 @@ from sklearn.metrics import (  # noqa: E402
     f1_score, recall_score, accuracy_score,
 )
 from torch.utils.data import DataLoader, Dataset  # noqa: E402
-from torchvision import transforms  # noqa: E402
 
 from pipeline.lib import config as cfg  # noqa: E402
 from pipeline.lib.evaluation.metrics import (  # noqa: E402
@@ -83,15 +82,17 @@ from pipeline.lib.evaluation.visualization import (  # noqa: E402
     plot_reliability_diagram,
 )
 from pipeline.lib.data_utils import extract_cell_id  # noqa: E402
+from pipeline.lib.input_transforms import (  # noqa: E402
+    IMG_SIZE,
+    INPUT_MODES,
+    build_image_transform,
+)
 from pipeline.lib.spatial_features import (  # noqa: E402
-    SPATIAL_FEATURE_DIM, build_spatial_feature_lookup,
+    build_combined_feature_lookup,
+    build_spatial_feature_lookup,
 )
 from pipeline.stagewise.model import create_stagewise_model  # noqa: E402
 
-
-IMG_SIZE = 224
-IMAGENET_MEAN = [0.485, 0.456, 0.406]
-IMAGENET_STD = [0.229, 0.224, 0.225]
 
 # Order of the 4 stagewise tasks. Maps L1 prediction index → L2 model.
 LINEAGE_ORDER = sorted(cfg.LINEAGES)         # ['Immune', 'Stromal', 'Tumour']
@@ -116,15 +117,17 @@ DEFAULT_BIAS_STEP = 0.02
 class EvalDataset(Dataset):
     def __init__(self, df: pd.DataFrame,
                  spatial_lookup: Optional[Dict[int, np.ndarray]] = None,
-                 spatial_dim: int = 0):
+                 spatial_dim: int = 0,
+                 input_modes: Optional[List[str]] = None):
         self.df = df.reset_index(drop=True)
         self.spatial_lookup = spatial_lookup
         self.spatial_dim = int(spatial_dim) if spatial_lookup is not None else 0
-        self.transform = transforms.Compose([
-            transforms.Resize((IMG_SIZE, IMG_SIZE)),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        ])
+        modes = input_modes or ["full"]
+        self.input_modes = list(dict.fromkeys(modes))
+        self.transforms = {
+            mode: build_image_transform(train=False, input_mode=mode)
+            for mode in self.input_modes
+        }
 
     def __len__(self):
         return len(self.df)
@@ -134,16 +137,16 @@ class EvalDataset(Dataset):
         path = Path(row["filepath"])
         with Image.open(path) as pil:
             image = pil.convert("RGB")
-        image_t = self.transform(image)
+        images = {mode: transform(image) for mode, transform in self.transforms.items()}
         if self.spatial_lookup is None:
-            return image_t
+            return images
         cell_id = extract_cell_id(path)
         vec = self.spatial_lookup.get(cell_id) if cell_id is not None else None
         if vec is None:
             spatial = np.zeros(self.spatial_dim, dtype=np.float32)
         else:
             spatial = np.asarray(vec, dtype=np.float32)
-        return image_t, torch.from_numpy(spatial)
+        return images, torch.from_numpy(spatial)
 
 
 # =====================================================================
@@ -236,12 +239,16 @@ def _load_stagewise_model(checkpoint_path: Path, device: torch.device,
         task = payload.get("task", task_hint)
         backbone = payload.get("backbone", _infer_backbone_from_state_dict(state_dict))
         spatial_dim = int(payload.get("spatial_dim", _infer_spatial_dim_from_state_dict(state_dict)))
+        input_mode = payload.get("input_mode", "full")
+        feature_set = payload.get("feature_set", "spatial" if spatial_dim > 0 else "none")
     else:
         state_dict = payload
         task = task_hint
         class_names = _fallback_raw_class_names(checkpoint_path, task_hint, splits_dir)
         backbone = _infer_backbone_from_state_dict(state_dict)
         spatial_dim = _infer_spatial_dim_from_state_dict(state_dict)
+        input_mode = "full"
+        feature_set = "spatial" if spatial_dim > 0 else "none"
 
     has_aux = _has_aux_imm_str_head(state_dict)
     num_classes = len(class_names)
@@ -270,7 +277,7 @@ def _load_stagewise_model(checkpoint_path: Path, device: torch.device,
     model = create_stagewise_model(**build_kwargs).to(device)
     model.load_state_dict(state_dict)
     model.eval()
-    return model, class_names, task, backbone, spatial_dim, has_aux
+    return model, class_names, task, backbone, spatial_dim, has_aux, input_mode, feature_set
 
 
 def _load_all_stagewise(model_dir: Path, device: torch.device,
@@ -278,23 +285,55 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
     """Load L1 + 3 L2 models from saved_models/stagewise/{task}/best_checkpoint.pt.
 
     Returns:
-      l1_model, l1_class_names         (L1 lineage classes, ordered alphabetically: Immune/Stromal/Tumour)
+      l1_models, l1_class_names        (L1 lineage classes, ordered alphabetically: Immune/Stromal/Tumour)
       l2_models: dict lineage → model
       l2_class_names: dict lineage → list of subtype names
     """
-    l1_path = Path(args.l1_checkpoint) if args.l1_checkpoint else (
-        model_dir / "l1_lineage" / "best_checkpoint.pt")
-    if not l1_path.exists():
-        raise FileNotFoundError(f"L1 checkpoint not found: {l1_path}")
-    (l1_model, l1_names, _, l1_backbone, l1_spatial_dim,
-     l1_has_aux) = _load_stagewise_model(l1_path, device, "l1_lineage", splits_dir)
-    if l1_names != LINEAGE_ORDER:
-        print(f"WARNING: L1 class order {l1_names} != expected {LINEAGE_ORDER}",
-              file=sys.stderr)
+    if args.l1_checkpoints:
+        l1_paths = [Path(p) for p in args.l1_checkpoints]
+    elif args.l1_checkpoint:
+        l1_paths = [Path(args.l1_checkpoint)]
+    else:
+        l1_paths = [model_dir / "l1_lineage" / "best_checkpoint.pt"]
+
+    l1_models = []
+    l1_names_ref = None
+    l1_backbones = []
+    l1_spatial_dims: List[int] = []
+    l1_has_aux_flags: List[bool] = []
+    l1_input_modes: List[str] = []
+    l1_feature_sets: List[str] = []
+    for l1_path in l1_paths:
+        if not l1_path.exists():
+            raise FileNotFoundError(f"L1 checkpoint not found: {l1_path}")
+        (l1_model, l1_names, _, l1_backbone, l1_spatial_dim,
+         l1_has_aux, l1_input_mode, l1_feature_set) = _load_stagewise_model(
+            l1_path, device, "l1_lineage", splits_dir)
+        if args.l1_input_mode:
+            l1_input_mode = args.l1_input_mode
+        if l1_names != LINEAGE_ORDER:
+            print(f"WARNING: L1 class order {l1_names} != expected {LINEAGE_ORDER}",
+                  file=sys.stderr)
+        if l1_names_ref is None:
+            l1_names_ref = l1_names
+        elif l1_names != l1_names_ref:
+            raise ValueError(
+                f"L1 ensemble checkpoints use different class orders: "
+                f"{l1_names_ref} vs {l1_names} ({l1_path})"
+            )
+        l1_models.append(l1_model)
+        l1_backbones.append(l1_backbone)
+        l1_spatial_dims.append(l1_spatial_dim)
+        l1_has_aux_flags.append(l1_has_aux)
+        l1_input_modes.append(l1_input_mode)
+        l1_feature_sets.append(l1_feature_set)
+    l1_names = l1_names_ref or LINEAGE_ORDER
 
     l2_models, l2_names = {}, {}
     l2_backbones = {}
     l2_spatial_dims: Dict[str, int] = {}
+    l2_input_modes: Dict[str, str] = {}
+    l2_feature_sets: Dict[str, str] = {}
     overrides = {
         "Immune": args.l2_immune_checkpoint,
         "Stromal": args.l2_stromal_checkpoint,
@@ -306,36 +345,52 @@ def _load_all_stagewise(model_dir: Path, device: torch.device,
             model_dir / task / "best_checkpoint.pt")
         if not ckpt.exists():
             raise FileNotFoundError(f"L2 checkpoint missing: {ckpt}")
-        m, names, _, backbone, sp_dim, _l2_has_aux = _load_stagewise_model(
+        m, names, _, backbone, sp_dim, _l2_has_aux, input_mode, feature_set = _load_stagewise_model(
             ckpt, device, task, splits_dir)
+        if args.l2_input_mode:
+            input_mode = args.l2_input_mode
         l2_models[lineage] = m
         l2_names[lineage] = names
         l2_backbones[lineage] = backbone
         l2_spatial_dims[lineage] = sp_dim
+        l2_input_modes[lineage] = input_mode
+        l2_feature_sets[lineage] = feature_set
     checkpoint_info = {
-        "l1": str(l1_path),
-        "l1_backbone": l1_backbone,
-        "l1_spatial_dim": l1_spatial_dim,
-        "l1_has_aux_imm_str": l1_has_aux,
+        "l1": str(l1_paths[0]),
+        "l1_checkpoints": [str(p) for p in l1_paths],
+        "l1_backbone": l1_backbones[0] if len(set(l1_backbones)) == 1 else l1_backbones,
+        "l1_spatial_dim": l1_spatial_dims[0] if len(set(l1_spatial_dims)) == 1 else l1_spatial_dims,
+        "l1_input_mode": l1_input_modes[0] if len(set(l1_input_modes)) == 1 else l1_input_modes,
+        "l1_feature_set": l1_feature_sets[0] if len(set(l1_feature_sets)) == 1 else l1_feature_sets,
+        "l1_has_aux_imm_str": l1_has_aux_flags[0] if len(l1_has_aux_flags) == 1 else l1_has_aux_flags,
         **{lineage: str(Path(overrides[lineage]) if overrides.get(lineage)
                         else model_dir / L2_TASK_BY_LINEAGE[lineage] / "best_checkpoint.pt")
            for lineage in cfg.LINEAGES},
         "l2_backbones": l2_backbones,
         "l2_spatial_dims": l2_spatial_dims,
+        "l2_input_modes": l2_input_modes,
+        "l2_feature_sets": l2_feature_sets,
     }
-    spatial_dims = {"l1": l1_spatial_dim, **l2_spatial_dims}
-    return (l1_model, l1_names, l2_models, l2_names,
-            checkpoint_info, spatial_dims, l1_has_aux)
+    spatial_dims = {f"l1_{i}": d for i, d in enumerate(l1_spatial_dims)}
+    spatial_dims.update(l2_spatial_dims)
+    l1_can_collect_aux = len(l1_models) == 1 and bool(l1_has_aux_flags[0])
+    return (l1_models, l1_names, l2_models, l2_names,
+            checkpoint_info, spatial_dims, l1_can_collect_aux,
+            l1_spatial_dims, l2_spatial_dims, l1_input_modes, l2_input_modes)
 
 
 # =====================================================================
 # Inference
 # =====================================================================
 
-def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device,
+def _run_inference(loader, l1_models, l1_class_names, l2_models, l2_names, device,
                     l1_bias: Optional[np.ndarray] = None,
                     tta: str = "none",
-                    collect_l1_aux: bool = False):
+                    collect_l1_aux: bool = False,
+                    l1_spatial_dims: Optional[List[int]] = None,
+                    l2_spatial_dims: Optional[Dict[str, int]] = None,
+                    l1_input_modes: Optional[List[str]] = None,
+                    l2_input_modes: Optional[Dict[str, str]] = None):
     """Returns:
       lineage_logits: (n, 3)   — L1 logits PERMUTED to cfg.LINEAGES order
                                  (col i = logit for cfg.LINEAGES[i]). Optionally
@@ -366,6 +421,10 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
 
     all_l1_logits = []
     all_l1_aux_logits = [] if collect_l1_aux else None
+    l1_spatial_dims = l1_spatial_dims or [0] * len(l1_models)
+    l2_spatial_dims = l2_spatial_dims or {lineage: 0 for lineage in cfg.LINEAGES}
+    l1_input_modes = l1_input_modes or ["full"] * len(l1_models)
+    l2_input_modes = l2_input_modes or {lineage: "full" for lineage in cfg.LINEAGES}
     n_total = len(loader.dataset)
     n_l2 = {lineage: len(cfg.SUBTYPE_MAP[lineage]) for lineage in cfg.LINEAGES}
     l2_logits_buf = {lineage: np.zeros((n_total, n_l2[lineage]), dtype=np.float32)
@@ -374,6 +433,18 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
     sample_offset = 0
     t0 = time.time()
     n_batches = len(loader)
+
+    def _select_spatial(spatial: Optional[torch.Tensor], required_dim: int) -> Optional[torch.Tensor]:
+        required_dim = int(required_dim or 0)
+        if required_dim <= 0:
+            return None
+        if spatial is None:
+            raise ValueError(f"Model expects spatial_dim={required_dim}, but dataset has no metadata features.")
+        if spatial.size(1) < required_dim:
+            raise ValueError(
+                f"Dataset metadata dim={spatial.size(1)} is smaller than model spatial_dim={required_dim}."
+            )
+        return spatial[:, :required_dim]
 
     def _forward_avg(model, x: torch.Tensor, spatial: Optional[torch.Tensor]) -> np.ndarray:
         """Forward with optional hflip TTA. Average logits, not probabilities,
@@ -395,6 +466,9 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
         kwargs = {"return_aux": True}
         if spatial is not None:
             kwargs["spatial"] = spatial
+        if len(l1_models) != 1:
+            raise ValueError("Aux fusion is only supported for a single L1 model.")
+        l1_model = l1_models[0]
         m, a = l1_model(x, **kwargs)
         if tta == "hflip":
             m2, a2 = l1_model(torch.flip(x, dims=[-1]), **kwargs)
@@ -402,28 +476,49 @@ def _run_inference(loader, l1_model, l1_class_names, l2_models, l2_names, device
             a = 0.5 * (a + a2)
         return m.cpu().numpy(), a.cpu().numpy()
 
+    def _forward_l1_ensemble(images_by_mode: Dict[str, torch.Tensor],
+                             spatial: Optional[torch.Tensor]) -> np.ndarray:
+        logits_sum = None
+        for model, sp_dim, input_mode in zip(l1_models, l1_spatial_dims, l1_input_modes):
+            logits = _forward_avg(
+                model,
+                images_by_mode[input_mode],
+                _select_spatial(spatial, sp_dim),
+            )
+            logits_sum = logits if logits_sum is None else logits_sum + logits
+        return logits_sum / max(len(l1_models), 1)
+
     with torch.no_grad():
         for bidx, batch in enumerate(loader, 1):
             if isinstance(batch, (list, tuple)) and len(batch) == 2:
-                images, spatial = batch
+                images_by_mode, spatial = batch
                 spatial = spatial.to(device)
             else:
-                images = batch
+                images_by_mode = batch
                 spatial = None
-            images = images.to(device)
-            B = images.size(0)
+            if torch.is_tensor(images_by_mode):
+                images_by_mode = {"full": images_by_mode}
+            images_by_mode = {mode: image.to(device) for mode, image in images_by_mode.items()}
+            B = next(iter(images_by_mode.values())).size(0)
             # L1 — permute alphabetical model output columns to cfg.LINEAGES order.
             if collect_l1_aux:
-                l1_logits_alpha, l1_aux_alpha = _forward_l1_with_aux(images, spatial)
+                l1_logits_alpha, l1_aux_alpha = _forward_l1_with_aux(
+                    images_by_mode[l1_input_modes[0]],
+                    _select_spatial(spatial, l1_spatial_dims[0]),
+                )
                 # Aux output is already in alphabetical [Imm, Str] order — same
                 # convention as the L1 main head's [Imm, Str, Tum]. No remap needed.
                 all_l1_aux_logits.append(l1_aux_alpha)                       # (B, 2)
             else:
-                l1_logits_alpha = _forward_avg(l1_model, images, spatial)    # (B, 3) alphabetical
+                l1_logits_alpha = _forward_l1_ensemble(images_by_mode, spatial)  # (B, 3) alphabetical
             all_l1_logits.append(l1_logits_alpha[:, l1_perm])                # (B, 3) cfg-order
             # All 3 L2s — same permutation per lineage.
             for lineage in cfg.LINEAGES:
-                logits_alpha = _forward_avg(l2_models[lineage], images, spatial)
+                logits_alpha = _forward_avg(
+                    l2_models[lineage],
+                    images_by_mode[l2_input_modes[lineage]],
+                    _select_spatial(spatial, l2_spatial_dims[lineage]),
+                )
                 l2_logits_buf[lineage][sample_offset:sample_offset + B] = (
                     logits_alpha[:, l2_perm[lineage]])
             sample_offset += B
@@ -752,10 +847,18 @@ def parse_args() -> argparse.Namespace:
                    help="hard: L1 argmax routes to one L2. soft: P(lineage)*P(subtype|lineage).")
     p.add_argument("--l1-checkpoint", type=str, default=None,
                    help="Optional L1 checkpoint override. Supports wrapped best_checkpoint.pt or raw .pth.")
+    p.add_argument("--l1-checkpoints", nargs="+", default=None,
+                   help="Optional list of L1 checkpoints. Their logits are averaged as an ensemble. "
+                        "When set, this takes precedence over --l1-checkpoint.")
     p.add_argument("--l2-immune-checkpoint", type=str, default=None)
     p.add_argument("--l2-stromal-checkpoint", type=str, default=None)
     p.add_argument("--l2-tumour-checkpoint", "--l2-tumor-checkpoint",
                    dest="l2_tumour_checkpoint", type=str, default=None)
+    p.add_argument("--l1-input-mode", choices=list(INPUT_MODES), default=None,
+                   help="Override L1 image view. By default this is read from each "
+                        "checkpoint metadata, falling back to 'full' for old ckpts.")
+    p.add_argument("--l2-input-mode", choices=list(INPUT_MODES), default=None,
+                   help="Override all L2 image views. Default: checkpoint metadata / full.")
     p.add_argument("--calibrate", dest="calibrate", action="store_true",
                    default=DEFAULT_CALIBRATE,
                    help="Search additive L1 bias on val before scoring. "
@@ -816,8 +919,9 @@ def main():
     # Load all 4 stagewise models
     print(f"\nLoading stagewise models from {args.model_dir}...")
     splits_dir = Path(args.splits_dir)
-    (l1_model, l1_class_names, l2_models, l2_class_names,
-     checkpoint_info, spatial_dims, l1_has_aux) = _load_all_stagewise(
+    (l1_models, l1_class_names, l2_models, l2_class_names,
+     checkpoint_info, spatial_dims, l1_has_aux,
+     l1_spatial_dims, l2_spatial_dims, l1_input_modes, l2_input_modes) = _load_all_stagewise(
         Path(args.model_dir), device, splits_dir, args)
     if l1_has_aux:
         print(f"  L1 has aux Imm-vs-Str head. Fusion threshold = "
@@ -827,25 +931,27 @@ def main():
         print(f"  WARNING: --aux-fusion-threshold {args.aux_fusion_threshold} "
               f"requested but L1 ckpt has no aux head; fusion disabled.", flush=True)
     print(f"  L1 classes: {l1_class_names}")
+    if len(l1_models) > 1:
+        print(f"  L1 ensemble: {len(l1_models)} checkpoints", flush=True)
     for lin, names in l2_class_names.items():
         print(f"  L2 [{lin}] classes: {names}")
     print(f"  Checkpoints: {checkpoint_info}")
 
-    # If any head has spatial_dim > 0, build the spatial feature lookup once.
+    input_modes = list(dict.fromkeys(list(l1_input_modes) + list(l2_input_modes.values())))
+    print(f"  Input modes: L1={l1_input_modes}, L2={l2_input_modes}", flush=True)
+
+    # If any head has spatial_dim > 0, build the metadata feature lookup once.
     needs_spatial = any(d > 0 for d in spatial_dims.values())
     spatial_lookup: Optional[Dict[int, np.ndarray]] = None
     spatial_dim_for_dataset = 0
     if needs_spatial:
-        unique = {d for d in spatial_dims.values() if d > 0}
-        if len(unique) > 1:
-            raise ValueError(
-                f"Stagewise heads have inconsistent spatial_dim values "
-                f"{spatial_dims}; all heads must use the same spatial_dim."
-            )
-        spatial_dim_for_dataset = int(next(iter(unique)))
+        spatial_dim_for_dataset = max(int(d) for d in spatial_dims.values() if d > 0)
         print(f"  Spatial features: enabled (dim={spatial_dim_for_dataset}). "
               f"Loading lookup from {args.cbr_path}...", flush=True)
-        spatial_lookup = build_spatial_feature_lookup(Path(args.cbr_path))
+        if spatial_dim_for_dataset > 5:
+            spatial_lookup = build_combined_feature_lookup(Path(args.cbr_path))
+        else:
+            spatial_lookup = build_spatial_feature_lookup(Path(args.cbr_path))
         print(f"  Spatial lookup ready: {len(spatial_lookup)} cells.", flush=True)
 
     # ---- LA priors (computed once from train.csv) ----
@@ -866,14 +972,19 @@ def main():
         df_val = _load_eval_df(splits_dir, "val")
         val_loader = DataLoader(
             EvalDataset(df_val, spatial_lookup=spatial_lookup,
-                        spatial_dim=spatial_dim_for_dataset),
+                        spatial_dim=spatial_dim_for_dataset,
+                        input_modes=input_modes),
             batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
         )
         val_lineage_t, val_subtype_t = _df_targets(df_val)
         val_lineage_logits, val_subtype_ps, _, val_aux = _run_inference(
-            val_loader, l1_model, l1_class_names, l2_models, l2_class_names,
+            val_loader, l1_models, l1_class_names, l2_models, l2_class_names,
             device, l1_bias=None, tta=args.tta,
-            collect_l1_aux=(l1_has_aux and args.aux_fusion_threshold > 0))
+            collect_l1_aux=(l1_has_aux and args.aux_fusion_threshold > 0),
+            l1_spatial_dims=l1_spatial_dims,
+            l2_spatial_dims=l2_spatial_dims,
+            l1_input_modes=l1_input_modes,
+            l2_input_modes=l2_input_modes)
         if val_aux is not None and args.aux_fusion_threshold > 0:
             val_lineage_logits = _apply_aux_imm_str_fusion(
                 val_lineage_logits, val_aux, args.aux_fusion_threshold)
@@ -892,16 +1003,21 @@ def main():
     df_eval = _load_eval_df(splits_dir, args.split)
     eval_loader = DataLoader(
         EvalDataset(df_eval, spatial_lookup=spatial_lookup,
-                    spatial_dim=spatial_dim_for_dataset),
+                    spatial_dim=spatial_dim_for_dataset,
+                    input_modes=input_modes),
         batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers,
     )
     print(f"\n=== Evaluation on {args.split} split (n={len(df_eval)}) ===", flush=True)
 
     lineage_targets, subtype_targets = _df_targets(df_eval)
     lineage_logits, subtype_logits_ps, _, eval_aux = _run_inference(
-        eval_loader, l1_model, l1_class_names, l2_models, l2_class_names,
+        eval_loader, l1_models, l1_class_names, l2_models, l2_class_names,
         device, l1_bias=l1_bias, tta=args.tta,
-        collect_l1_aux=(l1_has_aux and args.aux_fusion_threshold > 0))
+        collect_l1_aux=(l1_has_aux and args.aux_fusion_threshold > 0),
+        l1_spatial_dims=l1_spatial_dims,
+        l2_spatial_dims=l2_spatial_dims,
+        l1_input_modes=l1_input_modes,
+        l2_input_modes=l2_input_modes)
     if eval_aux is not None and args.aux_fusion_threshold > 0:
         lineage_logits = _apply_aux_imm_str_fusion(
             lineage_logits, eval_aux, args.aux_fusion_threshold)
