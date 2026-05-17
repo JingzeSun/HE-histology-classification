@@ -889,6 +889,10 @@ def parse_args() -> argparse.Namespace:
                         "0 disables (default). When |P(Imm) - P(Str)| < threshold "
                         "and the main argmax is Imm/Str, override the lineage choice "
                         "to follow the aux head. Try 0.10-0.20; >0.25 hurts Endothelial.")
+    p.add_argument("--predictions-out", type=str, default=None,
+                   help="If set, also dump per-cell (path, gt_flat, pred_flat) to this "
+                        ".npz file. Used by scripts/agreement_from_npz.py for "
+                        "cross-model agreement analysis.")
     return p.parse_args()
 
 
@@ -1032,6 +1036,23 @@ def main():
     subtype_metrics = compute_subtype_metrics(subtype_logits_ps, lineage_logits,
                                               lineage_targets, subtype_targets,
                                               routing=args.routing)
+
+    # ---- Optional per-cell prediction dump (for cross-model agreement) ----
+    if args.predictions_out:
+        offsets, _total = [], 0
+        for lin in cfg.LINEAGES:
+            offsets.append(_total)
+            _total += len(cfg.SUBTYPE_MAP[lin])
+        gt_flat = np.array(
+            [offsets[int(lineage_targets[i])] + int(subtype_targets[i])
+             for i in range(len(lineage_targets))], dtype=np.int64,
+        )
+        pred_flat = np.asarray(subtype_metrics["predictions"], dtype=np.int64)
+        paths = np.array(df_eval["filepath"].tolist(), dtype=object)
+        out_path = Path(args.predictions_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(out_path, paths=paths, gt=gt_flat, preds=pred_flat)
+        print(f"Saved per-cell predictions → {out_path}")
     hierarchical = hierarchical_accuracy_result(lineage_logits, lineage_targets,
                                                  subtype_logits_ps, subtype_targets,
                                                  routing=args.routing)

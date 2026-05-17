@@ -72,6 +72,10 @@ def parse_args():
     p.add_argument("--save-dir", type=str, default=None)
     p.add_argument("--cam-count", type=int, default=6,
                    help="Number of CAM samples to save (ScoreCAM for ViT, GradCAM for ResNet).")
+    p.add_argument("--predictions-out", type=str, default=None,
+                   help="If set, also dump per-cell (path, gt_flat, pred_flat) to this "
+                        ".npz file. Used by scripts/agreement_from_npz.py for "
+                        "cross-model agreement analysis.")
     return p.parse_args()
 
 
@@ -553,6 +557,21 @@ def main():
     preds = logits.argmax(axis=1)
     probs = np.exp(logits - logits.max(axis=1, keepdims=True))
     probs = probs / probs.sum(axis=1, keepdims=True)
+
+    # ---------------------- optional per-cell prediction dump ----------------------
+    if args.predictions_out:
+        sample_paths = [str(p) for p, _ in val_dataset.samples]
+        if len(sample_paths) != len(preds):
+            print(f"WARNING: dataset samples ({len(sample_paths)}) != preds "
+                  f"({len(preds)}); skipping predictions dump.")
+        else:
+            out_path = Path(args.predictions_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(out_path,
+                     paths=np.array(sample_paths, dtype=object),
+                     gt=targets.astype(np.int64),
+                     preds=preds.astype(np.int64))
+            print(f"Saved per-cell predictions → {out_path}")
 
     # ---------------------- aggregate metrics ----------------------
     labels_list = list(range(config.FLAT_NUM_CLASSES))

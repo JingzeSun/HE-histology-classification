@@ -63,8 +63,13 @@ def plot_tau_sweep() -> None:
     print(f"wrote {out}")
 
 
-def plot_per_class_ambiguity() -> None:
-    df = pd.read_csv(FIND / "cross_model_agreement_test" / "agreement_per_class.csv")
+def plot_per_class_ambiguity(source_dir: str | Path = "cross_model_agreement_test",
+                              output_name: str = "per_class_ambiguity.png",
+                              n_models: int = 3) -> None:
+    csv_path = Path(source_dir)
+    if not csv_path.is_absolute():
+        csv_path = FIND / csv_path
+    df = pd.read_csv(csv_path / "agreement_per_class.csv")
     df = df.sort_values("ambiguity_rate", ascending=True)
 
     fig, ax = plt.subplots(figsize=(9, 5.5))
@@ -75,9 +80,9 @@ def plot_per_class_ambiguity() -> None:
     classes = df["class"].tolist()
     ax.barh(classes, correct_or_partial_pct, color="#9bcd9b", label="≥1 model correct")
     ax.barh(classes, same_pct, left=correct_or_partial_pct,
-            color="#d62728", label="all 3 same wrong")
+            color="#d62728", label=f"all {n_models} same wrong")
     ax.barh(classes, disagree_pct, left=correct_or_partial_pct + same_pct,
-            color="#f4a582", label="all 3 disagree wrong")
+            color="#f4a582", label=f"all {n_models} disagree wrong")
 
     for i, (cls, n) in enumerate(zip(classes, df["n"])):
         ax.text(101, i, f"n={n}", va="center", fontsize=8, color="#555")
@@ -88,7 +93,7 @@ def plot_per_class_ambiguity() -> None:
     ax.legend(loc="upper right", bbox_to_anchor=(1.0, -0.08), ncol=3, fontsize=9, frameon=False)
     ax.grid(axis="x", alpha=0.3)
     fig.tight_layout()
-    out = FIND / "per_class_ambiguity.png"
+    out = FIND / output_name
     fig.savefig(out, dpi=160, bbox_inches="tight")
     plt.close(fig)
     print(f"wrote {out}")

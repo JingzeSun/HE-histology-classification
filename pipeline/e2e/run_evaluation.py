@@ -120,6 +120,10 @@ def parse_args():
                         help="LoRA scaling alpha (effective scale = alpha/rank). Number of LoRA blocks "
                              "and rank are auto-detected from the checkpoint; alpha must match training "
                              "(default 16.0 matches the train-time default).")
+    parser.add_argument("--predictions-out", type=str, default=None,
+                        help="If set, also dump per-cell (path, gt_flat, pred_flat) to this "
+                             ".npz file. Used by scripts/agreement_from_npz.py for "
+                             "cross-model agreement analysis.")
     return parser.parse_args()
 
 
@@ -965,6 +969,31 @@ def main():
         spatial_late_logits=spatial_late_logits,
         spatial_blend_alpha=spatial_blend_alpha,
     )
+
+    # ---- Optional per-cell prediction dump (for cross-model agreement) ----
+    if args.predictions_out:
+        offsets, _total = [], 0
+        for _lin in config.LINEAGES:
+            offsets.append(_total)
+            _total += len(config.SUBTYPE_MAP[_lin])
+        gt_flat = np.array(
+            [offsets[int(lineage_targets[i])] + int(subtype_targets[i])
+             for i in range(len(lineage_targets))], dtype=np.int64,
+        )
+        pred_flat = np.asarray(subtype_metrics["predictions"], dtype=np.int64)
+        # Pull sample paths from the eval dataset. build_loaders returns
+        # CellDataset whose .samples is a list of (path, lineage_idx, subtype_idx, ...).
+        sample_paths = [str(s[0]) for s in eval_dataset.samples]
+        if len(sample_paths) != len(pred_flat):
+            print(f"WARNING: dataset samples ({len(sample_paths)}) != preds "
+                  f"({len(pred_flat)}); skipping predictions dump.")
+        else:
+            out_path = Path(args.predictions_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(out_path,
+                     paths=np.array(sample_paths, dtype=object),
+                     gt=gt_flat, preds=pred_flat)
+            print(f"Saved per-cell predictions → {out_path}")
 
     print("\nEvaluation Results")
     print("------------------")
