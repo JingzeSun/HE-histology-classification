@@ -25,21 +25,27 @@ st.set_page_config(
 apply_style()
 render_sidebar()
 
-# Warm the neighbour-context caches on app boot. cell_class_map() walks
-# ~13 lineage folders / ~100k cell crops and _centroid_lookup() parses
-# cbr.csv (~150k rows) + fits sklearn NearestNeighbors. Both are
-# st.cache_resource so subsequent calls (and other pages in the same
-# session) are free — but if we don't trigger them here, the first
-# Single-Image prediction pays the ~6 s cost AFTER the 1 s spinner ends,
-# so the headline appears fast and the right-side neighbour panel
-# stalls visibly. Spinner is shown so the cold-start delay reads as
-# "preparing" rather than "frozen"; on subsequent reruns the cache hits
-# instantly and the spinner flashes for sub-millisecond.
+# Warm the three cold caches the Single-Image page touches:
+#   1. cell_class_map()     — walks Data/<lineage>/ folders (~100k crops)
+#   2. _centroid_lookup()   — parses cbr.csv + fits sklearn NearestNeighbors
+#   3. load_spatial_lookup()— builds the 5-dim kNN spatial feature dict
+#                              for ~168k cells (the slowest, ~13 s cold)
+#
+# All three are st.cache_resource / lru_cache so subsequent calls are
+# free across pages in the same session. If we don't trigger them here,
+# the first Single-Image prediction pays the combined ~19 s cost AFTER
+# the 1 s spinner ends — the headline + confidence number show fast
+# but the CAM overlay and right-side neighbour panel stall visibly.
+# Spinner is shown so the cold-start delay reads as "preparing" rather
+# than "frozen"; on subsequent reruns the caches hit instantly and the
+# spinner flashes for sub-millisecond.
 try:
+    from app.core.model_loader import load_spatial_lookup
     from app.core.spatial_context import _centroid_lookup, cell_class_map
-    with st.spinner("Preparing spatial context cache (one-time, ~5 s)…"):
+    with st.spinner("Preparing spatial context + feature caches (one-time, ~20 s)…"):
         _centroid_lookup()
         cell_class_map()
+        load_spatial_lookup()
 except Exception:
     # Pre-warm is best-effort; never block app boot on it.
     pass

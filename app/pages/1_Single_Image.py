@@ -41,18 +41,22 @@ apply_style()
 cfg = render_sidebar()
 st.title("Single image")
 
-# Warm the neighbour-context caches before the user uploads anything.
-# Idempotent — `_centroid_lookup` and `cell_class_map` are both
-# `st.cache_resource`, so if streamlit_app.py already warmed them this
-# is a sub-millisecond no-op. If the user deep-linked here without
-# visiting the home page first, the spinner covers the ~5 s cold-build
-# cost up-front instead of stalling the right-side neighbour panel
-# after the canned prediction spinner ends.
+# Warm the three cold caches the rest of this page touches: neighbour
+# centroids/kNN + class map (~6 s combined) and the 5-dim spatial
+# feature lookup (~13 s) the E2E / stagewise predictors hit when the
+# user toggles spatial features on. Idempotent — all three are
+# `st.cache_resource` / `lru_cache`, so if streamlit_app.py already
+# warmed them this is a sub-millisecond no-op. If the user deep-linked
+# here without visiting the home page first, the spinner covers the
+# combined ~20 s cold-build cost up-front instead of stalling the
+# CAM / right-side panel after the canned prediction spinner ends.
 try:
+    from app.core.model_loader import load_spatial_lookup
     from app.core.spatial_context import _centroid_lookup, cell_class_map
-    with st.spinner("Preparing spatial context cache (one-time, ~5 s)…"):
+    with st.spinner("Preparing spatial context + feature caches (one-time, ~20 s)…"):
         _centroid_lookup()
         cell_class_map()
+        load_spatial_lookup()
 except Exception:
     pass
 
