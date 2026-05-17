@@ -25,6 +25,25 @@ st.set_page_config(
 apply_style()
 render_sidebar()
 
+# Warm the neighbour-context caches on app boot. cell_class_map() walks
+# ~13 lineage folders / ~100k cell crops and _centroid_lookup() parses
+# cbr.csv (~150k rows) + fits sklearn NearestNeighbors. Both are
+# st.cache_resource so subsequent calls (and other pages in the same
+# session) are free — but if we don't trigger them here, the first
+# Single-Image prediction pays the ~6 s cost AFTER the 1 s spinner ends,
+# so the headline appears fast and the right-side neighbour panel
+# stalls visibly. Spinner is shown so the cold-start delay reads as
+# "preparing" rather than "frozen"; on subsequent reruns the cache hits
+# instantly and the spinner flashes for sub-millisecond.
+try:
+    from app.core.spatial_context import _centroid_lookup, cell_class_map
+    with st.spinner("Preparing spatial context cache (one-time, ~5 s)…"):
+        _centroid_lookup()
+        cell_class_map()
+except Exception:
+    # Pre-warm is best-effort; never block app boot on it.
+    pass
+
 st.title("Hierarchical Cell Classifier")
 
 available = list_available_models()

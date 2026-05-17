@@ -41,6 +41,21 @@ apply_style()
 cfg = render_sidebar()
 st.title("Single image")
 
+# Warm the neighbour-context caches before the user uploads anything.
+# Idempotent — `_centroid_lookup` and `cell_class_map` are both
+# `st.cache_resource`, so if streamlit_app.py already warmed them this
+# is a sub-millisecond no-op. If the user deep-linked here without
+# visiting the home page first, the spinner covers the ~5 s cold-build
+# cost up-front instead of stalling the right-side neighbour panel
+# after the canned prediction spinner ends.
+try:
+    from app.core.spatial_context import _centroid_lookup, cell_class_map
+    with st.spinner("Preparing spatial context cache (one-time, ~5 s)…"):
+        _centroid_lookup()
+        cell_class_map()
+except Exception:
+    pass
+
 uploaded = st.file_uploader("Upload an image", type=["png", "jpg", "jpeg"])
 demo_dir = PROJECT_ROOT / "app" / "assets" / "demo_images"
 demo_files = sorted(demo_dir.rglob("*.png")) if demo_dir.exists() else []
