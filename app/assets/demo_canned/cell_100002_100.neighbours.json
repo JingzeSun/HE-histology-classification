@@ -1,0 +1,91 @@
+{
+  "target_cell_id": 100002,
+  "target_centroid": [
+    17953.626953125,
+    16081.9541015625
+  ],
+  "n_neighbours": 12,
+  "lineage_counts": {
+    "Tumour": 5,
+    "Immune": 2,
+    "Stromal": 2
+  },
+  "lineage_fractions": {
+    "Tumour": 0.5555555555555556,
+    "Immune": 0.2222222222222222,
+    "Stromal": 0.2222222222222222
+  },
+  "subtype_counts": {
+    "Invasive_Tumor": 5,
+    "Stromal": 2,
+    "T_Cells": 1,
+    "Macrophages_1": 1
+  },
+  "nearest_cells": [
+    {
+      "cell_id": 100783,
+      "subtype": "Invasive_Tumor",
+      "lineage": "Tumour",
+      "distance_px": 24.042571715757372,
+      "dy_px": -6.650390625,
+      "dx_px": -23.1044921875
+    },
+    {
+      "cell_id": 100001,
+      "subtype": "Stromal",
+      "lineage": "Stromal",
+      "distance_px": 29.744160199207435,
+      "dy_px": 9.57421875,
+      "dx_px": 28.1611328125
+    },
+    {
+      "cell_id": 99998,
+      "subtype": "Stromal",
+      "lineage": "Stromal",
+      "distance_px": 30.744800050426186,
+      "dy_px": 30.17578125,
+      "dx_px": 5.8876953125
+    },
+    {
+      "cell_id": 100784,
+      "subtype": "Invasive_Tumor",
+      "lineage": "Tumour",
+      "distance_px": 32.954138243261,
+      "dy_px": 18.072265625,
+      "dx_px": -27.556640625
+    },
+    {
+      "cell_id": 100786,
+      "subtype": "\u2014",
+      "lineage": "Other",
+      "distance_px": 38.12591252720122,
+      "dy_px": -35.3125,
+      "dx_px": -14.3740234375
+    },
+    {
+      "cell_id": 100008,
+      "subtype": "Invasive_Tumor",
+      "lineage": "Tumour",
+      "distance_px": 38.50301958603288,
+      "dy_px": -23.630859375,
+      "dx_px": 30.3984375
+    },
+    {
+      "cell_id": 100000,
+      "subtype": "T_Cells",
+      "lineage": "Immune",
+      "distance_px": 43.02249130613359,
+      "dy_px": 17.087890625,
+      "dx_px": 39.4833984375
+    },
+    {
+      "cell_id": 99353,
+      "subtype": "\u2014",
+      "lineage": "Other",
+      "distance_px": 48.011362648194925,
+      "dy_px": -47.5390625,
+      "dx_px": 6.7177734375
+    }
+  ],
+  "radius_px": 80.0
+}

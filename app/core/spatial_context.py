@@ -209,3 +209,59 @@ def neighbour_summary(
         nearest_cells=nearest[:8],   # cap visible list
         radius_px=float(radius_px),
     )
+
+
+# ------------------------------------------------------------
+# (De)serialisation — used by the canned-demo pre-bake flow
+# ------------------------------------------------------------
+
+def serialise_summary(summary: NeighbourSummary) -> dict:
+    """Convert a NeighbourSummary into a JSON-safe dict.
+
+    Used to pre-bake the neighbour panel for the Demo page so the
+    runtime doesn't need to walk Data/ + cbr.csv (~6 s cold).
+    """
+    return {
+        "target_cell_id": summary.target_cell_id,
+        "target_centroid": list(summary.target_centroid),
+        "n_neighbours": summary.n_neighbours,
+        "lineage_counts": dict(summary.lineage_counts),
+        "lineage_fractions": dict(summary.lineage_fractions),
+        "subtype_counts": dict(summary.subtype_counts),
+        "nearest_cells": [
+            {
+                "cell_id": c.cell_id,
+                "subtype": c.subtype,
+                "lineage": c.lineage,
+                "distance_px": c.distance_px,
+                "dy_px": c.dy_px,
+                "dx_px": c.dx_px,
+            }
+            for c in summary.nearest_cells
+        ],
+        "radius_px": summary.radius_px,
+    }
+
+
+def deserialise_summary(payload: dict) -> NeighbourSummary:
+    """Rehydrate a NeighbourSummary from `serialise_summary` output."""
+    return NeighbourSummary(
+        target_cell_id=int(payload["target_cell_id"]),
+        target_centroid=tuple(payload["target_centroid"]),
+        n_neighbours=int(payload["n_neighbours"]),
+        lineage_counts={k: int(v) for k, v in payload["lineage_counts"].items()},
+        lineage_fractions={k: float(v) for k, v in payload["lineage_fractions"].items()},
+        subtype_counts={k: int(v) for k, v in payload["subtype_counts"].items()},
+        nearest_cells=[
+            NeighbourCell(
+                cell_id=int(c["cell_id"]),
+                subtype=str(c["subtype"]),
+                lineage=str(c["lineage"]),
+                distance_px=float(c["distance_px"]),
+                dy_px=float(c["dy_px"]),
+                dx_px=float(c["dx_px"]),
+            )
+            for c in payload["nearest_cells"]
+        ],
+        radius_px=float(payload["radius_px"]),
+    )
