@@ -1,0 +1,33 @@
+==============================================================================
+Cross-Model Agreement Analysis  (3 models)
+Models: ['flat_v2', 'phikon_ema', 'stagewise_8L1']
+Total samples: 20122
+==============================================================================
+
+Aggregate categories:
+  all_correct           :   9361  (46.52 %)
+  all_same_wrong        :   3992  (19.84 %)
+  partial_agreement     :   4606  (22.89 %)
+  all_disagree_wrong    :   2163  (10.75 %)
+
+Irreducible error lower bound (loose, all_same_wrong + all_disagree_wrong):
+  30.59 % of cells are wrong on EVERY model — no architecture/loss tuning can fix.
+
+Irreducible error lower bound (strict, all_same_wrong only):
+  19.84 % of cells are confidently mis-classed by ALL models to the SAME wrong class.
+
+Per-class ambiguity (sorted by ambiguity rate):
+  class                          n  all_correct   same_wrong    disagree  ambig_rate
+  B_Cells                      562            0          314         203      91.99%
+  Macrophages_1               1174            4          612         465      91.74%
+  Macrophages_2                215            0          123          73      91.16%
+  Perivascular-Like            111            0           35          66      90.99%
+  Prolif_Invasive_Tumor        536            0          387          63      83.96%
+  Endothelial                 1146           12          532         303      72.86%
+  Myoepi_KRT15+                476           16          229          69      62.61%
+  Myoepi_ACTA2+                853           52          343         146      57.33%
+  T_Cells                     1469          361          311         275      39.89%
+  Stromal                     5425         3480          457         285      13.68%
+  DCIS_2                      1512         1050          128          63      12.63%
+  Invasive_Tumor              4754         3076          413          84      10.45%
+  DCIS_1                      1889         1310          108          68       9.32%
