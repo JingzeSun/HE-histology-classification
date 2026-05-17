@@ -1,4 +1,4 @@
-"""CLI entry point for flat 14-class training.
+"""CLI entry point for flat 13-class training.
 
 Usage example (from project root):
 
@@ -19,10 +19,15 @@ from pipeline.flat import config
 from pipeline.flat.data_utils import build_flat_loaders, compute_inverse_sqrt_class_weights
 from pipeline.flat.models import create_flat_model
 from pipeline.flat.train import train_flat
+from pipeline.lib.input_transforms import AUGMENTATION_MODES, INPUT_MODES
+from pipeline.lib.spatial_features import (
+    build_combined_feature_lookup,
+    build_spatial_feature_lookup,
+)
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Train a flat 14-class cell classifier.")
+    p = argparse.ArgumentParser(description="Train a flat 13-class cell classifier.")
     p.add_argument("--model", choices=["vit", "resnet"], default="vit",
                    help="Backbone for the flat classifier.")
     p.add_argument("--head", choices=["linear", "mlp"], default="linear")
@@ -37,11 +42,23 @@ def parse_args():
                    help="Focal-loss gamma. 0.0 = plain CE; 2.0 is the standard long-tail value.")
     p.add_argument("--patience", type=int, default=15,
                    help="Epochs of no val macro_f1 improvement before early stopping.")
+    p.add_argument("--selection-metric", choices=["macro_f1", "accuracy"], default="macro_f1",
+                   help="Validation metric used to save best_checkpoint.pt.")
     p.add_argument("--no-augment", action="store_true",
                    help="Disable training-time augmentation.")
+    p.add_argument("--augmentation", choices=list(AUGMENTATION_MODES), default="flip_only",
+                   help="Augmentation preset. Use flip_only for fair stagewise comparison.")
+    p.add_argument("--input-mode", choices=list(INPUT_MODES), default="full")
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
+    p.add_argument("--splits-dir", type=str, default=None,
+                   help="Use existing stagewise split CSVs for exact flat-vs-stagewise comparison.")
     p.add_argument("--spatial-tile-size", type=int, default=1024)
     p.add_argument("--metadata-dir", type=str, default=None)
+    p.add_argument("--num-workers", type=int, default=config.NUM_WORKERS)
+    p.add_argument("--feature-set", choices=["none", "spatial", "spatial_shape"],
+                   default="none",
+                   help="Optional metadata branch. Use spatial to match C_spatial stagewise.")
+    p.add_argument("--cbr-path", type=str, default="Data/metadata_code/cbr.csv")
     p.add_argument("--class-weights", choices=["none", "inverse-sqrt"], default="none",
                    help="'inverse-sqrt' uses 1/sqrt(count) per class to mitigate imbalance.")
     p.add_argument("--checkpoint-dir", type=str, default=None)
@@ -56,14 +73,33 @@ def main():
           f"epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}", flush=True)
     print(f"Device: {config.DEVICE}", flush=True)
 
+    spatial_lookup = None
+    spatial_dim = 0
+    if args.feature_set != "none":
+        if args.model != "resnet":
+            raise ValueError("--feature-set is only supported for flat ResNet baseline.")
+        cbr_path = Path(args.cbr_path)
+        if args.feature_set == "spatial_shape":
+            spatial_lookup = build_combined_feature_lookup(cbr_path)
+        else:
+            spatial_lookup = build_spatial_feature_lookup(cbr_path)
+        spatial_dim = len(next(iter(spatial_lookup.values()))) if spatial_lookup else 0
+        print(f"Metadata feature branch: {args.feature_set} ({spatial_dim} dims)", flush=True)
+
     train_loader, val_loader, test_loader, train_class_counts = build_flat_loaders(
         batch_size=args.batch_size,
+        num_workers=args.num_workers,
         augment=not args.no_augment,
         split_mode=args.split_mode,
         split_options={
             "tile_size":    args.spatial_tile_size,
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
+        splits_dir=args.splits_dir,
+        spatial_lookup=spatial_lookup,
+        spatial_dim=spatial_dim,
+        augmentation=args.augmentation,
+        input_mode=args.input_mode,
     )
     print(
         f"Train batches: {len(train_loader)} | Val batches: {len(val_loader)} | "
@@ -85,8 +121,10 @@ def main():
         args.model,
         num_classes=config.FLAT_NUM_CLASSES,
         mlp_head=(args.head == "mlp"),
+        spatial_dim=spatial_dim,
     ).to(config.DEVICE)
-    print(f"Model initialised: {args.model} ({args.head} head, {config.FLAT_NUM_CLASSES} classes)\n",
+    print(f"Model initialised: {args.model} ({args.head} head, {config.FLAT_NUM_CLASSES} classes, "
+          f"spatial_dim={spatial_dim})\n",
           flush=True)
 
     model, _ = train_flat(
@@ -102,6 +140,7 @@ def main():
         focal_gamma=args.focal_gamma,
         checkpoint_dir=Path(args.checkpoint_dir) if args.checkpoint_dir else config.MODEL_ROOT,
         patience=args.patience,
+        selection_metric=args.selection_metric,
     )
 
     output_path = Path(args.output) if args.output else (config.MODEL_ROOT / f"flat_{args.model}.pt")

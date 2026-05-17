@@ -1,5 +1,4 @@
-"""Flat 14-class ViT-B/16 — drop-in counterpart to baseline.HierarchicalViT but with
-a single Linear head over 14 classes (no lineage-then-subtype split).
+"""Flat 13-class ViT-B/16 baseline with a single subtype head.
 """
 from torch import nn
 import torchvision.models as models
@@ -20,8 +19,11 @@ def _make_head(in_dim: int, num_classes: int, mlp: bool) -> nn.Module:
 
 
 class FlatViT(nn.Module):
-    def __init__(self, num_classes: int = 14, mlp_head: bool = False):
+    def __init__(self, num_classes: int = 13, mlp_head: bool = False,
+                 spatial_dim: int = 0):
         super().__init__()
+        if spatial_dim:
+            raise ValueError("FlatViT does not support spatial_dim; use ResNet for spatial flat baseline.")
         backbone = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_V1)
         hidden_dim = backbone.hidden_dim
         backbone.heads = nn.Identity()
@@ -33,6 +35,6 @@ class FlatViT(nn.Module):
         )
         self.classifier = _make_head(hidden_dim, num_classes, mlp=mlp_head)
 
-    def forward(self, x):
+    def forward(self, x, spatial=None):
         feat = self.projection(self.backbone(x))
         return self.classifier(feat)

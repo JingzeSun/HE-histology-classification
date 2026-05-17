@@ -1,8 +1,8 @@
-"""CLI entry point for evaluating a flat 14-class checkpoint.
+"""CLI entry point for evaluating a flat 13-class checkpoint.
 
 Mirrors pipeline/e2e/run_evaluation.py's output set:
   * Aggregate metrics (accuracy, macro/weighted F1, ECE, top-2 accuracy)
-  * Flat 14-class confusion matrix + per-class P/R/F1 bars
+  * Flat 13-class confusion matrix + per-class P/R/F1 bars
   * Derived per-lineage metrics (mapping each flat class back to its lineage)
   * Per-lineage subtype F1+Accuracy bar chart  (one figure per lineage)
   * Per-lineage stacked-bar lineage routing diagnostic (Mac2 -> Stromal etc.)
@@ -39,21 +39,36 @@ from pipeline.flat import config
 from pipeline.flat.data_utils import build_flat_loaders
 from pipeline.flat.gradcam import GradCAM, ScoreCAM, select_target_layer
 from pipeline.flat.models import create_flat_model
+from pipeline.lib.input_transforms import INPUT_MODES
+from pipeline.lib.spatial_features import (
+    build_combined_feature_lookup,
+    build_spatial_feature_lookup,
+)
 
 
 # -------------------------------------------------------------------- args ---
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Evaluate a flat 14-class cell classifier.")
+    p = argparse.ArgumentParser(description="Evaluate a flat 13-class cell classifier.")
     p.add_argument("--model", choices=["auto", "vit", "resnet"], default="auto")
     p.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto")
     p.add_argument("--weights", type=str, required=True)
     p.add_argument("--batch-size", type=int, default=config.BATCH_SIZE)
+    p.add_argument("--num-workers", type=int, default=config.NUM_WORKERS)
     p.add_argument("--split-mode", choices=["spatial", "random"], default="spatial")
     p.add_argument("--split", choices=["val", "test"], default="test",
                    help="Which held-out partition to evaluate on. 'test' is the unbiased final report; 'val' replicates training-time monitoring.")
+    p.add_argument("--splits-dir", type=str, default=None,
+                   help="Use exact stagewise split CSVs for fair flat-vs-stagewise comparison.")
     p.add_argument("--spatial-tile-size", type=int, default=1024)
     p.add_argument("--metadata-dir", type=str, default=None)
+    p.add_argument("--feature-set", choices=["auto", "none", "spatial", "spatial_shape"],
+                   default="auto",
+                   help="Metadata feature branch. auto infers feature dim from the checkpoint.")
+    p.add_argument("--cbr-path", type=str, default="Data/metadata_code/cbr.csv")
+    p.add_argument("--input-mode", choices=list(INPUT_MODES), default="full")
+    p.add_argument("--tta", choices=["none", "hflip"], default="none",
+                   help="Optional horizontal-flip test-time augmentation.")
     p.add_argument("--save-dir", type=str, default=None)
     p.add_argument("--cam-count", type=int, default=6,
                    help="Number of CAM samples to save (ScoreCAM for ViT, GradCAM for ResNet).")
@@ -84,6 +99,31 @@ def _infer_head(state_dict):
         if re.match(r"^classifier\.0\.weight$", key):
             return "mlp"
     return "linear"
+
+
+def _infer_spatial_dim(state_dict) -> int:
+    """Infer flat ResNet metadata-branch size from checkpoint keys."""
+    if not isinstance(state_dict, dict):
+        return 0
+    weight = state_dict.get("spatial_encoder.0.weight")
+    if weight is None:
+        return 0
+    return int(weight.shape[1])
+
+
+def _resolve_feature_set(requested: str, spatial_dim: int) -> str:
+    if requested != "auto":
+        return requested
+    if spatial_dim == 0:
+        return "none"
+    if spatial_dim == 5:
+        return "spatial"
+    if spatial_dim == 12:
+        return "spatial_shape"
+    raise ValueError(
+        f"Cannot auto-map spatial_dim={spatial_dim}. "
+        "Pass --feature-set spatial or spatial_shape explicitly."
+    )
 
 
 # ---------------------------------------- flat -> lineage label mapping ---
@@ -330,7 +370,7 @@ def _plot_reliability(probs: np.ndarray, targets: np.ndarray, output_path: Path,
     ax.set_ylim(0, 1.10)
     ax.set_ylabel("Accuracy")
     ax.set_title(
-        f"Reliability diagram (flat 14-class)   |   "
+        f"Reliability diagram (flat 13-class)   |   "
         f"ECE = {ece:.3f}   acc = {overall_acc:.3f}   conf = {overall_conf:.3f}"
     )
     ax.legend(loc="lower right")
@@ -362,7 +402,7 @@ def _plot_metrics_summary(metrics: dict, model_name: str, output_path: Path):
                 f"{val:.3f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
     ax.set_ylim(0, 1.2)
     ax.set_ylabel("Score")
-    ax.set_title(f"Flat 14-class evaluation summary - {model_name.upper()}")
+    ax.set_title(f"Flat 13-class evaluation summary - {model_name.upper()}")
     ax.axhline(y=1.0, color="gray", linestyle="--", alpha=0.3)
     ax.grid(axis="y", alpha=0.3)
     plt.tight_layout()
@@ -412,20 +452,51 @@ def main():
 
     inferred_model = _infer_model(state_dict)
     inferred_head = _infer_head(state_dict)
+    inferred_spatial_dim = _infer_spatial_dim(state_dict)
     resolved_model = inferred_model if args.model == "auto" else args.model
     resolved_head = inferred_head if args.head == "auto" else args.head
+    resolved_feature_set = _resolve_feature_set(args.feature_set, inferred_spatial_dim)
+
+    spatial_lookup = None
+    spatial_dim = 0
+    if resolved_feature_set != "none":
+        if resolved_model != "resnet":
+            raise ValueError("--feature-set is only supported for flat ResNet checkpoints.")
+        cbr_path = Path(args.cbr_path)
+        spatial_lookup = (
+            build_combined_feature_lookup(cbr_path)
+            if resolved_feature_set == "spatial_shape"
+            else build_spatial_feature_lookup(cbr_path)
+        )
+        spatial_dim = len(next(iter(spatial_lookup.values()))) if spatial_lookup else inferred_spatial_dim
+        if inferred_spatial_dim and spatial_dim != inferred_spatial_dim:
+            raise ValueError(
+                f"Checkpoint expects spatial_dim={inferred_spatial_dim}, "
+                f"but --feature-set {resolved_feature_set!r} produced {spatial_dim} dims."
+            )
 
     print(f"Evaluating flat model={resolved_model}, head={resolved_head}, weights={weights_path}",
           flush=True)
+    print(
+        f"Eval config: split={args.split}, splits_dir={args.splits_dir or 'internal'}, "
+        f"feature_set={resolved_feature_set}, spatial_dim={spatial_dim}, "
+        f"input_mode={args.input_mode}, tta={args.tta}",
+        flush=True,
+    )
 
     _, val_loader, test_loader, _ = build_flat_loaders(
         batch_size=args.batch_size,
+        num_workers=args.num_workers,
         build_train_loader=False,
         split_mode=args.split_mode,
         split_options={
             "tile_size":    args.spatial_tile_size,
             "metadata_dir": Path(args.metadata_dir) if args.metadata_dir else None,
         },
+        splits_dir=args.splits_dir,
+        spatial_lookup=spatial_lookup,
+        spatial_dim=spatial_dim,
+        input_mode=args.input_mode,
     )
     val_loader = test_loader if args.split == "test" else val_loader
     val_dataset = val_loader.dataset
@@ -435,6 +506,7 @@ def main():
         resolved_model,
         num_classes=config.FLAT_NUM_CLASSES,
         mlp_head=(resolved_head == "mlp"),
+        spatial_dim=spatial_dim,
     ).to(config.DEVICE)
     model.load_state_dict(state_dict)
     model.eval()
@@ -447,11 +519,21 @@ def main():
     cam_sample_paths = []
 
     with torch.no_grad():
-        for step, (images, labels) in enumerate(val_loader, start=1):
+        for step, batch in enumerate(val_loader, start=1):
+            if len(batch) == 2:
+                images, labels = batch
+                spatial = None
+            else:
+                images, spatial, labels = batch
             images = images.to(config.DEVICE)
-            logits = model(images)
+            labels = labels.to(config.DEVICE)
+            spatial = spatial.to(config.DEVICE) if spatial is not None else None
+            logits = model(images, spatial=spatial)
+            if args.tta == "hflip":
+                logits_flip = model(torch.flip(images, dims=[3]), spatial=spatial)
+                logits = 0.5 * (logits + logits_flip)
             all_logits.append(logits.cpu())
-            all_targets.extend(labels.tolist())
+            all_targets.extend(labels.cpu().tolist())
 
             # Cache the first cam_count images for CAM later (raw normalised tensors).
             if len(images_for_cam) < args.cam_count:
@@ -505,7 +587,7 @@ def main():
     subtype_targets_local = targets - offset_per_class[targets]
 
     # ---------------------- console summary ----------------------
-    print("\nFlat 14-class evaluation results")
+    print("\nFlat 13-class evaluation results")
     print("--------------------------------")
     print(f"Accuracy           : {accuracy:.4f}")
     print(f"Macro F1           : {macro_f1:.4f}")
@@ -527,13 +609,13 @@ def main():
     cm = sk_confusion_matrix(targets, preds, labels=labels_list)
     _plot_confusion_matrix(cm, config.FLAT_CLASS_NAMES,
                            output_dir / "confusion_flat.png",
-                           title=f"Flat 14-class confusion matrix ({resolved_model})")
+                           title=f"Flat 13-class confusion matrix ({resolved_model})")
     print(f"Saved {output_dir / 'confusion_flat.png'}", flush=True)
 
     # Per-class P/R/F1 bars
     _plot_per_class_bars(precision_per, recall_per, f1_per, supports, config.FLAT_CLASS_NAMES,
                          output_dir / "per_class_metrics_flat.png",
-                         "Flat 14-class per-class metrics (Precision / Recall / F1)")
+                         "Flat 13-class per-class metrics (Precision / Recall / F1)")
     print(f"Saved {output_dir / 'per_class_metrics_flat.png'}", flush=True)
 
     # Lineage confusion matrix (3x3)
@@ -625,7 +707,9 @@ def main():
     print(f"Saved {output_dir / 'metrics_summary.png'}", flush=True)
 
     # ---------------------- CAM ----------------------
-    if args.cam_count > 0 and len(images_for_cam) > 0:
+    if spatial_dim > 0 and args.cam_count > 0:
+        print("Skipping CAM because this checkpoint uses a metadata/spatial branch.", flush=True)
+    elif args.cam_count > 0 and len(images_for_cam) > 0:
         cam_kind = "ScoreCAM" if resolved_model == "vit" else "GradCAM"
         print(f"Generating {cam_kind} ({len(images_for_cam)} images collected)...", flush=True)
         try:
@@ -662,9 +746,15 @@ def main():
     # ---------------------- summary text ----------------------
     summary_path = output_dir / "evaluation_summary.txt"
     with summary_path.open("w", encoding="utf-8") as fp:
-        fp.write("Flat 14-class evaluation\n")
+        fp.write("Flat 13-class evaluation\n")
         fp.write(f"weights: {weights_path}\n")
         fp.write(f"model: {resolved_model}, head: {resolved_head}\n\n")
+        fp.write(f"split: {args.split}\n")
+        fp.write(f"splits_dir: {args.splits_dir}\n")
+        fp.write(f"feature_set: {resolved_feature_set}\n")
+        fp.write(f"spatial_dim: {spatial_dim}\n")
+        fp.write(f"input_mode: {args.input_mode}\n")
+        fp.write(f"tta: {args.tta}\n\n")
         fp.write("Aggregate metrics:\n")
         fp.write(f"accuracy: {accuracy}\n")
         fp.write(f"macro_f1: {macro_f1}\n")

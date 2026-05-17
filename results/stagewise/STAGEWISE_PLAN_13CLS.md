@@ -91,9 +91,17 @@ ensemble adds a smaller but consistent gain on top.
 | Pipeline | Final / Hier Acc | Lineage F1 | Subtype F1 | Notes |
 |---|---:|---:|---:|---|
 | Flat ViT 13-class | 0.5427 | 0.6552 | **0.3357** | Better macro-F1, weaker final accuracy and lineage accuracy |
+| Flat ResNet18 spatial, macro-F1 selection | 0.5849 | 0.6996 | **0.3587** | Same split/features as stagewise; best rare-class balance, weaker final accuracy |
+| Flat ResNet18 spatial, accuracy selection | 0.5901 | 0.6958 | 0.3100 | Best flat accuracy, but rare classes collapse |
 | E2E ViT soft-flat | 0.5999 | 0.6938 | 0.3235 | Strong E2E baseline, but below final stagewise accuracy |
 | Stagewise ResNet18 `C_spatial` | 0.6084 | 0.7130 | 0.3115 | Best reproducible single stagewise recipe |
 | Final stagewise ResNet18 | **0.6148** | **0.7226** | 0.3105 | Best accuracy-oriented ResNet18 result |
+
+The controlled Flat ResNet18 baseline is the cleanest comparison for the
+stagewise claim because it uses the same 13-class schema, same spatial split,
+same ResNet18 backbone, same spatial feature branch, same weak augmentation, and
+same hflip TTA. Even with accuracy-based checkpoint selection, the flat ResNet18
+baseline reaches only 0.5901, while the final stagewise ResNet18 reaches 0.6148.
 
 Stagewise does not maximise subtype macro-F1. Instead, it gives the best
 accuracy-oriented result: it improves lineage routing and final joint prediction.
@@ -454,6 +462,74 @@ the final accuracy-oriented submission.
 
 ---
 
+### Step 9 - Controlled flat ResNet18 baseline
+
+#### Pain point
+
+The stagewise model improved over earlier baselines, but we needed to check
+whether the gain came from the hierarchy itself or simply from other ingredients
+such as spatial features, weak augmentation, TTA, or the current spatial split.
+
+#### Change
+
+Train a flat 13-class ResNet18 baseline under the same conditions as the
+stagewise track:
+
+```text
+Backbone: ResNet18
+Task: direct flat 13-class subtype classification
+Split: same stagewise spatial train/val/test CSVs
+Feature branch: same 5-dim spatial neighbour features
+Augmentation: flip_only
+Class weights: inverse-sqrt
+Batch size: 128
+Evaluation: hflip TTA
+```
+
+Two checkpoint-selection rules were evaluated:
+
+```text
+macro-F1 selection -> prioritises rare-class balance
+accuracy selection -> prioritises final per-sample accuracy
+```
+
+#### Expected effect
+
+If hierarchy is not genuinely useful, a flat ResNet18 with the same split,
+spatial features, and evaluation setup should reach a similar final accuracy to
+the stagewise model.
+
+#### Actual effect
+
+| Model | Selection | Test Acc | Lineage Acc | Lineage Macro-F1 | Subtype Macro-F1 | ECE |
+|---|---|---:|---:|---:|---:|---:|
+| Flat ResNet18 spatial | macro-F1 | 0.5849 | 0.7499 | 0.6996 | **0.3587** | 0.0476 |
+| Flat ResNet18 spatial | accuracy | 0.5901 | 0.7480 | 0.6958 | 0.3100 | 0.0394 |
+| Final stagewise ResNet18 | accuracy-oriented | **0.6148** | **0.7641** | **0.7226** | 0.3105 | **0.0246** |
+
+The accuracy-selected flat baseline improves overall accuracy slightly compared
+with the macro-F1-selected flat model, but it collapses several rare classes:
+
+| Class | Flat accuracy-selected F1 |
+|---|---:|
+| Prolif_Invasive_Tumor | 0.0000 |
+| Macrophages_1 | 0.0273 |
+| Macrophages_2 | 0.0091 |
+| Perivascular-Like | 0.0000 |
+
+The macro-F1-selected flat baseline keeps better rare-class coverage, but its
+test accuracy remains below the stagewise model.
+
+#### Verdict
+
+Keep stagewise. This controlled flat ResNet18 experiment is strong evidence that
+the hierarchy increases classifiability for the final accuracy-oriented task.
+Even when the flat model uses the same spatial split, same spatial features, and
+accuracy-based checkpoint selection, it remains 2.47 percentage points below the
+final stagewise ResNet18 result.
+
+---
+
 ## Final Model Decision
 
 The final selected stagewise ResNet18 recipe is:
@@ -488,16 +564,19 @@ minority-class trade-off experiment.
 
 1. Stagewise is useful because it aligns the model with the biological label
    hierarchy and reduces class competition inside each classifier.
-2. L1 routing is the main bottleneck. Improvements to L1, especially spatial
+2. The controlled flat ResNet18 baseline confirms that the hierarchy itself is
+   useful: with the same split, spatial features, augmentation, and TTA, flat
+   ResNet18 reaches 0.5901 accuracy while final stagewise reaches 0.6148.
+3. L1 routing is the main bottleneck. Improvements to L1, especially spatial
    features and multi-seed ensembling, translate directly into better E2E
    performance.
-3. Spatial neighbour features provide the strongest reproducible gain because
+4. Spatial neighbour features provide the strongest reproducible gain because
    they compensate for the limitation of single-cell crops.
-4. Calibration did not help. The current L1 ensemble is already well calibrated
+5. Calibration did not help. The current L1 ensemble is already well calibrated
    enough for the tested bias search.
-5. Rare-class weighting improves subtype macro-F1, but it trades away too much
+6. Rare-class weighting improves subtype macro-F1, but it trades away too much
    hierarchical accuracy.
-6. The remaining weak classes are mostly rare or morphologically ambiguous in
+7. The remaining weak classes are mostly rare or morphologically ambiguous in
    H&E: `Macrophages_2`, `Prolif_Invasive_Tumor`, and `Perivascular-Like`.
 
 ---
@@ -529,6 +608,25 @@ python run_evaluation.py --type 0 \
   --tta hflip \
   --batch-size 128 \
   --num-workers 8
+```
+
+The controlled flat ResNet18 baseline can be reproduced with:
+
+```bash
+bash scripts/train_flat_resnet_baseline.sh
+```
+
+This default command trains the accuracy-selected flat baseline and writes:
+
+```text
+saved_models/flat/resnet_spatial_baseline_accuracy
+results/flat/resnet_spatial_baseline_accuracy
+```
+
+The macro-F1-selected flat baseline can be reproduced with:
+
+```bash
+SELECTION_METRIC=macro_f1 bash scripts/train_flat_resnet_baseline.sh
 ```
 
 ---

@@ -1,7 +1,7 @@
-"""Flat 14-class classification config.
+"""Flat 13-class classification config.
 
 Re-exports pipeline.lib.config's project-level constants and adds a
-deterministic flat label encoding for the 14 clean classes.
+deterministic flat label encoding for the 13 clean classes.
 """
 from pipeline.lib import config as _baseline_config
 
@@ -11,7 +11,7 @@ for _name in dir(_baseline_config):
     globals()[_name] = getattr(_baseline_config, _name)
 del _name
 
-# Flat 14-class label encoding (deterministic order: by lineage, then by subtype within lineage).
+# Flat 13-class label encoding (deterministic order: by lineage, then by subtype within lineage).
 # Matches baseline's hierarchical label space, just flattened — making the comparison fair.
 FLAT_CLASS_NAMES = []
 LINEAGE_OFFSETS = {}
@@ -23,7 +23,7 @@ for _lin in LINEAGES:
     _running += len(SUBTYPE_MAP[_lin])
 del _lin, _sub, _running
 
-FLAT_NUM_CLASSES = len(FLAT_CLASS_NAMES)  # 14
+FLAT_NUM_CLASSES = len(FLAT_CLASS_NAMES)  # 13
 FLAT_NAME_TO_INDEX = {name: idx for idx, name in enumerate(FLAT_CLASS_NAMES)}
 
 

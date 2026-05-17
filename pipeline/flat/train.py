@@ -1,5 +1,4 @@
-"""Flat 14-class training loop. Single CE loss, AdamW + warmup-cosine,
-best-checkpoint selection by val macro F1.
+"""Flat 13-class training loop. Single CE loss, AdamW + warmup-cosine.
 """
 import time
 from pathlib import Path
@@ -10,6 +9,14 @@ from sklearn.metrics import f1_score
 from torch.optim.lr_scheduler import LambdaLR
 
 from pipeline.flat import config
+
+
+def _unpack_batch(batch, device):
+    if len(batch) == 2:
+        images, labels = batch
+        return images.to(device), None, labels.to(device)
+    images, spatial, labels = batch
+    return images.to(device), spatial.to(device), labels.to(device)
 
 
 def _build_scheduler(optimizer, train_loader, epochs, warmup_ratio):
@@ -44,10 +51,9 @@ def _evaluate(model, loader, device, class_weights=None, focal_gamma=0.0):
     n = 0
     all_preds, all_targets = [], []
     with torch.no_grad():
-        for images, labels in loader:
-            images = images.to(device)
-            labels = labels.to(device)
-            logits = model(images)
+        for batch in loader:
+            images, spatial, labels = _unpack_batch(batch, device)
+            logits = model(images, spatial=spatial)
             loss = _focal_ce(logits, labels, gamma=focal_gamma,
                              weight=class_weights)
             total_loss += loss.item() * images.size(0)
@@ -80,8 +86,12 @@ def train_flat(
     focal_gamma: float = 0.0,
     checkpoint_dir: Path = None,
     patience: int = 15,
+    selection_metric: str = "macro_f1",
 ):
-    """Train a flat classifier. Tracks best checkpoint by val macro F1."""
+    """Train a flat classifier. Tracks best checkpoint by val metric."""
+    if selection_metric not in {"macro_f1", "accuracy"}:
+        raise ValueError("selection_metric must be 'macro_f1' or 'accuracy'")
+
     checkpoint_dir = Path(checkpoint_dir or config.MODEL_ROOT)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
@@ -102,7 +112,7 @@ def train_flat(
     optimizer = torch.optim.AdamW(param_groups, weight_decay=weight_decay)
     scheduler = _build_scheduler(optimizer, train_loader, epochs, warmup_ratio)
 
-    best_f1 = -1.0
+    best_score = -1.0
     best_path = checkpoint_dir / "best_checkpoint.pt"
     last_path = checkpoint_dir / "last_checkpoint.pt"
     no_improve = 0
@@ -113,12 +123,11 @@ def train_flat(
         running, n_seen = 0.0, 0
         correct = 0
         t0 = time.time()
-        for step, (images, labels) in enumerate(train_loader, start=1):
-            images = images.to(device)
-            labels = labels.to(device)
+        for step, batch in enumerate(train_loader, start=1):
+            images, spatial, labels = _unpack_batch(batch, device)
 
             optimizer.zero_grad()
-            logits = model(images)
+            logits = model(images, spatial=spatial)
             loss = _focal_ce(
                 logits, labels,
                 gamma=focal_gamma,
@@ -160,19 +169,33 @@ def train_flat(
         torch.save({"epoch": epoch, "model_state": model.state_dict(),
                     "optimizer_state": optimizer.state_dict(),
                     "scheduler_state": scheduler.state_dict(),
-                    "history": history, "best_f1": best_f1}, last_path)
+                    "history": history,
+                    "selection_metric": selection_metric,
+                    "best_score": best_score,
+                    "best_f1": max((h["macro_f1"] for h in history), default=-1.0)}, last_path)
 
-        if val_metrics["macro_f1"] > best_f1:
-            best_f1 = val_metrics["macro_f1"]
+        score = val_metrics[selection_metric]
+        if score > best_score:
+            best_score = score
             no_improve = 0
             torch.save({"epoch": epoch, "model_state": model.state_dict(),
                         "optimizer_state": optimizer.state_dict(),
                         "scheduler_state": scheduler.state_dict(),
-                        "history": history, "best_f1": best_f1}, best_path)
-            print(f"  ✓ New best macro_f1={best_f1:.4f} → saved {best_path}", flush=True)
+                        "history": history,
+                        "selection_metric": selection_metric,
+                        "best_score": best_score,
+                        "best_f1": max((h["macro_f1"] for h in history), default=-1.0)}, best_path)
+            print(
+                f"  ✓ New best {selection_metric}={best_score:.4f} → saved {best_path}",
+                flush=True,
+            )
         else:
             no_improve += 1
-            print(f"  No improvement {no_improve}/{patience} (best_f1={best_f1:.4f})", flush=True)
+            print(
+                f"  No improvement {no_improve}/{patience} "
+                f"(best_{selection_metric}={best_score:.4f})",
+                flush=True,
+            )
             if no_improve >= patience:
                 print(f"Early stopping at epoch {epoch}.", flush=True)
                 break
