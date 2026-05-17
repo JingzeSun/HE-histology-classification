@@ -25,27 +25,25 @@ st.set_page_config(
 apply_style()
 render_sidebar()
 
-# Warm the three cold caches the Single-Image page touches:
-#   1. cell_class_map()     — walks Data/<lineage>/ folders (~100k crops)
-#   2. _centroid_lookup()   — parses cbr.csv + fits sklearn NearestNeighbors
-#   3. load_spatial_lookup()— builds the 5-dim kNN spatial feature dict
-#                              for ~168k cells (the slowest, ~13 s cold)
+# Warm the two cold caches the canned-demo right-side panel needs:
+#   1. _centroid_lookup()   — parses cbr.csv + fits sklearn NearestNeighbors
+#   2. cell_class_map()     — walks Data/<lineage>/ folders (~100k crops)
 #
-# All three are st.cache_resource / lru_cache so subsequent calls are
-# free across pages in the same session. If we don't trigger them here,
-# the first Single-Image prediction pays the combined ~19 s cost AFTER
-# the 1 s spinner ends — the headline + confidence number show fast
-# but the CAM overlay and right-side neighbour panel stall visibly.
-# Spinner is shown so the cold-start delay reads as "preparing" rather
-# than "frozen"; on subsequent reruns the caches hit instantly and the
-# spinner flashes for sub-millisecond.
+# Both are st.cache_resource / lru_cache so subsequent calls are free
+# across pages. Without this prewarm, the first canned prediction's
+# right-side neighbour panel stalls ~6 s after the 1 s replay spinner.
+#
+# Note: load_spatial_lookup() (the 5-dim kNN feature dict, ~13 s cold)
+# is intentionally NOT prewarmed here — it's only used by the real
+# E2E / stagewise predictor when spatial features are on, never by the
+# canned-demo replay path, so prewarming it would add 13 s to every
+# session for zero demo benefit. It loads lazily on the first real
+# prediction with spatial features enabled.
 try:
-    from app.core.model_loader import load_spatial_lookup
     from app.core.spatial_context import _centroid_lookup, cell_class_map
-    with st.spinner("Preparing spatial context + feature caches (one-time, ~20 s)…"):
+    with st.spinner("Preparing spatial context cache (one-time, ~6 s)…"):
         _centroid_lookup()
         cell_class_map()
-        load_spatial_lookup()
 except Exception:
     # Pre-warm is best-effort; never block app boot on it.
     pass
