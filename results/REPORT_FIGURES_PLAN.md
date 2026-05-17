@@ -70,62 +70,61 @@ indistinguishable under H&E, regardless of how the features were learnt."
 
 ---
 
-## Fig 4 — Per-class cross-model agreement (NEEDS RE-RUN)
+## Fig 4 — Per-class cross-model agreement (REFRESHED — v2)
 
 **Shows.** Stacked horizontal bar: for each of the 13 subtypes, what
 fraction of test cells fall into (≥1 model correct / all 3 same wrong /
 all 3 disagree wrong) when the same cells are run through three
-independently-trained models. The "≥1 model correct" green band shrinks
-for minorities, showing that the problem is data-side (cells are
-ambiguous), not architecture-side.
+independently-trained, deployment-grade models. The "≥1 model correct"
+green band collapses for immune minorities and Perivascular-Like,
+showing that the failure mode is data-side (the H&E signal carries no
+discriminator), not model-side.
 
-**Source — current draft (stale).** `results/findings/per_class_ambiguity.png`
-was generated from `agreement_per_class.csv` using the **old**
-flat_v2 + e2e_v4_aux + single-L1 stagewise triple. Needs re-running with
-the currently deployed best three:
+**Source.** `results/findings/per_class_ambiguity_v2.png`, generated
+from `results/findings/cross_model_agreement_test_v2/agreement_per_class.csv`.
+The 20,122-cell test agreement was computed across:
 
-```
-flat_v2                = saved_models/_hf_cache/.../flat_vit_v2/best_checkpoint.pt
-phikon_v7_full_ema     = saved_models/_hf_cache/.../phikon_v7_full_ema/best_checkpoint.pt
-stagewise 8-L1 ensemble= 8 L1 checkpoints (per scripts/run_stagewise_current_best.sh)
-                         + L2 heads in saved_models/stagewise_spatial/
-```
+* **flat_v2** — ViT-B/16 + linear head, no spatial features (acc 0.5427,
+  lineage F1 0.6552, subtype F1 0.3357 — single-checkpoint baseline)
+* **phikon_v7_full_ema** — Phikon ViT-B/16 + LoRA + 5-dim spatial + EMA
+  (hier 0.6107, lineage F1 0.6937, subtype F1 0.3067, ECE 0.005)
+* **stagewise_8L1** — 8-L1 ResNet18 ensemble + spatial features + soft
+  routing + hflip TTA (hier **0.6148**, lineage F1 **0.7226**, subtype
+  F1 0.3105, ECE **0.025**)
 
-Local cache is missing the 7 extra L1 checkpoints. **Action required:**
-sync `saved_models/stagewise_spatial*`, `saved_models/stagewise_l1_*` from
-the training server.
+**How it was produced.** Each model was first run with the new
+`--predictions-out` flag (added to `pipeline/{flat,e2e,stagewise}/...`)
+to dump per-cell (path, gt_flat, pred_flat) to NPZ. The three NPZs were
+then aggregated with `scripts/agreement_from_npz.py`, and the chart was
+plotted with `scripts/plot_consultation_figures.py::plot_per_class_ambiguity`
+(`source_dir='cross_model_agreement_test_v2', output_name='per_class_ambiguity_v2.png', n_models=3`).
+Full server-side recipe lives in commit `9b602f7` and `332d3b5`.
 
-**Command after sync** (single-L1 stagewise variant won't quite work; the
-agreement script's stagewise path takes a single 4-head directory. To use
-the 8-L1 ensemble, predict separately with each L1, vote/argmax, then
-feed predictions into the agreement aggregator. For Fig 4 the simpler
-approach is to call cross_model_agreement directly on the current best
-4-head stagewise dir if you don't want to plumb the ensemble through —
-the cross-model story is about which cells are universally wrong, not
-about which model is best.):
+**Key numbers.**
 
-```bash
-python scripts/cross_model_agreement.py \
-  --weights saved_models/_hf_cache/jsun0632--data3888-image-13/flat_vit_v2/best_checkpoint.pt \
-            saved_models/_hf_cache/jsun0632--data3888-image-13/phikon_v7_full_ema/best_checkpoint.pt \
-            saved_models/stagewise_spatial \
-  --names   flat_v2 phikon_ema stagewise \
-  --split   test \
-  --splits-dir pipeline/stagewise/splits \
-  --metadata-dir Data/metadata_code \
-  --output-dir results/findings/cross_model_agreement_test_v2
+| Aggregate           | v2 share  | comment                                       |
+|---                  |---:       |---                                            |
+| all_correct         | 46.52 %   | up from 41.2 % vs. old e2e_v4 / single-L1 stagewise triple |
+| all_same_wrong      | 19.84 %   | up from 16.7 % — stronger models agree more, including on wrong answers |
+| partial_agreement   | 22.89 %   | down — fewer "this one model gets it" rescues |
+| all_disagree_wrong  | 10.75 %   | down — fewer fluid-boundary cells             |
+| **irreducible (loose)** | **30.59 %** | **flat vs. old 30.5 % — the data-side floor is the same regardless of which 3 models you pick** |
 
-python scripts/plot_consultation_figures.py
-# rename per_class_ambiguity.png → per_class_ambiguity_v2.png if you want to keep the old one for comparison
-```
+Per-class headline: B_Cells 92.0 %, Macrophages_1 91.7 %, Macrophages_2
+91.2 %, Perivascular-Like 91.0 % ambiguity. Tumour subtypes are at
+9–13 % (DCIS_1 9.3 %, Invasive 10.5 %, DCIS_2 12.6 %).
 
-**Caption suggestion.** "Cross-model agreement on the 20,142-cell test
-split, three independently-trained architectures (flat ViT, Phikon ViT
-+ EMA, stagewise ResNet18). Bars are sorted by 'fraction of cells no
-model gets right'. Minorities (Macrophages_1/2, Perivascular-Like,
-B_Cells, Prolif_Invasive_Tumor) sit above 80 % ambiguity rate across
-all three architectures — strong evidence that the error is data-side,
-not model-side."
+**Caption suggestion.** "Cross-model agreement on the 20,122-cell test
+split across three independently-trained deployment-grade architectures
+(flat ViT v2, Phikon ViT-B/16 + EMA, stagewise ResNet18 with 8-L1
+ensemble). Bars are sorted by 'fraction of cells no model gets right'.
+Immune minorities and Perivascular-Like sit above 90 % ambiguity across
+all three architectures — the visual information needed to separate
+these subtypes is absent from H&E. Upgrading the three models to their
+deployed-best variants increases agreement and 'all-correct' share but
+leaves the cross-model irreducible floor at 30.6 % (vs. 30.5 % with the
+older, weaker triple), evidence that the failure mode is data-side
+rather than architecture-side."
 
 ---
 

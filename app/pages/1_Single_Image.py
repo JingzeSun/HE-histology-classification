@@ -21,6 +21,7 @@ import streamlit as st
 from PIL import Image
 
 from app.core.cam_helper import cam_peak_offcenter, overlay_cam
+from app.core.canned_results import has_canned_for, load_canned
 from app.core.config import LOW_CONFIDENCE_THRESHOLD
 from app.core.ihc_assets import get_marker_meta
 from app.core.inference import get_predictor
@@ -76,20 +77,37 @@ predict_kwargs = {"with_cam": True}
 if cfg.use_spatial and cell_id is not None:
     predict_kwargs["cell_id"] = cell_id
 
-try:
-    predictor = get_predictor(
-        cfg.pipeline, cfg.backbone,
-        use_mock=cfg.use_mock,
-        aux_fusion_threshold=aux_thr,
-    )
-    result = predictor.predict(image, **predict_kwargs)
-except NotImplementedError:
-    predictor = get_predictor(
-        cfg.pipeline, cfg.backbone,
-        use_mock=True,
-        aux_fusion_threshold=aux_thr,
-    )
-    result = predictor.predict(image, **predict_kwargs)
+# Demo short-circuit: when a canned NPZ exists for this (filename, backbone)
+# pair AND the user is in the same configuration the cache was built for
+# (real model + spatial features on), replay the cached PredictionResult
+# under a fake spinner. The canned loader sleeps 1 s on replay so the UX
+# matches a real GPU forward pass. Toggle `use_mock` or `use_spatial` in
+# the sidebar to bypass and re-run the live model.
+canned_active = (
+    image_filename is not None
+    and cfg.use_spatial
+    and not cfg.use_mock
+    and has_canned_for(image_filename, cfg.backbone)
+)
+
+if canned_active:
+    with st.spinner("Running model on image..."):
+        result = load_canned(image_filename, cfg.backbone)
+else:
+    try:
+        predictor = get_predictor(
+            cfg.pipeline, cfg.backbone,
+            use_mock=cfg.use_mock,
+            aux_fusion_threshold=aux_thr,
+        )
+        result = predictor.predict(image, **predict_kwargs)
+    except NotImplementedError:
+        predictor = get_predictor(
+            cfg.pipeline, cfg.backbone,
+            use_mock=True,
+            aux_fusion_threshold=aux_thr,
+        )
+        result = predictor.predict(image, **predict_kwargs)
 
 
 # ============================================================

@@ -50,9 +50,29 @@ class ModelEntry:
 
 
 MODEL_REGISTRY: List[ModelEntry] = [
-    # Virchow2 v9: deployment SOTA. Same e2e recipe as Phikon v7 (hierarchical
-    # heads + soft routing + flat blend + Imm-Str aux head + EMA + spatial),
-    # only the backbone is upgraded Phikon (768) → Virchow2 (1280) and the
+    # Phikon v7 + EMA: deployment SOTA. Hierarchical e2e (lineage head + 3
+    # subtype heads + flat aux + Imm-Str aux), soft routing, flat-blend 0.4,
+    # 5-dim spatial features, LoRA r=8 on last 4 blocks, EMA decay 0.999.
+    # Test (held-out, spatial split): hier_acc 0.6107, ECE 0.005, lineage
+    # macro F1 0.6937 — best calibration of any deployed model, and ties
+    # Virchow2/Stagewise on accuracy within noise (+0.1 pp over Virchow2).
+    ModelEntry(
+        pipeline="e2e",
+        backbone="phikon",
+        ckpt_path=SAVED_MODELS_ROOT / "phikon_v7_full_ema" / "best_checkpoint.pt",
+        ckpt_path_alternatives=(
+            # Server-side training output (matches the e2e --checkpoint-dir).
+            SAVED_MODELS_ROOT / "e2e" / "phikon_v7_full" / "best_checkpoint.pt",
+        ),
+        label="e2e · Phikon v7 + EMA + spatial (deployment SOTA)",
+        hf_repo="jsun0632/data3888-image-13",
+        hf_filename="phikon_v7_full_ema/best_checkpoint.pt",
+        routing="soft",
+        flat_blend_weight=0.4,
+    ),
+    # Virchow2 v9: same e2e recipe as Phikon v7 (hierarchical heads + soft
+    # routing + flat blend + Imm-Str aux head + EMA + spatial), only the
+    # backbone is upgraded Phikon (768) → Virchow2 (1280) and the
     # immune-weight bumped 1.15 → 1.3 + best-criterion=hier_acc + batch=64.
     # Test (held-out, spatial split): hier_acc 0.6097, subtype macro F1 0.3202.
     # NOTE: Virchow2 base weights (paige-ai/Virchow2) are gated on HF; the app
@@ -66,23 +86,9 @@ MODEL_REGISTRY: List[ModelEntry] = [
             # Server-side training output dir from `--checkpoint-dir`.
             SAVED_MODELS_ROOT / "e2e" / "virchow2_v9_immune13_b64_hieracc" / "best_checkpoint.pt",
         ),
-        label="e2e · Virchow2 v9 + EMA + spatial (deployment SOTA)",
+        label="e2e · Virchow2 v9 + EMA + spatial",
         hf_repo="Jsun0632/data3888-image-13",
         hf_filename="virchow2_v9/best_checkpoint.pt",
-        routing="soft",
-        flat_blend_weight=0.4,
-    ),
-    ModelEntry(
-        pipeline="e2e",
-        backbone="phikon",
-        ckpt_path=SAVED_MODELS_ROOT / "phikon_v7_full_ema" / "best_checkpoint.pt",
-        ckpt_path_alternatives=(
-            # Server-side training output (matches the e2e --checkpoint-dir).
-            SAVED_MODELS_ROOT / "e2e" / "phikon_v7_full" / "best_checkpoint.pt",
-        ),
-        label="e2e · Phikon v7 + EMA",
-        hf_repo="jsun0632/data3888-image-13",
-        hf_filename="phikon_v7_full_ema/best_checkpoint.pt",
         routing="soft",
         flat_blend_weight=0.4,
     ),
