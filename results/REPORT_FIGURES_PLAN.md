@@ -70,60 +70,68 @@ indistinguishable under H&E, regardless of how the features were learnt."
 
 ---
 
-## Fig 4 — Per-class cross-model agreement (REFRESHED — v2)
+## Fig 4 — Per-class cross-model agreement (REFRESHED — v3)
 
 **Shows.** Stacked horizontal bar: for each of the 13 subtypes, what
 fraction of test cells fall into (≥1 model correct / all 3 same wrong /
 all 3 disagree wrong) when the same cells are run through three
-independently-trained, deployment-grade models. The "≥1 model correct"
-green band collapses for immune minorities and Perivascular-Like,
-showing that the failure mode is data-side (the H&E signal carries no
-discriminator), not model-side.
+independently-trained, deployment-grade models that all use the
+ResNet18 + 5-dim spatial features backbone (or the foundation-model
+equivalent). The "≥1 model correct" green band collapses for immune
+minorities, Perivascular-Like, and Prolif_Invasive_Tumor — failure
+mode is data-side (the H&E signal carries no discriminator), not
+model-side.
 
-**Source.** `results/findings/per_class_ambiguity_v2.png`, generated
-from `results/findings/cross_model_agreement_test_v2/agreement_per_class.csv`.
+**Source.** `results/findings/per_class_ambiguity_v3.png`, generated
+from `results/findings/cross_model_agreement_test_v3/agreement_per_class.csv`.
 The 20,122-cell test agreement was computed across:
 
-* **flat_v2** — ViT-B/16 + linear head, no spatial features (acc 0.5427,
-  lineage F1 0.6552, subtype F1 0.3357 — single-checkpoint baseline)
+* **flat_resnet_spatial** — ResNet18 + 5-dim spatial features + hflip
+  TTA, macro-F1 checkpoint selection. Acc 0.5849, lineage F1 0.6996,
+  subtype F1 **0.3587**, ECE 0.048. Same backbone + same spatial split
+  as stagewise, so the comparison isolates the hierarchy.
 * **phikon_v7_full_ema** — Phikon ViT-B/16 + LoRA + 5-dim spatial + EMA
-  (hier 0.6107, lineage F1 0.6937, subtype F1 0.3067, ECE 0.005)
+  (hier 0.6107, lineage F1 0.6937, subtype F1 0.3067, ECE **0.005**)
 * **stagewise_8L1** — 8-L1 ResNet18 ensemble + spatial features + soft
   routing + hflip TTA (hier **0.6148**, lineage F1 **0.7226**, subtype
-  F1 0.3105, ECE **0.025**)
+  F1 0.3105, ECE 0.025)
 
-**How it was produced.** Each model was first run with the new
+**How it was produced.** Each model was first run with the
 `--predictions-out` flag (added to `pipeline/{flat,e2e,stagewise}/...`)
 to dump per-cell (path, gt_flat, pred_flat) to NPZ. The three NPZs were
 then aggregated with `scripts/agreement_from_npz.py`, and the chart was
 plotted with `scripts/plot_consultation_figures.py::plot_per_class_ambiguity`
-(`source_dir='cross_model_agreement_test_v2', output_name='per_class_ambiguity_v2.png', n_models=3`).
-Full server-side recipe lives in commit `9b602f7` and `332d3b5`.
+(`source_dir='cross_model_agreement_test_v3', output_name='per_class_ambiguity_v3.png', n_models=3`).
 
-**Key numbers.**
+**Key numbers (v3 vs v2 — swapping flat ViT v2 → flat ResNet+spatial).**
 
-| Aggregate           | v2 share  | comment                                       |
-|---                  |---:       |---                                            |
-| all_correct         | 46.52 %   | up from 41.2 % vs. old e2e_v4 / single-L1 stagewise triple |
-| all_same_wrong      | 19.84 %   | up from 16.7 % — stronger models agree more, including on wrong answers |
-| partial_agreement   | 22.89 %   | down — fewer "this one model gets it" rescues |
-| all_disagree_wrong  | 10.75 %   | down — fewer fluid-boundary cells             |
-| **irreducible (loose)** | **30.59 %** | **flat vs. old 30.5 % — the data-side floor is the same regardless of which 3 models you pick** |
+| Aggregate               | v2 share  | v3 share  | comment                            |
+|---                      |---:       |---:       |---                                 |
+| all_correct             | 46.52 %   | **50.43 %** | stronger flat lifts joint coverage +3.9 pp |
+| all_same_wrong          | 19.84 %   | 19.89 %   | unchanged — models agree on wrong, especially Prolif and Mac_2 |
+| partial_agreement       | 22.89 %   | 19.25 %   | down — fewer "one model rescues" cells |
+| all_disagree_wrong      | 10.75 %   | 10.43 %   | unchanged                          |
+| **irreducible (loose)** | **30.59 %** | **30.32 %** | **floor unchanged — data-side ceiling, not model-side** |
 
-Per-class headline: B_Cells 92.0 %, Macrophages_1 91.7 %, Macrophages_2
-91.2 %, Perivascular-Like 91.0 % ambiguity. Tumour subtypes are at
-9–13 % (DCIS_1 9.3 %, Invasive 10.5 %, DCIS_2 12.6 %).
+Per-class headline (v3): **Macrophages_2 96.7 %**, **Prolif_Invasive_Tumor
+95.9 %**, Perivascular-Like 91.0 %, B_Cells 89.9 %, Macrophages_1
+84.2 % ambiguity. Tumour subtypes ≤ 13 % (DCIS_1 8.7 %, Invasive
+10.2 %, DCIS_2 13.1 %). Stronger flat baseline doesn't rescue the
+hardest minorities — Mac_2 and Prolif both got *more* universally
+mis-classed in v3 because the flat ResNet now confidently agrees with
+phikon and stagewise on the same wrong call.
 
 **Caption suggestion.** "Cross-model agreement on the 20,122-cell test
 split across three independently-trained deployment-grade architectures
-(flat ViT v2, Phikon ViT-B/16 + EMA, stagewise ResNet18 with 8-L1
-ensemble). Bars are sorted by 'fraction of cells no model gets right'.
-Immune minorities and Perivascular-Like sit above 90 % ambiguity across
-all three architectures — the visual information needed to separate
-these subtypes is absent from H&E. Upgrading the three models to their
-deployed-best variants increases agreement and 'all-correct' share but
-leaves the cross-model irreducible floor at 30.6 % (vs. 30.5 % with the
-older, weaker triple), evidence that the failure mode is data-side
+(flat ResNet18 + spatial features, Phikon ViT-B/16 + EMA, stagewise
+ResNet18 with 8-L1 ensemble). Bars are sorted by 'fraction of cells no
+model gets right'. Macrophages_2, Prolif_Invasive_Tumor and the immune
+minorities sit above 90 % ambiguity across all three architectures —
+the visual information needed to separate these subtypes is absent
+from H&E. Upgrading the flat baseline from a plain ViT to a controlled
+ResNet+spatial variant (acc 0.54 → 0.58) raises the all-correct share
+to 50 % but leaves the cross-model irreducible floor at 30.3 % (vs.
+30.6 % previously), evidence that the failure mode is data-side
 rather than architecture-side."
 
 ---

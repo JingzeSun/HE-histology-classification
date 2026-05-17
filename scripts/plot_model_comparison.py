@@ -25,12 +25,16 @@ OUT.parent.mkdir(parents=True, exist_ok=True)
 
 MODELS = [
     {
-        "label": "Flat ViT v2\n(ImageNet)",
+        # Same backbone, spatial features, TTA as the stagewise track —
+        # the controlled flat baseline. Numbers from
+        # results/flat/resnet_spatial_baseline/evaluation_summary.txt
+        # (macro-F1 selection).
+        "label": "Flat ResNet18\n+ spatial (macro-F1)",
         "color": "#888888",
-        "hier_acc": 0.5427,
-        "lineage_f1": 0.6552,
-        "subtype_f1": 0.3357,
-        "ece": 0.0642,
+        "hier_acc": 0.5849,
+        "lineage_f1": 0.6996,
+        "subtype_f1": 0.3587,
+        "ece": 0.0476,
     },
     {
         "label": "Stagewise\nResNet18 8-L1",
@@ -105,8 +109,8 @@ def main() -> None:
         _bar_panel(ax, key, title, ylim, is_ece)
 
     fig.suptitle(
-        "Test-set comparison — image models cluster well below the molecular ceiling; "
-        "stagewise leads accuracy, Phikon EMA leads calibration",
+        "Test-set comparison — same backbone (ResNet18) + same spatial split: "
+        "hierarchy adds +3 pp acc over flat; molecular ceiling sits +15 pp above image best",
         fontsize=12.5, y=1.04,
     )
     # Footnote-style note for the gene-baseline split difference.
