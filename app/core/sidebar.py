@@ -57,7 +57,7 @@ def render_sidebar() -> AppConfig:
         "Off in deployed Phikon (already 0.6118 acc without it). "
         "Try 0.10–0.15 to defer Imm/Str ties to the aux head; >0.20 hurts Endothelial."
     )
-    use_spatial = st.sidebar.toggle("Spatial features", value=False)
+    use_spatial = st.sidebar.toggle("Spatial features", value=True)
     st.sidebar.caption(
         "On: extracts cell_id from filename, looks up 5-dim neighbourhood "
         "features in Data/metadata_code/cbr.csv, passes to phikon model "
