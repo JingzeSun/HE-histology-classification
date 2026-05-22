@@ -47,9 +47,17 @@ st.title("Single image")
 uploaded = st.file_uploader("Upload an image", type=["png", "jpg", "jpeg"])
 demo_dir = PROJECT_ROOT / "app" / "assets" / "demo_images"
 demo_files = sorted(demo_dir.rglob("*.png")) if demo_dir.exists() else []
+demo_rels = [str(p.relative_to(demo_dir)) for p in demo_files]
+# Pin a default demo to the top so the page renders something on first load
+# without forcing the user to scroll through the dropdown.
+DEFAULT_DEMO = str(Path("Invasive_Tumor") / "cell_100002_100.png")
+if DEFAULT_DEMO in demo_rels:
+    demo_rels = [DEFAULT_DEMO] + [r for r in demo_rels if r != DEFAULT_DEMO]
+demo_options = demo_rels + ["(none)"]
 demo_choice = st.selectbox(
     "Or pick a demo",
-    options=["(none)"] + [str(p.relative_to(demo_dir)) for p in demo_files],
+    options=demo_options,
+    index=0,
 )
 
 image: Image.Image | None = None
