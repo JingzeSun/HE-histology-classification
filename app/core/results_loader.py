@@ -26,7 +26,15 @@ def parse_summary(path: Path) -> Dict[str, float]:
 
 
 def list_eval_runs(results_root: Path) -> List[Path]:
-    """Find subdirs that contain an evaluation_summary.txt."""
+    """Find all subdirs (any depth) that contain an evaluation_summary.txt.
+
+    Runs are nested by pipeline family:
+        results/e2e/<run>/evaluation_summary.txt
+        results/stagewise/<run>/evaluation_summary.txt
+        results/flat/<run>/evaluation_summary.txt
+        results/gene_baseline/<variant>/<split>/evaluation_summary.txt
+        results/<top-level-run>/evaluation_summary.txt   (e.g. cellgraph_m2_test)
+    """
     if not results_root.exists():
         return []
-    return sorted(p.parent for p in results_root.glob("*/evaluation_summary.txt"))
+    return sorted(p.parent for p in results_root.rglob("evaluation_summary.txt"))

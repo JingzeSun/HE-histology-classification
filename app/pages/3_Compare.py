@@ -26,12 +26,24 @@ if not runs:
     st.caption(f"No runs in `{RESULTS_ROOT.relative_to(PROJECT_ROOT)}`.")
     st.stop()
 
-names = [r.name for r in runs]
-left_name = st.selectbox("Run A", names, index=0)
-right_name = st.selectbox("Run B", names, index=min(1, len(names) - 1))
+# Use the path relative to results/ as the display name so nested runs
+# (e2e/<run>, stagewise/<run>, gene_baseline/marker/test, ...) don't collide.
+names = [str(r.relative_to(RESULTS_ROOT)).replace("\\", "/") for r in runs]
+runs_by_name = dict(zip(names, runs))
 
-left = parse_summary(next(r for r in runs if r.name == left_name) / "evaluation_summary.txt")
-right = parse_summary(next(r for r in runs if r.name == right_name) / "evaluation_summary.txt")
+# Default A=Phikon SOTA, B=gene_baseline reference if both present —
+# gives users the most informative comparison out-of-the-box.
+def _idx(target: str, fallback: int) -> int:
+    for i, n in enumerate(names):
+        if target in n:
+            return i
+    return min(fallback, len(names) - 1)
+
+left_name = st.selectbox("Run A", names, index=_idx("phikon_v7_full_ema_test", 0))
+right_name = st.selectbox("Run B", names, index=_idx("gene_baseline/marker/test", 1))
+
+left = parse_summary(runs_by_name[left_name] / "evaluation_summary.txt")
+right = parse_summary(runs_by_name[right_name] / "evaluation_summary.txt")
 
 keys = sorted(set(left) | set(right))
 rows = []
@@ -41,3 +53,8 @@ for k in keys:
     delta = (b - a) if (a is not None and b is not None) else None
     rows.append({"metric": k, left_name: a, right_name: b, "Δ": delta})
 st.dataframe(rows, use_container_width=True, hide_index=True)
+
+st.caption(
+    f"Showing {len(runs)} evaluation runs from `results/`. "
+    "Each summary parses `key: value` lines; non-numeric fields are skipped."
+)
