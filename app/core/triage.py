@@ -61,30 +61,30 @@ def triage(
         return TriageVerdict(
             tier="green",
             icon="🟢",
-            label="High confidence — trust prediction",
+            label="High confidence",
             rationale=(
                 f"Top-1 probability {confidence:.0%} with a {margin:.0%} margin "
-                f"over the runner-up. Cell can be passed without manual review."
+                f"over the runner-up."
             ),
         )
     if confidence < low or margin < 0.10:
         return TriageVerdict(
             tier="red",
             icon="🔴",
-            label="Low confidence — manual review required",
+            label="Low confidence — ambiguous H&E morphology",
             rationale=(
                 f"Top-1 probability {confidence:.0%}, margin {margin:.0%}. "
-                f"This cell falls in the ~31 % of H&E-only-irreducible cases. "
-                f"See IHC suggestion below."
+                f"This cell falls in the H&E-irreducible region; an IHC follow-up "
+                f"is suggested below."
             ),
         )
     return TriageVerdict(
         tier="yellow",
         icon="🟡",
-        label="Medium confidence — quick verification",
+        label="Medium confidence",
         rationale=(
             f"Top-1 probability {confidence:.0%} with a {margin:.0%} margin. "
-            f"A glance-check is suggested but no full re-annotation."
+            f"Top-2 alternatives are close — see the per-class panel."
         ),
     )
 

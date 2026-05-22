@@ -150,6 +150,39 @@ def confidence_breakdown_figure(subtype_probs: np.ndarray):
     return fig
 
 
+def lineage_probability_donut(lineage_probs: Sequence[float]):
+    """Donut of lineage softmax probabilities. Slice = P(lineage).
+
+    Distinct from `spatial_lineage_pie`, which takes integer neighbour counts.
+    Order follows the canonical LINEAGES tuple.
+    """
+    import plotly.graph_objects as go
+
+    labels, values, colours = [], [], []
+    for lin, prob in zip(LINEAGES, lineage_probs):
+        p = float(prob)
+        if p <= 0:
+            continue
+        labels.append(f"{lin}  {p:.0%}")
+        values.append(p)
+        colours.append(LINEAGE_COLOURS[lin])
+
+    fig = go.Figure(go.Pie(
+        labels=labels, values=values, hole=0.5,
+        marker=dict(colors=colours, line=dict(color="white", width=2)),
+        textinfo="label",
+        sort=False,
+        hovertemplate="<b>%{label}</b><br>%{percent}<extra></extra>",
+    ))
+    fig.update_layout(
+        height=240, margin=dict(l=10, r=10, t=10, b=10),
+        showlegend=False,
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
 # ------------------------------------------------------------
 # Spatial pie chart
 # ------------------------------------------------------------

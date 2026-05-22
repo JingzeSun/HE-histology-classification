@@ -15,6 +15,7 @@ import streamlit as st
 from app.core.registry import MODEL_REGISTRY, list_available_models
 from app.core.sidebar import render_sidebar
 from app.core.style import apply_style
+from app.core.types import LINEAGES, NUM_SUBTYPES
 
 
 st.set_page_config(
@@ -54,8 +55,8 @@ available = list_available_models()
 total = len(MODEL_REGISTRY)
 
 c1, c2, c3 = st.columns(3)
-c1.metric("Lineages", "3")
-c2.metric("Subtypes", "14")
+c1.metric("Lineages", str(len(LINEAGES)))
+c2.metric("Subtypes", str(NUM_SUBTYPES))
 c3.metric("Checkpoints", f"{len(available)} / {total}")
 
 st.subheader("Models")
