@@ -55,7 +55,6 @@ DATA3888-image-13/
 ├── pca/                            PCA / t-SNE / UMAP feature-separability analyses
 ├── scripts/                        Cross-pipeline tools (compare_pipelines, cross_model_agreement, …)
 ├── results/                        Evaluation outputs: metrics, confusion matrices, CAMs
-├── latex_template/                 LaTeX report template (Overleaf-ready)
 ├── archive/                        Legacy / week-5 scripts kept for provenance
 │
 ├── requirements.txt                Core Python deps (torch installed by install.sh)
@@ -470,18 +469,14 @@ python -m app.scripts.sample_demo_images   # writes 3 crops per class into app/a
 
 | Figure | Producing script | Output |
 |---|---|---|
-| Fig 1 — Methods hierarchical pipeline diagram | hand-drawn (Excalidraw) | `latex_template/figures/fig1_hierarchical_pipeline.png` |
+| Fig 1 — Methods hierarchical pipeline diagram | hand-drawn (Excalidraw) | — |
 | Fig 2 — Model comparison table | `scripts/plot_model_comparison.py` | `results/findings/model_comparison.png` |
 | Fig 3 — PCA ViT vs Phikon (immune) | `pca/pca_evaluation.py` | `pca/plots/immune/12_phikon_vs_vit_scatter.png` |
 | Fig 4 — Cross-model agreement | `scripts/cross_model_agreement.py` → `scripts/plot_consultation_figures.py` | `results/findings/per_class_ambiguity_v3.png` |
 | Fig 5 — Gene vs image ceiling | `scripts/plot_gene_vs_image_ceiling.py` | `results/findings/gene_vs_image_ceiling.png` |
 | Appendix D — spatial ablation | `scripts/plot_phikon_spatial_ablation.py` | `results/findings/phikon_spatial_ablation.png` |
 | Appendix E — Score-CAM focus | `scripts/evaluate_cam_focus.py` | `results/findings/cam_focus_*/` |
-| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` (manual) | Table in `latex_template/sections/appendix/appendix_g.tex` |
-
-The full report sources are in [latex_template/](latex_template/) — drop
-the folder into Overleaf and compile `main.tex`. See
-[latex_template/README.md](latex_template/README.md) for that workflow.
+| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` (manual) | — |
 
 ---
 
