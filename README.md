@@ -187,16 +187,30 @@ Trains one shared backbone with a lineage head + 3 subtype heads + (optional)
 flat-13 auxiliary head + (optional) Immune-vs-Stromal focal head, EMA on
 parameters, and 5-dim spatial neighbour features.
 
+> **Foundation-model prerequisite.** When `--model foundation` is used,
+> `--foundation-checkpoint` is **required at training time** so the
+> backbone starts from the pretrained SSL prior (without it the encoder
+> is built with random weights — the script will run but the model
+> won't learn what you expect). For Phikon the easiest path is to point
+> the flag directly at the Hugging Face repo id and let `transformers`
+> auto-download it on first use; for AutoDL / offline machines, mirror
+> a snapshot once and point at the local directory.
+
 ```bash
+# (one-off) Cache the Phikon SSL weights locally to avoid re-downloading.
+huggingface-cli download owkin/phikon --local-dir pretrained/phikon
+
 # Reproduce the deployed Phikon v7 + EMA + spatial checkpoint
 python pipeline/e2e/run_train.py \
     --model foundation --foundation-name phikon \
+    --foundation-checkpoint ./pretrained/phikon \
     --epochs 30 --batch-size 32 \
     --lr 2e-4 --warmup-ratio 0.1 \
     --best-criterion hier_acc \
     --split-mode spatial --spatial-tile-size 1024 \
     --metadata-dir Data/metadata_code \
     --use-spatial-features \
+    --use-ema --ema-decay 0.999 \
     --flat-aux-weight 0.4 \
     --aux-immune-stromal-weight 0.5 --aux-focal-gamma 2.0 \
     --immune-weight 1.15 \
@@ -208,11 +222,29 @@ python pipeline/e2e/run_train.py \
     --output saved_models/e2e/phikon_v7_full/final_model.pt
 ```
 
+> If you'd rather skip the local snapshot, replace
+> `--foundation-checkpoint ./pretrained/phikon` with
+> `--foundation-checkpoint owkin/phikon` — `transformers.AutoModel`
+> will pull the weights through Hugging Face on the first run. Either
+> form works because `_load_phikon` accepts both a directory and a
+> repo id.
+
+The deployed `phikon_v7_full + EMA` recipe is a **full-backbone
+fine-tune** (no LoRA) plus EMA on the parameters. An earlier LoRA
+variant (`--lora-blocks 4 --lora-rank 8`) is logged in Appendix~F.1
+for comparison but did not become the deployed model. The stagewise
+Phikon ablation (`pipeline.stagewise.train --backbone phikon
+--foundation-checkpoint ./pretrained/phikon --lora-blocks 4`) is also
+detailed in `pipeline/stagewise/OPTIMIZATION_RUNBOOK.md`.
+
 **Key arguments** (run with `--help` for the full ~80-flag reference):
 
 | Flag | Default | Purpose |
 |---|---|---|
 | `--model {resnet,vit,mobilenet,foundation}` | `resnet` | Backbone. `foundation` + `--foundation-name {phikon,uni,virchow2}` picks a pathology SSL encoder |
+| `--foundation-checkpoint` | `None` | **Required at training time** when `--model foundation`. Accepts a local dir (`./pretrained/phikon`) or an HF repo id (`owkin/phikon`). Omitting it gives a random-init encoder — the script will still run but the model won't learn properly. |
+| `--use-ema` / `--ema-decay` | off / `0.999` | Maintain an exponential-moving-average copy of the parameters; the saved best checkpoint uses the EMA copy. Deployed Phikon recipe sets `--use-ema --ema-decay 0.999`. |
+| `--lora-blocks` / `--lora-rank` / `--lora-alpha` | `0` / `8` / `16.0` | LoRA on the last *N* foundation-backbone blocks. `--lora-blocks 0` = full fine-tune (the deployed Phikon v7 setting). Set `--lora-blocks 4` to reproduce the LoRA ablation in Appendix~F.1. |
 | `--epochs` / `--batch-size` / `--lr` | `12` / `16` / `2e-4` | Standard knobs (cosine LR + warmup) |
 | `--precision {fp32,bf16,fp16}` | `fp32` | `bf16` is ~2× faster on Ampere+ with identical metrics |
 | `--use-spatial-features` | off | Concatenates 5-dim kNN neighbourhood (local density, kNN distances, eccentricity) — required for the deployed Phikon recipe |
@@ -347,6 +379,7 @@ python pipeline/fix/run_train.py --config prolif_rescue   # see pipeline/fix/con
 python pipeline/e2e/run_evaluation.py \
     --weights saved_models/phikon_v7_full_ema/best_checkpoint.pt \
     --model foundation --foundation-name phikon \
+    --foundation-checkpoint ./pretrained/phikon \
     --split test \
     --split-mode spatial --metadata-dir Data/metadata_code \
     --use-spatial-features \
@@ -354,6 +387,11 @@ python pipeline/e2e/run_evaluation.py \
     --cam-count 6 \
     --save-dir results/e2e/phikon_v7_full_ema
 ```
+
+> `--foundation-checkpoint` is required for evaluation too (the
+> backbone skeleton has to be built before the trained state_dict can
+> be loaded into it). The same `./pretrained/phikon` directory used at
+> training time works, or use `owkin/phikon` as a repo-id shortcut.
 
 Outputs (under `--save-dir`): `confusion_lineage.png`,
 `confusion_subtype_<lineage>.png` (×3), `subtype_per_class.png`,
