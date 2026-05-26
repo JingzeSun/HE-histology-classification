@@ -1,367 +1,474 @@
-# DATA3888-image-13
+# DATA3888 — Image Group 13
 
-Hierarchical H&E cell-type classification project for DATA3888.  
-Two independent training pipelines are provided under `pipeline/baseline/` and `pipeline/stagewise/`.
+**Is a biologically informed hierarchical pipeline more suitable than a flat classifier for H&E breast cancer cell image classification?**
+
+This repository contains the full code for the DATA3888 interdisciplinary
+project: end-to-end and stagewise hierarchical H&E cell classifiers, a
+flat 13-class baseline, a 12-marker IHC-style gene baseline, the PCA /
+silhouette feature-separability analyses, and an interactive **Streamlit**
+demo app that wraps every deployed checkpoint behind a single UI.
+
+- 🌐 **Code repo:** <https://github.sydney.edu.au/jsun0632/DATA3888-image-13>
+- 🤗 **Model checkpoints (Hugging Face):** <https://huggingface.co/Jsun0632/data3888-image-13>
 
 ---
 
-## Project Structure
+## Table of contents
+
+1. [Repository layout](#1-repository-layout)
+2. [What's NOT in the repo](#2-whats-not-in-the-repo) — Data, checkpoints, foundation backbones
+3. [Setup & dependencies](#3-setup--dependencies)
+4. [Training pipelines](#4-training-pipelines)
+5. [Evaluation](#5-evaluation)
+6. [Running the Streamlit app](#6-running-the-streamlit-app)
+7. [Reproducing report figures](#7-reproducing-report-figures)
+
+---
+
+## 1. Repository layout
 
 ```
-pipeline/baseline/    End-to-end hierarchical training (ViT / ResNet18 / MobileNetV2)
-pipeline/stagewise/   Stagewise hierarchical training (5 chained classifiers)
-pipeline/lib/         Shared library: config, data loaders, evaluation, losses, etc.
-flat/                 Flat 14-class baseline classifier
-scripts/              Cross-pipeline tooling (compare_pipelines, download_data)
-archive/              Legacy scripts and Week-5 sample analysis
-requirements.txt      Shared Python dependencies (no torch — installed via install.sh)
-install.sh            Installs PyTorch (CUDA 12.8) + requirements
-Data/                 Cell-image dataset (not included in zip — upload separately)
-saved_models/         Trained model checkpoints
-results/              Evaluation outputs (metrics, CAMs, plots)
+DATA3888-image-13/
+├── app/                            Streamlit app (the deployed UI)
+│   ├── streamlit_app.py            Entry point — run via streamlit
+│   ├── pages/                      Multipage UI (Single Image / Batch / Compare / …)
+│   ├── core/                       Model registry, inference, caching, sidebar
+│   ├── assets/demo_images/         60 pre-bundled crops, 3 per class
+│   ├── requirements-app.txt        App-only Python deps
+│   └── README.md                   App-specific notes
+│
+├── pipeline/                       All training code lives here
+│   ├── e2e/                        End-to-end hierarchical (Phikon / Virchow2 / ViT / ResNet)
+│   │   ├── run_train.py            python pipeline/e2e/run_train.py …
+│   │   └── run_evaluation.py       python pipeline/e2e/run_evaluation.py …
+│   ├── stagewise/                  Stagewise: L1 lineage + 3 L2 subtype heads (ResNet18)
+│   │   ├── split.py                Build leakage-safe train/val/test CSVs
+│   │   ├── train.py                python -m pipeline.stagewise.train …
+│   │   └── e2e_test.py             python -m pipeline.stagewise.e2e_test …
+│   ├── flat/                       Flat 13-class baseline (ViT / ResNet)
+│   ├── fix/                        Rare-class "fix" models (Plan A — Prolif rescue)
+│   ├── gene_baseline/              12-marker IHC-style MLP — modality ceiling
+│   ├── baseline/                   Legacy single-script E2E (kept for repro)
+│   ├── cellgraph/                  Cell-graph experiments (exploratory)
+│   └── lib/                        Shared: config, data loaders, losses, eval, CAMs
+│
+├── pca/                            PCA / t-SNE / UMAP feature-separability analyses
+├── scripts/                        Cross-pipeline tools (compare_pipelines, cross_model_agreement, …)
+├── results/                        Evaluation outputs: metrics, confusion matrices, CAMs
+├── latex_template/                 LaTeX report template (Overleaf-ready)
+├── archive/                        Legacy / week-5 scripts kept for provenance
+│
+├── requirements.txt                Core Python deps (torch installed by install.sh)
+├── install.sh                      Bash setup: PyTorch CUDA 12.8 + requirements
+└── README.md                       This file
 ```
 
 ---
 
-## Quick Start
+## 2. What's NOT in the repo
 
-```bash
-# 1. Install dependencies (server — CUDA 12.8)
-bash install.sh
+These directories are deliberately **gitignored** because they are too
+large, are proprietary data, or are reproducible from the checkpoints on
+Hugging Face. **You will need to obtain them separately before running
+training or the app.**
 
-# 2. Upload the Data/ folder to the project root, then train
-```
-
----
-
-## Baseline (end-to-end)
-
-**Folder:** `pipeline/baseline/`  
-Trains a single model end-to-end with a two-level hierarchical loss: lineage head + per-lineage subtype heads.
-
-### Supported backbones
-| Flag | Model | Speed | VRAM |
-|---|---|---|---|
-| `--model resnet` | ResNet-18 | fastest | ~4 GB |
-| `--model mobilenet` | MobileNetV2 | fast | ~4 GB |
-| `--model vit` | ViT-B/16 | slow | ~10 GB |
-
----
-
-### Parameter reference
-| Argument | Default | Description |
+| Directory | Required for | How to obtain |
 |---|---|---|
-| `--model` | `resnet` | Backbone architecture |
-| `--epochs` | `12` | Maximum training epochs |
-| `--batch-size` | `16` | Samples per batch |
-| `--lr` | `2e-4` | Peak learning rate (cosine schedule) |
-| `--weight-decay` | `1e-4` | AdamW weight decay |
-| `--warmup-ratio` | `0.1` | Fraction of steps used for LR warmup |
-| `--grad-clip-norm` | `0.0` | Gradient clipping max norm (0 disables clipping) |
-| `--label-smoothing` | `0.0` | Label smoothing for CE/Focal losses |
-| `--focal-gamma` | `0.0` | Focal loss gamma (>0 enables focal loss, 0 keeps CE) |
-| `--patience` | `15` | Early-stop if val loss doesn't improve for N epochs |
-| `--best-criterion` | `weighted_f1` | Best checkpoint rule: `weighted_f1`, `weighted_acc`, or `loss` |
-| `--best-lineage-weight` | `0.5` | Lineage weight used in weighted best criterion |
-| `--best-subtype-weight` | `0.5` | Subtype weight used in weighted best criterion |
-| `--subtype-weight` | `1.0` | Global scale factor for all subtype head losses |
-| `--immune-weight` | `1.0` | Extra class weight for Immune lineage in lineage loss |
-| `--weight-<subtype>` | `1.0` | Per-class weight inside each lineage head's cross-entropy |
-| `--no-augment` | — | Use only resize+normalise (disable flip/rotate/jitter) |
-| `--subset` | `1.0` | Stratified fraction of training data (e.g. `0.1` = 10%) |
-| `--deferred-reweight-start` | `1` | Epoch to start applying class weights (deferred reweighting) |
-| `--deferred-reweight-ramp-epochs` | `0` | Ramp epochs from 1.0 to target weights (0 = step switch) |
-| `--multiscale-train` | off | Enable multi-scale train augmentation |
-| `--multiscale-sizes` | `192,224,256` | Candidate sizes for multi-scale augmentation |
-| `--crop-scale-min` | `0.8` | Min RandomResizedCrop scale when multi-scale is off |
-| `--crop-scale-max` | `1.0` | Max RandomResizedCrop scale when multi-scale is off |
-| `--dino-init` | — | Optional external ViT backbone checkpoint for initialisation |
-| `--split-mode` | `spatial` | Train/val split strategy: `spatial` (leakage-safe) or `random` |
-| `--spatial-tile-size` | `1024` | Spatial grouping tile size for `--split-mode spatial` |
-| `--metadata-dir` | `Data/metadata_code` | Metadata folder containing `cbr.csv` for spatial grouping |
-| `--split-export` | — | Optional CSV output path for resolved train/val split manifest |
-| `--resume` | — | Path to checkpoint to resume from |
-| `--checkpoint-dir` | `saved_models/` | Directory for saved checkpoints |
-| `--output` | auto | Path for final weight file |
-| `--hybrid` | — | Include hybrid-lineage classes in training |
+| `Data/` | Training, evaluation, app (canned demos use bundled crops) | Xenium breast-cancer H&E + cell-level metadata. Not redistributed — request via course staff or the Xenium dataset's original source (see `pipeline/gene_baseline/download_xenium.py` for the Xenium fetcher). |
+| `saved_models/` | Evaluation, app | Pull the deployed checkpoints from Hugging Face — see [§2.2](#22-checkpoints--from-hugging-face). The app's `model_loader.resolve_ckpt` will auto-pull on first launch. |
+| `pretrained/virchow2/` | E2E Virchow2 training / inference (optional) | Mirror `paige-ai/Virchow2` from Hugging Face. **Gated:** you must accept the license at <https://huggingface.co/paige-ai/Virchow2> and authenticate with `huggingface-cli login`. |
 
-**Checkpoint policy (current behaviour):**
-- `last_checkpoint.pt`: overwritten every epoch with latest state.
-- `best_checkpoint.pt`: updated by `--best-criterion` (default `weighted_f1`, lineage/subtype weights `0.5/0.5`).
-- Per-epoch `checkpoint_epoch*.pt` files are no longer written.
-- Final `--output` model is still saved at end of run.
+### 2.1 Expected `Data/` layout
 
-**Per-subtype weight flags** (all default `1.0`, higher = stronger penalty for misclassifying that class):  
-`--weight-invasive-tumor` `--weight-prolif-invasive-tumor` `--weight-dcis-1` `--weight-dcis-2`  
-`--weight-cd4-t-cells` `--weight-cd8-t-cells` `--weight-b-cells`  
-`--weight-macrophages-1` `--weight-macrophages-2`  
-`--weight-endothelial` `--weight-myoepi-acta2` `--weight-myoepi-krt15` `--weight-perivascular-like` `--weight-stromal`
-
----
-
-### Recommended run configurations
-
-#### 1. Quick sanity check — verify the pipeline runs end-to-end (~5 min)
-Use 10% of data, 3 epochs, no augmentation, small batch.
-```bash
-cd baseline
-python run_train.py \
-    --model resnet \
-    --epochs 3 \
-    --batch-size 32 \
-    --subset 0.1 \
-    --no-augment \
-    --patience 3 \
-    --checkpoint-dir saved_models/sanity
 ```
-> Expected: loss decreasing, no crashes. Accuracy will be low — this is only to confirm the pipeline works.
-
----
-
-#### 2. Quick training — fast result with reasonable accuracy (~30–60 min on GPU)
-ResNet-18, half the data, moderate epochs.
-```bash
-cd baseline
-python run_train.py \
-    --model resnet \
-    --epochs 15 \
-    --batch-size 64 \
-    --lr 2e-4 \
-    --subset 0.5 \
-    --patience 5 \
-    --checkpoint-dir saved_models/quick
+Data/
+├── B_Cells/              <PNG crops, ~224×224>
+├── CD4+_T_Cells/         (merged with CD8+_T_Cells into T_Cells at training time)
+├── CD8+_T_Cells/
+├── DCIS_1/               DCIS_2/
+├── Endothelial/
+├── Invasive_Tumor/       Prolif_Invasive_Tumor/  (Prolif in some loaders)
+├── Macrophages_1/        Macrophages_2/
+├── Myoepi_ACTA2+/        Myoepi_KRT15+/
+├── Perivascular-Like/    Stromal/
+├── B_Cells/  …           plus minority classes (IRF7+_DCs, LAMP3+_DCs, Mast_Cells, hybrids — excluded by default)
+├── Unlabeled/            (excluded)
+├── xenium_rep1/          GSM7780153_Post-Xenium_HE_Rep1.ome.tif (raw whole-slide)
+└── metadata_code/
+    ├── cbr.csv                 Cell-by-region table — coords, area, marker counts (REQUIRED for spatial split + 5-dim spatial features)
+    ├── cell_boundaries.csv
+    └── 41467_2023_43458_MOESM4_ESM.xlsx
 ```
-> Good for rapid iteration when testing a new idea before committing to a full run.
 
----
+### 2.2 Checkpoints — from Hugging Face
 
-#### 3. Medium training — balanced quality vs. time (~2–4 h on GPU)
-Full data, standard epochs, augmentation on.
+The full deployment set is mirrored at
+<https://huggingface.co/Jsun0632/data3888-image-13>:
+
+| Folder in HF repo | Local path used by `app/core/registry.py` | What it is | Test hier-acc | Notes |
+|---|---|---|---:|---|
+| `phikon_v7_full_ema/best_checkpoint.pt` | `saved_models/phikon_v7_full_ema/` | E2E · Phikon ViT-B + EMA + 5-dim spatial · soft routing · flat-blend 0.4 | **0.611** | Deployment SOTA — best calibration (ECE 0.005) |
+| `virchow2_v9/best_checkpoint.pt` | `saved_models/virchow2_v9/` | E2E · Virchow2 ViT-H/14 + EMA + spatial | 0.610 | Needs gated Virchow2 base weights |
+| `stagewise_resnet_spatial/{l1_lineage,l2_tumour,l2_immune,l2_stromal}/best_checkpoint.pt` | `saved_models/stagewise_spatial/<task>/` | Stagewise ResNet18 + spatial features | 0.608 | 4 chained checkpoints, all needed |
+| `stagewise_resnet/…` | `saved_models/stagewise/…` | Stagewise ResNet18 (no spatial) — earlier variant | 0.587 | Optional ablation |
+| `flat_vit_v2/best_checkpoint.pt` | `saved_models/flat/vit_b128_v2_weights/` | Flat 13-class ViT-B/16 baseline | 0.585 | Flat baseline (no hierarchy) |
+
+The Streamlit app **automatically downloads any missing checkpoint** from
+Hugging Face on first use (cached under `saved_models/_hf_cache/`). To
+warm the cache manually:
+
 ```bash
-cd baseline
-python run_train.py \
-    --model resnet \
-    --epochs 30 \
-    --batch-size 64 \
-    --lr 2e-4 \
-    --warmup-ratio 0.1 \
-    --patience 10 \
-    --checkpoint-dir saved_models/medium
+pip install huggingface_hub
+huggingface-cli download Jsun0632/data3888-image-13 \
+    --local-dir saved_models --local-dir-use-symlinks False
 ```
 
 ---
 
-#### 4. Deep training — maximum accuracy (~6–12 h on GPU)
-ViT-B/16, full data, more epochs, smaller batch (VRAM limit).
+## 3. Setup & dependencies
+
+Tested on **Ubuntu 22.04 + CUDA 12.8 + Python 3.10** (server) and
+**Windows 11 + Python 3.12** (local CPU dev).
+
+### 3.1 One-shot install (Linux + CUDA)
+
 ```bash
-cd baseline
-python run_train.py \
-    --model vit \
-    --epochs 50 \
-    --batch-size 32 \
-    --lr 1e-4 \
-    --warmup-ratio 0.15 \
-    --patience 15 \
-    --checkpoint-dir saved_models/deep_vit
+bash install.sh
 ```
-> ViT needs more warmup and a lower LR than ResNet. Expect best overall subtype accuracy.
+
+This installs PyTorch (CUDA 12.8 wheels), the rest of `requirements.txt`,
+and creates empty `saved_models/`, `results/`, `Data/` directories.
+
+### 3.2 Manual install (any platform)
+
+```bash
+# 1. PyTorch — pick the wheel that matches your CUDA / OS / CPU.
+#    See https://pytorch.org/get-started/locally/. Examples:
+#       CUDA 12.8:  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#       CPU only:   pip install torch torchvision
+pip install torch torchvision
+
+# 2. Core deps (training + analysis + tests)
+pip install -r requirements.txt
+
+# 3. App-only extras (only if you plan to run the Streamlit app)
+pip install -r app/requirements-app.txt
+```
+
+### 3.3 Dependency cheat-sheet
+
+| Workload | Deps file | Key packages |
+|---|---|---|
+| Pipeline training / evaluation | `requirements.txt` + `torch` | `torch`, `torchvision`, `timm`, `transformers<5`, `huggingface_hub`, `safetensors`, `scikit-learn`, `scikit-image`, `opencv-python`, `pandas`, `matplotlib`, `tqdm` |
+| Streamlit app | `app/requirements-app.txt` (in addition to `requirements.txt`) | `streamlit≥1.32`, `plotly≥5.18`, `pillow≥10`, `matplotlib≥3.7`, `huggingface_hub≥0.20` |
+| Gene baseline (Xenium fetch) | `requirements.txt` | `remotezip` (for streaming the Xenium ZIP), `pandas`, `scikit-learn` |
+| Report (DOCX generation) | `requirements.txt` | `python-docx` |
+| Tests | `requirements.txt` | `pytest` |
 
 ---
 
-#### 5. Class-imbalance tuning — boost rare/hard classes
-Apply higher weights to classes known to be hard (CD4+ T-cells F1≈0.23, Perivascular-Like recall≈12%, B-cells F1≈0.31 at baseline).
+## 4. Training pipelines
+
+Every training script is launchable from the **project root**. Some take
+plain `python <script>`, others must be run with `python -m
+pipeline.<pkg>.<module>` so the relative imports inside the package
+resolve. The choice below matches each script's docstring.
+
+### 4.1 End-to-end hierarchical (`pipeline/e2e/`)  *— deployment SOTA*
+
+Trains one shared backbone with a lineage head + 3 subtype heads + (optional)
+flat-13 auxiliary head + (optional) Immune-vs-Stromal focal head, EMA on
+parameters, and 5-dim spatial neighbour features.
+
 ```bash
-cd baseline
-python run_train.py \
-    --model resnet \
-    --epochs 30 \
-    --batch-size 64 \
-    --immune-weight 1.5 \
-    --subtype-weight 1.5 \
-    --weight-cd4-t-cells 2.0 \
-    --weight-b-cells 2.0 \
+# Reproduce the deployed Phikon v7 + EMA + spatial checkpoint
+python pipeline/e2e/run_train.py \
+    --model foundation --foundation-name phikon \
+    --epochs 30 --batch-size 32 \
+    --lr 2e-4 --warmup-ratio 0.1 \
+    --best-criterion hier_acc \
+    --split-mode spatial --spatial-tile-size 1024 \
+    --metadata-dir Data/metadata_code \
+    --use-spatial-features \
+    --flat-aux-weight 0.4 \
+    --aux-immune-stromal-weight 0.5 --aux-focal-gamma 2.0 \
+    --immune-weight 1.15 \
+    --deferred-reweight-start 5 --deferred-reweight-ramp-epochs 3 \
+    --weight-prolif-invasive-tumor 7.0 \
+    --weight-macrophages-2 5.5 \
     --weight-perivascular-like 2.5 \
-    --weight-macrophages-1 1.5 \
-    --weight-macrophages-2 1.5 \
-    --patience 12 \
-    --checkpoint-dir saved_models/weighted
-```
-> Increase `--immune-weight` when Immune lineage recall is poor. Increase per-subtype weights for
-> classes with consistently low F1. Avoid going above 3× — too high causes the head to ignore other classes.
-
----
-
-#### 6. Resume a previous run
-```bash
-cd baseline
-python run_train.py \
-    --model resnet \
-    --epochs 50 \
-    --batch-size 64 \
-    --resume saved_models/medium/best_checkpoint.pt \
-    --checkpoint-dir saved_models/medium_resumed
+    --checkpoint-dir saved_models/e2e/phikon_v7_full \
+    --output saved_models/e2e/phikon_v7_full/final_model.pt
 ```
 
----
+**Key arguments** (run with `--help` for the full ~80-flag reference):
 
-#### 6.1 Leakage-safe split (recommended)
-Use coordinate metadata to keep nearby cells in the same split.
-```bash
-cd baseline
-python run_train.py \
-    --model vit \
-    --head linear \
-    --epochs 20 \
-    --batch-size 32 \
-    --split-mode spatial \
-    --spatial-tile-size 1024 \
-    --metadata-dir ../Data/metadata_code \
-    --split-export ../results/splits/vit_linear_spatial.csv \
-    --checkpoint-dir ../saved_models/e2e_vit_linear \
-    --output ../saved_models/e2e_vit_linear/final_model.pt
-```
-
----
-
-#### 7. Ablation — single variable change
-Use `--subset 0.3` + `--no-augment` to hold everything constant while changing one hyperparameter.
-```bash
-# Compare subtype-weight values quickly
-python run_train.py --model resnet --epochs 10 --subset 0.3 --no-augment --subtype-weight 0.5 --checkpoint-dir saved_models/ablate_sw0.5
-python run_train.py --model resnet --epochs 10 --subset 0.3 --no-augment --subtype-weight 1.5 --checkpoint-dir saved_models/ablate_sw1.5
-python run_train.py --model resnet --epochs 10 --subset 0.3 --no-augment --subtype-weight 3.0 --checkpoint-dir saved_models/ablate_sw3.0
-```
-
----
-
-### Evaluation
-```bash
-cd baseline
-python run_evaluation.py \
-    --model resnet \
-    --head linear \
-    --weights ../saved_models/medium/best_checkpoint.pt \
-    --batch-size 64 \
-    --split-mode spatial \
-    --metadata-dir ../Data/metadata_code \
-    --save-dir ../results/eval_resnet
-```
-
-**Evaluation parameter reference**
-
-| Argument | Default | Description |
+| Flag | Default | Purpose |
 |---|---|---|
-| `--model` | `resnet` | Backbone architecture to evaluate (`vit`, `mobilenet`, `resnet`) |
-| `--head` | `linear` | Subtype head architecture used at training time (`linear` or `mlp`) |
-| `--weights` | required | Path to model weight file (`.pt`) |
-| `--batch-size` | `16` | Validation batch size |
-| `--split-mode` | `spatial` | Validation split strategy (`spatial` recommended, or `random`) |
-| `--spatial-tile-size` | `1024` | Tile size for spatial split grouping |
-| `--metadata-dir` | `Data/metadata_code` | Metadata folder containing `cbr.csv` used by spatial split |
-| `--save-dir` | `results/plots` | Directory for metrics plots, confusion matrices, and CAM outputs |
-| `--cam-count` | `6` | Number of CAM visualisations to generate |
-| `--max-val-samples` | full validation set | Optional cap on validation samples for faster evaluation |
-| `--hybrid` | off | Evaluate with hybrid classes included |
+| `--model {resnet,vit,mobilenet,foundation}` | `resnet` | Backbone. `foundation` + `--foundation-name {phikon,uni,virchow2}` picks a pathology SSL encoder |
+| `--epochs` / `--batch-size` / `--lr` | `12` / `16` / `2e-4` | Standard knobs (cosine LR + warmup) |
+| `--precision {fp32,bf16,fp16}` | `fp32` | `bf16` is ~2× faster on Ampere+ with identical metrics |
+| `--use-spatial-features` | off | Concatenates 5-dim kNN neighbourhood (local density, kNN distances, eccentricity) — required for the deployed Phikon recipe |
+| `--use-shape-features` | off | +7-dim per-cell morphology (area, eccentricity, axis ratio) |
+| `--flat-aux-weight` | `0.0` | Aux 13-class flat head loss weight (0.4 in deployed model) |
+| `--aux-immune-stromal-weight` | `0.0` | Focal binary head to reduce Mac2↔Stromal confusion |
+| `--best-criterion {hier_acc,weighted_f1,minority_f1,loss}` | `weighted_f1` | `hier_acc` ≈ deployment metric |
+| `--deferred-reweight-{start,ramp-epochs}` | `1` / `0` | Class weights start uniform, ramp after epoch N |
+| `--weight-<class>` | `1.0` | Per-class CE weight (`--weight-macrophages-2`, `--weight-prolif-invasive-tumor`, …) |
+| `--split-mode {spatial,random}` | `spatial` | Leakage-safe spatial split needs `--metadata-dir Data/metadata_code` |
+| `--subset` | `1.0` | Fraction of training data — use `0.1` for fast smoke tests |
+| `--head {linear,mlp}` | `linear` | `mlp` = 2-layer GELU+Dropout head (deployed: linear) |
+| `--checkpoint-dir` / `--output` | — | Where `best_checkpoint.pt` / final weights are written |
 
-**Quick evaluation (faster, sampled validation set)**
+**Deps:** `requirements.txt` only.
+
+### 4.2 Stagewise hierarchical (`pipeline/stagewise/`)
+
+Three steps: build splits → train 4 independent classifiers → chain at
+inference time.
+
 ```bash
-cd baseline
-python run_evaluation.py \
-    --model vit \
-    --head linear \
-    --weights ../saved_models/deep_vit/best_checkpoint.pt \
-    --batch-size 32 \
+# Step 1 — leakage-safe spatial splits (writes pipeline/stagewise/splits/*.csv)
+python -m pipeline.stagewise.split \
     --split-mode spatial \
-    --metadata-dir ../Data/metadata_code \
-    --max-val-samples 2000 \
-    --cam-count 4 \
-    --save-dir ../results/eval_vit_quick
+    --metadata-dir Data/metadata_code \
+    --spatial-tile-size 1024
+
+# Step 2 — train all four hierarchy heads (L1 + 3 L2)
+python -m pipeline.stagewise.train \
+    --backbone resnet \
+    --augmentation flip_only \
+    --batch-size 128 --epochs 40 --patience 8 \
+    --l1-weight-scheme sqrt_inverse \
+    --l2-weight-scheme sqrt_inverse \
+    --output-dir saved_models/stagewise_spatial
+
+# Step 3 — chained inference + calibrated bias search
+python -m pipeline.stagewise.e2e_test \
+    --model-dir saved_models/stagewise_spatial \
+    --routing soft \
+    --target hierarchical_accuracy \
+    --tta hflip \
+    --save-dir results/stagewise/e2e_test
 ```
+
+**Key training args** (`pipeline.stagewise.train --help`):
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--backbone {resnet,vit,phikon}` | `resnet` | Recommended: `resnet` (the deployed stagewise model) |
+| `--tasks ...` | all 4 | Subset: `l1_lineage`, `l2_tumour`, `l2_immune`, `l2_stromal`, or `flat` for the optional flat-13 baseline |
+| `--batch-size` / `--epochs` / `--patience` | `128` / `40` / `8` | Stagewise recipe |
+| `--backbone-lr` / `--head-lr` | `1e-4` / `1e-3` | Differential LR |
+| `--augmentation {flip_only,full,none}` | `flip_only` | Mild aug — colour jitter hurts H&E |
+| `--l1-weight-scheme {none,sqrt_inverse,inverse}` | `sqrt_inverse` | Class-balancing for L1 |
+| `--l2-weight-scheme {none,sqrt_inverse,inverse}` | `sqrt_inverse` | Per-L2 head; deferred ramp inside the script |
+| `--immune-grad-clip-norm` | `0.0` | Immune L2 trains better without gradient clipping |
+| `--input-mode {full,…}` | `full` | Spatial/shape input variant selector |
+
+**Deps:** `requirements.txt` only.
+
+### 4.3 Flat 13-class baseline (`pipeline/flat/`)
+
+```bash
+python pipeline/flat/run_train.py \
+    --model vit --head linear \
+    --epochs 30 --batch-size 128 \
+    --lr 2e-4 --warmup-ratio 0.1 \
+    --augmentation flip_only \
+    --feature-set spatial \
+    --split-mode spatial --metadata-dir Data/metadata_code \
+    --cbr-path Data/metadata_code/cbr.csv \
+    --checkpoint-dir saved_models/flat/vit_b128_v2_weights
+```
+
+**Key args:** `--model {vit,resnet}`, `--head {linear,mlp}`,
+`--feature-set {none,spatial,spatial_shape}`,
+`--class-weights {none,inverse-sqrt}`.
+
+**Deps:** `requirements.txt` only.
+
+### 4.4 Gene marker baseline (`pipeline/gene_baseline/`)  *— modality ceiling*
+
+Trains a 12-marker IHC-style MLP using only the per-cell protein
+measurements (ER, PR, HER2, Ki67, CD3, CD20, CD68, CD163, CD31, αSMA,
+vimentin, panCK) from the Xenium bundle. This is the "what could H&E
+do if it carried marker information?" reference.
+
+```bash
+# Optional — pull the Xenium markers bundle if cbr.csv isn't already present
+python pipeline/gene_baseline/download_xenium.py
+
+# Train the MLP
+python pipeline/gene_baseline/run_train.py \
+    --variant marker \
+    --metadata-dir Data/metadata_code \
+    --epochs 60 --batch-size 256 --lr 1e-3 \
+    --output-dir saved_models/gene_baseline/marker_12
+```
+
+**Deps:** `requirements.txt` (uses `remotezip` for the Xenium fetcher).
+
+### 4.5 Rare-class "fix" models (`pipeline/fix/`)
+
+Plan A (Prolif rescue) cascade refinement experiments.
+
+```bash
+python pipeline/fix/run_train.py --config prolif_rescue   # see pipeline/fix/configs.py
+```
+
+**Deps:** `requirements.txt` only.
 
 ---
 
-## Hierarchical (stagewise)
+## 5. Evaluation
 
-**Folder:** `pipeline/stagewise/`
-Three-step stagewise pipeline that mirrors baseline's CLI style. Five flat
-classifiers are trained independently and chained at inference (L1 → L2). All
-three backbones (`resnet`, `vit`, `mobilenet`) are supported, the same as
-baseline.
+### 5.1 End-to-end (`pipeline/e2e/run_evaluation.py`)
 
-### Step 1 — Pre-split data
 ```bash
-cd hierarchical
-python prepare_splits.py --split-mode spatial --metadata-dir ../Data/metadata_code
+python pipeline/e2e/run_evaluation.py \
+    --weights saved_models/phikon_v7_full_ema/best_checkpoint.pt \
+    --model foundation --foundation-name phikon \
+    --split test \
+    --split-mode spatial --metadata-dir Data/metadata_code \
+    --use-spatial-features \
+    --batch-size 32 --num-workers 4 \
+    --cam-count 6 \
+    --save-dir results/e2e/phikon_v7_full_ema
 ```
 
-Generates `splits/` with train/val/test CSVs, label maps, and class weights for
-every model variant. Use `--split-mode random` to fall back to plain stratified
-shuffle (only for ablations — leakage-prone).
+Outputs (under `--save-dir`): `confusion_lineage.png`,
+`confusion_subtype_<lineage>.png` (×3), `subtype_per_class.png`,
+`metrics_summary.png`, `reliability_diagram.png`,
+`evaluation_summary.txt`, and Score-CAM overlays in `cams/`.
 
-### Step 2 — Train all five models
+Useful flags: `--model auto` (infer backbone from checkpoint),
+`--max-val-samples 2000` (quick eval), `--split val` (vs `test`),
+`--precision bf16` (faster).
+
+### 5.2 Stagewise (`pipeline.stagewise.e2e_test`)
+
 ```bash
-python run_train.py --backbone vit --models all --epochs 30 --batch-size 32 \
-    --checkpoint-dir ../saved_models/stagewise
+python -m pipeline.stagewise.e2e_test \
+    --model-dir saved_models/stagewise_spatial \
+    --routing soft --tta hflip \
+    --calibrate --target hierarchical_accuracy \
+    --save-dir results/stagewise/test_calibrated
 ```
 
-| `--models` token | Classes |
-|---|---:|
-| `flat`        | 14 |
-| `l1` / `l1_lineage` | 3 |
-| `l2-tumour`   | 4 |
-| `l2-immune`   | 5 |
-| `l2-stromal`  | 5 |
-| `all`         | trains all five |
+Produces the same set of plots and `evaluation_summary.txt` as the e2e
+evaluator. Add `--no-calibrate` for an uncalibrated baseline. Per-L1
+ensemble members can be passed via `--l1-checkpoints ckpt1.pt ckpt2.pt …`.
 
-Each task writes `best_checkpoint.pt`, `training_curves.png`, classification
-report, confusion matrix, and `train_summary.json` to
-`<checkpoint-dir>/<task>_<backbone>/`.
+### 5.3 Flat (`pipeline/flat/run_evaluation.py`)
 
-### Step 3 — Chained inference + evaluation
 ```bash
-python run_evaluation.py --backbone vit \
-    --checkpoint-dir ../saved_models/stagewise \
-    --save-dir ../results/stagewise_eval_vit
+python pipeline/flat/run_evaluation.py \
+    --weights saved_models/flat/vit_b128_v2_weights/best_checkpoint.pt \
+    --split test --split-mode spatial \
+    --metadata-dir Data/metadata_code \
+    --save-dir results/flat/vit_b128_v2_weights
 ```
 
-Produces the same outputs as `pipeline/baseline/run_evaluation.py`:
-`confusion_lineage.png`, `confusion_subtype_<lineage>.png` (×3),
-`subtype_per_class.png`, `metrics_summary.png`, `reliability_diagram.png`,
-`evaluation_summary.txt`, and Score-CAM overlays under `cams/`.
+### 5.4 Cross-pipeline agreement & comparison (`scripts/`)
 
-See [pipeline/stagewise/README.md](pipeline/stagewise/README.md) for the full CLI reference.
-
----
-
-## Compare the two pipelines
-
-Once both `pipeline/baseline/run_evaluation.py` and `pipeline/stagewise/run_evaluation.py` have
-written their summaries on the same test split, generate a side-by-side report:
+After at least two evaluations have written `predictions.npz`:
 
 ```bash
+# Build per-cell joint outcome across the three deployed models
+python scripts/cross_model_agreement.py \
+    --predictions \
+        results/flat/vit_b128_v2_weights/predictions.npz \
+        results/e2e/phikon_v7_full_ema/predictions.npz \
+        results/stagewise/test_calibrated/predictions.npz \
+    --output results/findings/cross_model_agreement_test_v3
+
+# Side-by-side report between any two pipelines
 python scripts/compare_pipelines.py \
-    --baseline-eval results/eval_vit \
-    --stagewise-eval results/stagewise_eval_vit \
-    --output results/comparison/vit_compare.md
+    --baseline-eval results/e2e/phikon_v7_full_ema \
+    --stagewise-eval results/stagewise/test_calibrated \
+    --output results/comparison/phikon_vs_stagewise.md
 ```
 
-This produces a Markdown table + CSV listing every shared metric, the delta, and
-which pipeline wins; it also stitches the two `confusion_lineage.png` images
-side-by-side for quick visual diff.
+**Deps:** `requirements.txt` only.
 
 ---
 
-## Data
+## 6. Running the Streamlit app
 
-The `Data/` folder is **not included** in the zip. Upload it separately before training.  
-Expected structure: `Data/<CellType>/<image>.png` — one sub-folder per cell type.
+The deployed UI demonstrates inference across all four registered
+checkpoints, Score-CAM attribution, neighbour-context inspection, batch
+mode, calibration / reliability views, and dataset exploration.
 
----
-
-## Environment
-
-Tested on Ubuntu 22.04, CUDA 12.8, Python 3.10.  
-Install dependencies:
 ```bash
-bash install.sh
+# 1. Make sure the app deps are installed
+pip install -r app/requirements-app.txt
+
+# 2. Launch from the project root (NOT from inside app/)
+python -m streamlit run app/streamlit_app.py
 ```
+
+> ⚠️ Always run from the project root. The entry point does
+> `sys.path.insert(0, PROJECT_ROOT)` so `from pipeline.… import …`
+> resolves; launching from `app/` breaks the imports.
+
+### 6.1 What the app needs
+
+| Resource | Where it looks | Behaviour if missing |
+|---|---|---|
+| `Data/` | Cell-class folders for the dataset-explore page and the neighbour-context panel | Single-image inference and CAMs still work via the bundled `app/assets/demo_images/`; explore page warns |
+| `Data/metadata_code/cbr.csv` | 5-dim spatial features at inference | App falls back to predictions without spatial features (used by the non-spatial flat baseline path) |
+| `saved_models/<entry>/best_checkpoint.pt` | Each entry in `app/core/registry.py` | Auto-pulled from <https://huggingface.co/Jsun0632/data3888-image-13> on first use; cached under `saved_models/_hf_cache/` |
+| `pretrained/virchow2/` *(optional)* | Local Virchow2 base mirror | If absent, the loader tries gated HF pull (needs `huggingface-cli login` + accepted license) |
+
+### 6.2 Sidebar mock mode
+
+If no checkpoint is on disk for the selected pipeline / backbone combo,
+the sidebar **"Use mock predictor"** toggle activates a deterministic
+fake predictor so you can click through every page without GPUs or
+weights. Useful for screenshots and CI.
+
+### 6.3 Tests
+
+```bash
+python -m pytest app/tests -q
+```
+
+22 contract tests cover registry behaviour, `PredictionResult` invariants
+(probability simplex, lineage↔subtype consistency), and the
+`evaluation_summary.txt` parser. All green without any trained
+checkpoint.
+
+### 6.4 Regenerating bundled demo crops
+
+```bash
+python -m app.scripts.sample_demo_images   # writes 3 crops per class into app/assets/demo_images/
+```
+
+---
+
+## 7. Reproducing report figures
+
+| Figure | Producing script | Output |
+|---|---|---|
+| Fig 1 — Methods hierarchical pipeline diagram | hand-drawn (Excalidraw) | `latex_template/figures/fig1_hierarchical_pipeline.png` |
+| Fig 2 — Model comparison table | `scripts/plot_model_comparison.py` | `results/findings/model_comparison.png` |
+| Fig 3 — PCA ViT vs Phikon (immune) | `pca/pca_evaluation.py` | `pca/plots/immune/12_phikon_vs_vit_scatter.png` |
+| Fig 4 — Cross-model agreement | `scripts/cross_model_agreement.py` → `scripts/plot_consultation_figures.py` | `results/findings/per_class_ambiguity_v3.png` |
+| Fig 5 — Gene vs image ceiling | `scripts/plot_gene_vs_image_ceiling.py` | `results/findings/gene_vs_image_ceiling.png` |
+| Appendix D — spatial ablation | `scripts/plot_phikon_spatial_ablation.py` | `results/findings/phikon_spatial_ablation.png` |
+| Appendix E — Score-CAM focus | `scripts/evaluate_cam_focus.py` | `results/findings/cam_focus_*/` |
+| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` (manual) | Table in `latex_template/sections/appendix/appendix_g.tex` |
+
+The full report sources are in [latex_template/](latex_template/) — drop
+the folder into Overleaf and compile `main.tex`. See
+[latex_template/README.md](latex_template/README.md) for that workflow.
+
+---
+
+## Citation / acknowledgements
+
+- Xenium / 10x Genomics single-cell H&E breast-cancer atlas (Pal et al., 2021)
+- Phikon — `owkin/phikon` (Filiot et al., 2023)
+- Virchow2 — `paige-ai/Virchow2` (Vorontsov et al., 2024) *— gated*
+- DATA3888 Interdisciplinary Project, USyd, 2025
