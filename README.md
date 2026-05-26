@@ -74,31 +74,39 @@ training or the app.**
 
 | Directory | Required for | How to obtain |
 |---|---|---|
-| `Data/` | Training, evaluation, app (canned demos use bundled crops) | Xenium breast-cancer H&E + cell-level metadata. Not redistributed — request via course staff or the Xenium dataset's original source (see `pipeline/gene_baseline/download_xenium.py` for the Xenium fetcher). |
+| `Data/` | Training, evaluation, app (canned demos use bundled crops) | Course-curated single-cell H&E crops distributed by the DATA3888 2025 unit coordinators on OneDrive (`Shila Ghazanfar / DATA3888_2025 / Image_Data / 100`). Not redistributed publicly — request access via course staff. The crops are pre-segmented and grouped by cell type; underlying tissue is from a 10x Genomics Xenium breast-cancer reference (Pal et al., 2021) but the segmentation, class labels and curation are course-internal, so do **not** try to substitute a freshly downloaded Xenium bundle. |
 | `saved_models/` | Evaluation, app | Pull the deployed checkpoints from Hugging Face — see [§2.2](#22-checkpoints--from-hugging-face). The app's `model_loader.resolve_ckpt` will auto-pull on first launch. |
 | `pretrained/virchow2/` | E2E Virchow2 training / inference (optional) | Mirror `paige-ai/Virchow2` from Hugging Face. **Gated:** you must accept the license at <https://huggingface.co/paige-ai/Virchow2> and authenticate with `huggingface-cli login`. |
 
 ### 2.1 Expected `Data/` layout
 
+The course-distributed bundle decompresses straight into this shape:
+
 ```
 Data/
-├── B_Cells/              <PNG crops, ~224×224>
-├── CD4+_T_Cells/         (merged with CD8+_T_Cells into T_Cells at training time)
+├── B_Cells/              one PNG per cell crop (folder name = ground-truth label)
+├── CD4+_T_Cells/         merged with CD8+_T_Cells into a single T_Cells class at training time
 ├── CD8+_T_Cells/
 ├── DCIS_1/               DCIS_2/
 ├── Endothelial/
-├── Invasive_Tumor/       Prolif_Invasive_Tumor/  (Prolif in some loaders)
+├── Invasive_Tumor/       Prolif_Invasive_Tumor/   (some older scripts spell it "Prolif…")
 ├── Macrophages_1/        Macrophages_2/
 ├── Myoepi_ACTA2+/        Myoepi_KRT15+/
 ├── Perivascular-Like/    Stromal/
-├── B_Cells/  …           plus minority classes (IRF7+_DCs, LAMP3+_DCs, Mast_Cells, hybrids — excluded by default)
+├── IRF7+_DCs/            LAMP3+_DCs/   Mast_Cells/   (rare classes — excluded by default)
+├── Stromal_and_T_Cell_Hybrid/   T_Cell_and_Tumor_Hybrid/   (hybrids — excluded)
 ├── Unlabeled/            (excluded)
-├── xenium_rep1/          GSM7780153_Post-Xenium_HE_Rep1.ome.tif (raw whole-slide)
+├── xenium_rep1/          GSM7780153_Post-Xenium_HE_Rep1.ome.tif (raw whole-slide, used only by exploratory tools)
 └── metadata_code/
-    ├── cbr.csv                 Cell-by-region table — coords, area, marker counts (REQUIRED for spatial split + 5-dim spatial features)
+    ├── cbr.csv                 Cell-by-region table: coords, area, marker counts. REQUIRED for the leakage-safe spatial split AND for the 5-dim spatial features.
     ├── cell_boundaries.csv
     └── 41467_2023_43458_MOESM4_ESM.xlsx
 ```
+
+The image-classification pipelines (`pipeline/e2e`, `pipeline/stagewise`,
+`pipeline/flat`) read **only** the PNG crops under `Data/<cell-type>/`
+plus `Data/metadata_code/cbr.csv`. The `xenium_rep1/` raw slide is
+optional — only used by archive / exploration scripts.
 
 ### 2.2 Checkpoints — from Hugging Face
 
@@ -290,24 +298,35 @@ python pipeline/flat/run_train.py \
 
 ### 4.4 Gene marker baseline (`pipeline/gene_baseline/`)  *— modality ceiling*
 
-Trains a 12-marker IHC-style MLP using only the per-cell protein
-measurements (ER, PR, HER2, Ki67, CD3, CD20, CD68, CD163, CD31, αSMA,
-vimentin, panCK) from the Xenium bundle. This is the "what could H&E
-do if it carried marker information?" reference.
+Trains a 12-marker IHC-style MLP on the per-cell protein measurements
+(ER, PR, HER2, Ki67, CD3, CD20, CD68, CD163, CD31, αSMA, vimentin,
+panCK). This is the "what could H&E do if it carried marker
+information?" reference reported in the paper.
+
+> ℹ️ The marker measurements are **not** part of the course-distributed
+> `Data/` bundle. They come from the original 10x Genomics Xenium Output
+> Bundle (cell-by-gene matrix + per-cell metadata) for the same tissue
+> the H&E crops were segmented from. The helper below streams just the
+> three files we need (`cell_feature_matrix.h5`, `cells.csv.gz`,
+> `gene_panel.json`) instead of the multi-GB full bundle.
 
 ```bash
-# Optional — pull the Xenium markers bundle if cbr.csv isn't already present
-python pipeline/gene_baseline/download_xenium.py
+# 1) Stream the markers from a Xenium Output Bundle ZIP URL
+python -m pipeline.gene_baseline.download_xenium \
+    --url <XENIUM_OUTPUT_BUNDLE_ZIP_URL> \
+    --out Data/xenium_markers
 
-# Train the MLP
+# 2) Train the 12-marker MLP
 python pipeline/gene_baseline/run_train.py \
     --variant marker \
     --metadata-dir Data/metadata_code \
+    --xenium-dir Data/xenium_markers \
     --epochs 60 --batch-size 256 --lr 1e-3 \
     --output-dir saved_models/gene_baseline/marker_12
 ```
 
-**Deps:** `requirements.txt` (uses `remotezip` for the Xenium fetcher).
+**Deps:** `requirements.txt` (`remotezip` is used by the fetcher; `h5py`
+must also be installed for the cell-feature matrix — `pip install h5py`).
 
 ### 4.5 Rare-class "fix" models (`pipeline/fix/`)
 
