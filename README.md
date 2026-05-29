@@ -329,9 +329,11 @@ python pipeline/flat/run_train.py \
 
 ### 4.4 Gene marker baseline (`pipeline/gene_baseline/`)  *— modality ceiling*
 
-Trains a 12-marker IHC-style MLP on the per-cell protein measurements
-(ER, PR, HER2, Ki67, CD3, CD20, CD68, CD163, CD31, αSMA, vimentin,
-panCK). This is the "what could H&E do if it carried marker
+Trains a 12-gene IHC-style MLP on per-cell Xenium transcript counts
+(TRAC + CD8A for T cells, MZB1 for B cells, CD68 for macrophages,
+PECAM1 + VWF for endothelium, ACTA2 + MYLK for myoepithelium /
+perivascular, KRT15 for basal, FOXA1 + GATA3 for luminal tumour,
+POSTN for stroma). This is the "what could H&E do if it carried marker
 information?" reference reported in the paper.
 
 > ℹ️ The marker measurements are **not** part of the course-distributed
