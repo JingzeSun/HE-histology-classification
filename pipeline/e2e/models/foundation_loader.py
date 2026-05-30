@@ -251,4 +251,12 @@ def load_foundation_encoder(name: str, checkpoint_path):
         )
     if checkpoint_path is None:
         return FOUNDATION_LOADERS[name](None)
-    return FOUNDATION_LOADERS[name](Path(checkpoint_path))
+    # Preserve HF repo-id strings (e.g. "owkin/phikon"): wrapping them in
+    # Path() rewrites the "/" to "\" on Windows, which makes
+    # AutoModel.from_pretrained reject them as an invalid repo id. Only
+    # convert to Path when the argument actually points at a local file/dir.
+    arg = checkpoint_path
+    if not isinstance(arg, Path):
+        as_path = Path(arg)
+        arg = as_path if as_path.exists() else checkpoint_path
+    return FOUNDATION_LOADERS[name](arg)
