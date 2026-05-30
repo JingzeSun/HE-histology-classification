@@ -42,6 +42,12 @@ METRICS = [("hier_acc", "Hierarchical acc."),
            ("subtype_f1", "Subtype macro-F1"),
            ("ece", "ECE (lower better)")]
 
+# ECE is written into the evaluation_summary.txt for the stagewise, flat and
+# gene runs, but the e2e (Phikon / Virchow2) evaluator wrote it only to
+# metrics_summary.png. Supply the deployed Phikon value from the report
+# (Table F.4 / metrics_summary.png) so the calibration column is complete.
+ECE_OVERRIDE = {"e2e · Phikon + EMA": 0.005}
+
 st.caption(
     "The four deployable models on the held-out spatial test split, with the "
     "12-marker gene baseline as the molecular ceiling. Numbers are read from "
@@ -51,6 +57,8 @@ data = {}
 for label, rel in RUNS.items():
     m = read_run_metrics(RESULTS_ROOT / rel / "evaluation_summary.txt")
     if m:
+        if "ece" not in m and label in ECE_OVERRIDE:
+            m["ece"] = ECE_OVERRIDE[label]
         data[label] = m
 
 if not data:
@@ -82,5 +90,7 @@ st.plotly_chart(fig, width="stretch")
 
 st.caption(
     "The image models cluster near 0.61 hierarchical accuracy; the gene "
-    "baseline reaches 0.77, quantifying the H&E modality ceiling. ECE is "
-    "recorded only for runs whose evaluator wrote it.")
+    "baseline reaches 0.77, quantifying the H&E modality ceiling. "
+    "ECE is parsed from each run's summary (stagewise / flat / gene); the "
+    "Phikon value (0.005) is taken from the report's calibration figure, and "
+    "the Virchow2 evaluator did not record one.")

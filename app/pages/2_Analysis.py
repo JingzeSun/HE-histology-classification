@@ -47,16 +47,27 @@ MODEL_LABELS = {
 }
 
 # Five H&E-irreducible confusion clusters (report Appendix G / Table 4).
+# Each: (name, member subtypes, members label, why H&E fails, resolving modality).
 CLUSTERS = [
-    ("1 · Tumour proliferation state", "Invasive_Tumor ↔ Prolif_Invasive_Tumor",
+    ("1 · Tumour proliferation state",
+     ["Invasive_Tumor", "Prolif_Invasive_Tumor"],
+     "Invasive_Tumor ↔ Prolif_Invasive_Tumor",
      "Mitotic phase, not a separate cell identity", "Ki67 / mitotic-figure detection"),
-    ("2 · Lymphocyte triad", "T_Cells ↔ B_Cells ↔ Macrophages_1",
+    ("2 · Lymphocyte triad",
+     ["T_Cells", "B_Cells", "Macrophages_1"],
+     "T_Cells ↔ B_Cells ↔ Macrophages_1",
      "Identity defined by surface markers, not morphology", "CD3 / CD20 / CD68 IHC"),
-    ("3 · Stromal-vascular continuum", "Endothelial ↔ Stromal ↔ infiltrating T_Cells",
+    ("3 · Stromal-vascular continuum",
+     ["Endothelial", "Stromal", "T_Cells"],
+     "Endothelial ↔ Stromal ↔ infiltrating T_Cells",
      "Elongated nuclei look identical in 2-D H&E sections", "CD31 vessel-lumen marker"),
-    ("4 · DCIS–myoepithelial duct", "DCIS_1, DCIS_2, Myoepi_ACTA2+, Myoepi_KRT15+",
+    ("4 · DCIS–myoepithelial duct",
+     ["DCIS_1", "DCIS_2", "Myoepi_ACTA2+", "Myoepi_KRT15+"],
+     "DCIS_1, DCIS_2, Myoepi_ACTA2+, Myoepi_KRT15+",
      "Four layers of one anatomical duct in a single crop", "Multi-label labelling / IHC"),
-    ("5 · Macrophages_2 'black hole'", "Macrophages_2 → every other class",
+    ("5 · Macrophages_2 'black hole'",
+     ["Macrophages_2"],
+     "Macrophages_2 → every other class",
      "M2 polarisation is marker-defined and morphologically diverse", "CD163 / CD206 IHC"),
 ]
 
@@ -180,13 +191,73 @@ with tab_subtype:
 
 # ============================================ Confusion clusters
 with tab_clusters:
-    st.subheader("Five H&E-irreducible confusion clusters")
+    st.subheader("How the five clusters emerge from the error distribution")
+    cl_model = st.radio("Model", model_disp, horizontal=True, key="cluster_model")
+    mi = model_disp.index(cl_model)
+    mpreds = preds[:, mi]
+    K = len(SUBTYPES_FLAT)
+
+    # Row-normalised confusion matrix for the selected model.
+    cm = np.zeros((K, K))
+    for t in range(K):
+        m = gt == t
+        if m.sum():
+            cm[t] = np.bincount(mpreds[m], minlength=K) / m.sum() * 100
+    hm = go.Figure(go.Heatmap(
+        z=cm, x=list(SUBTYPES_FLAT), y=list(SUBTYPES_FLAT),
+        colorscale="Blues", zmin=0, zmax=100, colorbar=dict(title="%")))
+    hm.update_layout(
+        height=560, xaxis_title="Predicted", yaxis_title="True",
+        yaxis_autorange="reversed", xaxis_tickangle=-45,
+        margin=dict(l=10, r=10, t=10, b=10))
+    st.plotly_chart(hm, width="stretch")
     st.caption(
-        "The errors above concentrate in five clusters that recur across "
-        "every architecture. Each maps to a biological relationship that "
-        "H&E morphology cannot resolve; the right column names the modality "
-        "that can.")
+        "Row-normalised confusion for the selected model (diagonal = recall). "
+        "The bright off-diagonal cells are the systematic confusions; grouped "
+        "by biology they form the five clusters below.")
+
+    # Decompose each cluster: of its member cells, how many are correct, how
+    # many are confused with another member of the same cluster, and how many
+    # escape the cluster entirely. Clusters 1-4 should hold together (high
+    # within-cluster confusion); cluster 5 should mostly escape.
+    st.markdown("**Each cluster's member cells, by where the model sends them**")
+    names, recall, intra, escape, rates = [], [], [], [], []
+    for cname, members, *_ in CLUSTERS:
+        idxs = [SUBTYPES_FLAT.index(x) for x in members]
+        m = np.isin(gt, idxs)
+        if not m.sum():
+            continue
+        p, t = mpreds[m], gt[m]
+        rec = float((p == t).mean()) * 100
+        ins = float(((p != t) & np.isin(p, idxs)).mean()) * 100
+        esc = float((~np.isin(p, idxs)).mean()) * 100
+        names.append(cname.split(" · ")[0])
+        recall.append(rec); intra.append(ins); escape.append(esc); rates.append(ins)
+    bars = go.Figure()
+    bars.add_bar(y=names, x=recall, orientation="h", name="correct (recall)",
+                 marker_color="#4caf80")
+    bars.add_bar(y=names, x=intra, orientation="h", name="confused within cluster",
+                 marker_color="#c0392b")
+    bars.add_bar(y=names, x=escape, orientation="h", name="escapes the cluster",
+                 marker_color="#e8a87c")
+    bars.update_layout(
+        barmode="stack", height=300, xaxis_title="Share of member cells (%)",
+        yaxis_autorange="reversed",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=10, r=10, t=30, b=10))
+    st.plotly_chart(bars, width="stretch")
+    st.caption(
+        "Clusters 1, 3 and 4 are genuine confusion blocks — most errors stay "
+        "inside the cluster (red). The lymphocyte triad (2) and Macrophages_2 "
+        "(5) instead leak out to Stromal/Tumour (orange), the cross-lineage "
+        "boundary the report flags as the hardest — Macrophages_2 escapes "
+        "essentially 100% of the time, the 'black hole' effect.")
+
+    rate_by_name = dict(zip(names, rates))
     st.dataframe(
-        [{"Cluster": c, "Members": m, "Why H&E cannot resolve it": b,
-          "Modality that resolves it": mod} for c, m, b, mod in CLUSTERS],
+        [{"Cluster": c,
+          "Within-cluster confusion": f"{rate_by_name.get(c.split(' · ')[0], 0):.1f}%",
+          "Members": mem_label, "Why H&E cannot resolve it": b,
+          "Modality that resolves it": mod}
+         for c, _members, mem_label, b, mod in CLUSTERS],
         width="stretch", hide_index=True)

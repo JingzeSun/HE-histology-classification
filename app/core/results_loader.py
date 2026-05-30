@@ -56,7 +56,11 @@ def read_run_metrics(summary_path: Path) -> Dict[str, float]:
         out["hier_acc"] = grab(r"^accuracy:\s*([0-9.eE+-]+)")
         out["lineage_f1"] = grab(r"^lineage_macro_f1:\s*([0-9.eE+-]+)")
         out["subtype_f1"] = grab(r"^macro_f1:\s*([0-9.eE+-]+)")
-    out["ece"] = grab(r"^ece(?:_lineage)?:\s*([0-9.eE+-]+)")
+    # ECE line is written as "ECE:" (e2e/stagewise/gene) or "ece:" (flat),
+    # so match case-insensitively.
+    m = re.search(r"^ece(?:_lineage)?:\s*([0-9.eE+-]+)", text, re.M | re.I)
+    if m:
+        out["ece"] = float(m.group(1))
     return {k: v for k, v in out.items() if v is not None}
 
 
