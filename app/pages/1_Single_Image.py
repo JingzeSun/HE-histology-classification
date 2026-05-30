@@ -81,7 +81,9 @@ if image_filename:
     from pipeline.lib.data_utils import extract_cell_id
     cell_id = extract_cell_id(Path(image_filename))
 
-aux_thr = cfg.aux_fusion_threshold if cfg.aux_fusion_on else 0.0
+# Aux Imm-Str fusion is off in the deployed Phikon model (no accuracy gain),
+# so it is not exposed in the UI; keep the inference path at its default.
+aux_thr = 0.0
 predict_kwargs = {"with_cam": True}
 # Only feed cell_id to the model when the user has enabled spatial features —
 # otherwise the model runs in image-only mode (zero spatial vector).

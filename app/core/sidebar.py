@@ -14,8 +14,6 @@ class AppConfig:
     pipeline: PipelineKind
     backbone: BackboneKind
     use_mock: bool
-    aux_fusion_on: bool
-    aux_fusion_threshold: float
     use_spatial: bool
 
     @property
@@ -49,14 +47,6 @@ def render_sidebar() -> AppConfig:
 
     st.sidebar.divider()
 
-    aux_fusion_on = st.sidebar.toggle("Aux fusion (Imm↔Str)", value=False)
-    aux_fusion_threshold = st.sidebar.slider(
-        "Threshold", 0.0, 0.30, 0.15, 0.01, disabled=not aux_fusion_on,
-    )
-    st.sidebar.caption(
-        "Off in deployed Phikon (already 0.6118 acc without it). "
-        "Try 0.10–0.15 to defer Imm/Str ties to the aux head; >0.20 hurts Endothelial."
-    )
     use_spatial = st.sidebar.toggle("Spatial features", value=True)
     st.sidebar.caption(
         "On: extracts cell_id from filename, looks up 5-dim neighbourhood "
@@ -68,8 +58,6 @@ def render_sidebar() -> AppConfig:
         pipeline=pipeline,
         backbone=backbone,
         use_mock=use_mock,
-        aux_fusion_on=aux_fusion_on,
-        aux_fusion_threshold=aux_fusion_threshold,
         use_spatial=use_spatial,
     )
     st.session_state["app_config"] = cfg
