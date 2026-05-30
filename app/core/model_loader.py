@@ -15,6 +15,50 @@ from .config import DEVICE, PROJECT_ROOT, SAVED_MODELS_ROOT
 from .registry import ModelEntry
 
 
+def _warm_pyplot() -> None:
+    """Import ``matplotlib.pyplot`` once, on a large-stack thread.
+
+    ``pipeline.e2e.run_evaluation`` does ``import matplotlib.pyplot`` at module
+    load (the app pulls it in only for a few checkpoint-introspection helpers).
+    That import builds matplotlib's property docstrings with a deeply recursive
+    regex, which overflows the smaller stack of a Streamlit script thread and
+    surfaces as ``RuntimeError: internal error in regular expression engine`` on
+    the very first model load (a later rerun succeeds because matplotlib is then
+    cached). Importing pyplot here on a 64 MB-stack thread loads it into
+    ``sys.modules`` cleanly, so the import inside ``run_evaluation`` becomes a
+    no-op cache hit on every code path.
+    """
+    import sys
+    import threading
+
+    if "matplotlib.pyplot" in sys.modules:
+        return
+
+    def _imp() -> None:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot  # noqa: F401
+
+    prev = threading.stack_size()
+    try:
+        threading.stack_size(64 * 1024 * 1024)
+        t = threading.Thread(target=_imp, name="warm-pyplot")
+        t.start()
+        t.join()
+    except (ValueError, RuntimeError):
+        pass
+    finally:
+        try:
+            threading.stack_size(prev)
+        except (ValueError, RuntimeError):
+            pass
+
+    # If the threaded import did not land (e.g. stack_size unsupported), fall
+    # back to a direct import so behaviour is no worse than before.
+    if "matplotlib.pyplot" not in sys.modules:
+        import matplotlib.pyplot  # noqa: F401
+
+
 # Cache strategy:
 #   - Inside Streamlit runtime (the app) → use st.cache_resource so the cache
 #     survives across reruns and shows a spinner.
@@ -183,6 +227,7 @@ def load_e2e_from_ckpt(ckpt_path_str: str) -> Any:
     the app doesn't need to track training flags per-checkpoint.
     """
     from pipeline.e2e.models import create_model
+    _warm_pyplot()
     from pipeline.e2e.run_evaluation import (
         _detect_spatial_dim_from_checkpoint,
         _extract_state_dict,
