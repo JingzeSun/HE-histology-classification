@@ -26,6 +26,19 @@ pca/features/**/image_paths.npy
 .ipynb_checkpoints/
 */.ipynb_checkpoints/
 
+# Report drafts, slides & their generators — not part of the code/pipeline.
+# (Already-tracked results/*.docx analysis outputs are unaffected.)
+*.docx
+*.pdf
+slides.txt
+slide_app_content_mockup.png
+QA_PREP.md
+scripts/docx_to_latex.py
+scripts/extract_docx_images.py
+scripts/make_slide_mockup.py
+scripts/update_results_section.py
+scripts/wc_tex.py
+
 # OS
 .DS_Store
 .claude

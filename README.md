@@ -11,6 +11,15 @@ demo app that wraps every deployed checkpoint behind a single UI.
 - 🌐 **Code repo:** <https://github.sydney.edu.au/jsun0632/DATA3888-image-13>
 - 🤗 **Model checkpoints (Hugging Face):** <https://huggingface.co/Jsun0632/data3888-image-13>
 
+> ### ▶️ Easiest way to reproduce: open [`reproduce.ipynb`](reproduce.ipynb)
+> A click-through notebook that runs the same steps documented below, in
+> order: **(optional) train** the E2E Phikon model, **pull checkpoints**
+> from Hugging Face if missing, **evaluate**, then **rebuild every report
+> figure — one figure per click**. Section 4 (the figures) needs **no
+> `Data/` and no checkpoints**: it regenerates them from the committed
+> result files. Just open the notebook from the repo root and run top to
+> bottom.
+
 ---
 
 ## Table of contents
@@ -515,6 +524,9 @@ filename:
 ```bash
 python scripts/make_all_figures.py
 ```
+
+> Prefer clicking? [`reproduce.ipynb`](reproduce.ipynb) Section 4 runs each
+> of these one figure at a time and shows it inline.
 
 This is the "click of a button" reproduction path: every number is read
 from a saved file under `results/` (each metric figure parses the relevant
