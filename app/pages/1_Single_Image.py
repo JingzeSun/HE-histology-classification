@@ -201,12 +201,12 @@ if neighbour_inline:
         st.caption("Neighbour lineage mix")
         st.plotly_chart(
             spatial_lineage_pie(neigh.lineage_counts),
-            use_container_width=True,
+            width="stretch",
         )
         st.caption("Spatial layout (target ★, 80 px circle)")
         st.plotly_chart(
             spatial_layout_figure(neigh),
-            use_container_width=True,
+            width="stretch",
         )
     st.warning(
         "🛰 **Score-CAM peak is off-centre — the model is paying attention to "
@@ -243,13 +243,13 @@ conf_left, conf_right = st.columns([2.2, 1])
 with conf_left:
     st.plotly_chart(
         confidence_breakdown_figure(result.subtype_probs_global),
-        use_container_width=True,
+        width="stretch",
     )
 with conf_right:
     st.caption("Lineage rollup")
     st.plotly_chart(
         lineage_probability_donut(result.lineage_probs),
-        use_container_width=True,
+        width="stretch",
     )
     top3 = np.argsort(-result.subtype_probs_global)[:3]
     st.caption("Top-3")
@@ -372,7 +372,7 @@ if not neighbour_inline:
             st.caption("Lineage mix among neighbours")
             st.plotly_chart(
                 spatial_lineage_pie(neigh.lineage_counts),
-                use_container_width=True,
+                width="stretch",
             )
         with map_col:
             st.caption(
@@ -381,7 +381,7 @@ if not neighbour_inline:
             )
             st.plotly_chart(
                 spatial_layout_figure(neigh),
-                use_container_width=True,
+                width="stretch",
             )
 
         if neigh.subtype_counts:

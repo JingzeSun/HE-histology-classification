@@ -25,6 +25,41 @@ def parse_summary(path: Path) -> Dict[str, float]:
     return out
 
 
+def read_run_metrics(summary_path: Path) -> Dict[str, float]:
+    """Normalise a run's metrics to a common 4-field schema across formats.
+
+    Returns ``{hier_acc, lineage_f1, subtype_f1, ece}`` (missing fields omitted).
+    Handles the hierarchical e2e/stagewise/gene layout (``Lineage metrics:`` /
+    ``Subtype metrics:`` / ``hierarchical_accuracy``) and the flat 13-class
+    layout (overall ``accuracy`` + ``macro_f1`` + ``lineage_macro_f1`` + ``ece``).
+    """
+    if not summary_path.exists():
+        return {}
+    text = summary_path.read_text(encoding="utf-8", errors="replace")
+    out: Dict[str, float] = {}
+
+    def grab(pattern: str):
+        m = re.search(pattern, text, re.M)
+        return float(m.group(1)) if m else None
+
+    if "Lineage metrics:" in text:  # hierarchical layout
+        def section_f1(header: str):
+            blk = re.search(re.escape(header) + r"(.*?)(?:\n\s*\n|\Z)", text, re.S)
+            if not blk:
+                return None
+            mm = re.search(r"macro_f1:\s*([0-9.eE+-]+)", blk.group(1))
+            return float(mm.group(1)) if mm else None
+        out["hier_acc"] = grab(r"hierarchical_accuracy:\s*([0-9.eE+-]+)")
+        out["lineage_f1"] = section_f1("Lineage metrics:")
+        out["subtype_f1"] = section_f1("Subtype metrics:")
+    else:                            # flat 13-class layout
+        out["hier_acc"] = grab(r"^accuracy:\s*([0-9.eE+-]+)")
+        out["lineage_f1"] = grab(r"^lineage_macro_f1:\s*([0-9.eE+-]+)")
+        out["subtype_f1"] = grab(r"^macro_f1:\s*([0-9.eE+-]+)")
+    out["ece"] = grab(r"^ece(?:_lineage)?:\s*([0-9.eE+-]+)")
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def list_eval_runs(results_root: Path) -> List[Path]:
     """Find all subdirs (any depth) that contain an evaluation_summary.txt.
 

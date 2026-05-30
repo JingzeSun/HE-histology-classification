@@ -69,4 +69,28 @@ rows = [
     }
     for m in MODEL_REGISTRY
 ]
-st.dataframe(rows, use_container_width=True, hide_index=True)
+st.dataframe(rows, width="stretch", hide_index=True)
+
+st.subheader("Runbook")
+st.markdown(
+    """
+Use the **Config** panel in the sidebar to pick the model that the live
+pages run with: a **pipeline** (e2e / stagewise / flat) and a **backbone**
+(Phikon, Virchow2, ResNet18, ViT). *Spatial features* adds the 5-dim
+neighbourhood branch used by the deployed models; *Mock* swaps in a
+deterministic fake predictor so the pages work without any checkpoint.
+
+The pages (left sidebar):
+
+- **Single Image** — the core demo. Upload a crop or pick a bundled one;
+  the selected model predicts lineage and subtype, with a Score-CAM
+  attribution map and the cell's spatial-neighbour context.
+- **Analysis** — cross-model agreement on the held-out test split: the
+  report's Figure 4, a per-subtype breakdown of where each model sends its
+  predictions, and the five H&E-irreducible confusion clusters. Reads
+  committed results; needs no data or checkpoints.
+- **Compare** — the four deployable models plus the gene-baseline ceiling,
+  side by side on hierarchical accuracy, lineage / subtype macro-F1 and ECE.
+- **Explore** — browse the dataset crops by class, and the PCA embeddings
+  (ViT vs Phikon) that motivate the immune modality ceiling.
+""")

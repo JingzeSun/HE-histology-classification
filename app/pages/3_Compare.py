@@ -1,4 +1,11 @@
-"""Compare two evaluation runs side by side."""
+"""Compare the deployable models on the held-out spatial test split.
+
+Only the four models that the app can actually run are shown (the four
+registry checkpoints), plus the 12-marker gene baseline as the molecular
+reference ceiling. Metrics are read from each run's committed
+evaluation_summary.txt and normalised to a common schema, so the flat
+ViT layout and the hierarchical layout line up.
+"""
 from __future__ import annotations
 
 import sys
@@ -8,53 +15,72 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import plotly.graph_objects as go
 import streamlit as st
 
 from app.core.config import RESULTS_ROOT
-from app.core.results_loader import list_eval_runs, parse_summary
+from app.core.results_loader import read_run_metrics
 from app.core.sidebar import render_sidebar
 from app.core.style import apply_style
-
 
 st.set_page_config(page_title="Compare", layout="wide")
 apply_style()
 render_sidebar()
-st.title("Compare")
+st.title("Compare models")
 
-runs = list_eval_runs(RESULTS_ROOT)
-if not runs:
-    st.caption(f"No runs in `{RESULTS_ROOT.relative_to(PROJECT_ROOT)}`.")
-    st.stop()
-
-# Use the path relative to results/ as the display name so nested runs
-# (e2e/<run>, stagewise/<run>, gene_baseline/marker/test, ...) don't collide.
-names = [str(r.relative_to(RESULTS_ROOT)).replace("\\", "/") for r in runs]
-runs_by_name = dict(zip(names, runs))
-
-# Default A=Phikon SOTA, B=gene_baseline reference if both present —
-# gives users the most informative comparison out-of-the-box.
-def _idx(target: str, fallback: int) -> int:
-    for i, n in enumerate(names):
-        if target in n:
-            return i
-    return min(fallback, len(names) - 1)
-
-left_name = st.selectbox("Run A", names, index=_idx("phikon_v7_full_ema_test", 0))
-right_name = st.selectbox("Run B", names, index=_idx("gene_baseline/marker/test", 1))
-
-left = parse_summary(runs_by_name[left_name] / "evaluation_summary.txt")
-right = parse_summary(runs_by_name[right_name] / "evaluation_summary.txt")
-
-keys = sorted(set(left) | set(right))
-rows = []
-for k in keys:
-    a = left.get(k)
-    b = right.get(k)
-    delta = (b - a) if (a is not None and b is not None) else None
-    rows.append({"metric": k, left_name: a, right_name: b, "Δ": delta})
-st.dataframe(rows, use_container_width=True, hide_index=True)
+# Curated: the four app-runnable models + the gene-baseline reference.
+# Display label -> evaluation_summary.txt directory (relative to results/).
+RUNS = {
+    "e2e · Phikon + EMA": "e2e/phikon_v7_full_ema_test",
+    "e2e · Virchow2 v9": "e2e/virchow2_v9_immune13_b64_hieracc_test",
+    "stagewise · ResNet18 + spatial": "stagewise/C_spatial_test",
+    "flat · ViT-B/16": "flat/vit_b128_v2_weights_test",
+    "gene baseline · 12 markers (reference)": "gene_baseline/marker/test",
+}
+METRICS = [("hier_acc", "Hierarchical acc."),
+           ("lineage_f1", "Lineage macro-F1"),
+           ("subtype_f1", "Subtype macro-F1"),
+           ("ece", "ECE (lower better)")]
 
 st.caption(
-    f"Showing {len(runs)} evaluation runs from `results/`. "
-    "Each summary parses `key: value` lines; non-numeric fields are skipped."
+    "The four deployable models on the held-out spatial test split, with the "
+    "12-marker gene baseline as the molecular ceiling. Numbers are read from "
+    "each run's committed `evaluation_summary.txt`.")
+
+data = {}
+for label, rel in RUNS.items():
+    m = read_run_metrics(RESULTS_ROOT / rel / "evaluation_summary.txt")
+    if m:
+        data[label] = m
+
+if not data:
+    st.warning("No committed evaluation summaries found for the curated runs.")
+    st.stop()
+
+# ---- normalised metric table
+rows = []
+for label, m in data.items():
+    row = {"model": label}
+    for key, disp in METRICS:
+        v = m.get(key)
+        row[disp] = round(v, 4) if v is not None else None
+    rows.append(row)
+st.dataframe(rows, width="stretch", hide_index=True)
+
+# ---- grouped bar chart over the three accuracy/F1 metrics
+labels = list(data.keys())
+fig = go.Figure()
+for key, disp in METRICS[:3]:
+    fig.add_bar(name=disp, x=labels, y=[data[l].get(key) for l in labels])
+fig.update_layout(
+    barmode="group", height=440, yaxis_title="Score", yaxis_range=[0, 1],
+    xaxis_tickangle=-20,
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    margin=dict(l=10, r=10, t=30, b=10),
 )
+st.plotly_chart(fig, width="stretch")
+
+st.caption(
+    "The image models cluster near 0.61 hierarchical accuracy; the gene "
+    "baseline reaches 0.77, quantifying the H&E modality ceiling. ECE is "
+    "recorded only for runs whose evaluator wrote it.")
