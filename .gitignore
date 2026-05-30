@@ -21,6 +21,8 @@ pca/features/**/cnn_features.npy
 pca/features/**/image_paths.npy
 # Jupyter
 *.ipynb
+# one-click reproduction notebook is tracked on purpose
+!reproduce.ipynb
 .ipynb_checkpoints/
 */.ipynb_checkpoints/
 

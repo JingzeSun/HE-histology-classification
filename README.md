@@ -507,16 +507,44 @@ python -m app.scripts.sample_demo_images   # writes 3 crops per class into app/a
 
 ## 7. Reproducing report figures
 
-| Figure | Producing script | Output |
+**The report figures regenerate from the committed result files — no
+`Data/`, no checkpoints, just `matplotlib`.** One command rebuilds them
+all and mirrors each into `latex_template/figures/` under its Overleaf
+filename:
+
+```bash
+python scripts/make_all_figures.py
+```
+
+This is the "click of a button" reproduction path: every number is read
+from a saved file under `results/` (each metric figure parses the relevant
+`evaluation_summary.txt` / `summary.json` via `scripts/_eval_io.py`, so the
+figures are generated *directly from the saved results*, not from
+hand-transcribed constants).
+
+| Figure | Producing script | Reads (committed) | Output |
+|---|---|---|---|
+| Fig 1 — Hierarchical pipeline diagram | `scripts/plot_pipeline_figure.py` | — (self-contained) | `latex_template/figures/fig1_hierarchical_pipeline.png` |
+| Fig 2 — Five-model comparison | `scripts/plot_model_comparison.py` | 5× `evaluation_summary.txt` / `summary.json` | `results/findings/model_comparison.png` |
+| Fig 4 — Cross-model agreement | `scripts/plot_consultation_figures.py` | `results/findings/*/agreement_per_class.csv`, `*/tau_sweep.csv` | `results/findings/per_class_ambiguity.png` |
+| Fig 5 — Gene vs image ceiling | `scripts/plot_gene_vs_image_ceiling.py` | gene + Phikon `evaluation_summary.txt` | `results/findings/gene_vs_image_ceiling.png` |
+| Appendix D — spatial ablation | `scripts/plot_phikon_spatial_ablation.py` | spatial / no-spatial `evaluation_summary.txt` | `results/findings/phikon_spatial_ablation.png` |
+
+The two figures below recompute from raw embeddings / model weights and
+are **not** part of the one-click build (their committed PNGs are used in
+the report as-is); regenerate them manually only if needed:
+
+| Figure | Producing script | Note |
 |---|---|---|
-| Fig 1 — Methods hierarchical pipeline diagram | hand-drawn (Excalidraw) | — |
-| Fig 2 — Model comparison table | `scripts/plot_model_comparison.py` | `results/findings/model_comparison.png` |
-| Fig 3 — PCA ViT vs Phikon (immune) | `pca/pca_evaluation.py` | `pca/plots/immune/12_phikon_vs_vit_scatter.png` |
-| Fig 4 — Cross-model agreement | `scripts/cross_model_agreement.py` → `scripts/plot_consultation_figures.py` | `results/findings/per_class_ambiguity_v3.png` |
-| Fig 5 — Gene vs image ceiling | `scripts/plot_gene_vs_image_ceiling.py` | `results/findings/gene_vs_image_ceiling.png` |
-| Appendix D — spatial ablation | `scripts/plot_phikon_spatial_ablation.py` | `results/findings/phikon_spatial_ablation.png` |
-| Appendix E — Score-CAM focus | `scripts/evaluate_cam_focus.py` | `results/findings/cam_focus_*/` |
-| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` (manual) | — |
+| Fig 3 — PCA ViT vs Phikon (immune) | `python pca/pca_evaluation.py --lineage immune --features-dir pca/features/immune_phikon --no-tsne` | Replots from the committed `pca/features/*.npy` coordinates |
+| Appendix E — Score-CAM focus | `scripts/evaluate_cam_focus.py` | Needs `Data/` + checkpoints to recompute the CAM overlays |
+| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` (manual) | Text analysis, no figure script |
+
+> Training and evaluation (§4–§5) reasonably require `Data/`, the
+> checkpoints, and a CUDA environment — per the unit's reproducibility
+> guidance, those may need environment/path adjustment. The **report
+> figures**, however, rebuild from saved results with the single command
+> above.
 
 ---
 
