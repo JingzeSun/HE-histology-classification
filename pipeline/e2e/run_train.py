@@ -32,10 +32,14 @@ def _parse_int_list(text: str):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Train hierarchical cell classifiers (end-to-end).")
-    parser.add_argument("--model", choices=["vit", "mobilenet", "resnet", "foundation"], default="resnet",
+    parser.add_argument("--model", choices=["vit", "mobilenet", "resnet", "foundation", "pixel"], default="resnet",
                         help="Backbone model to train. 'foundation' = pathology SSL encoder (UNI/Phikon/...) — "
                              "see models.foundation_loader for supported encoders. Requires --foundation-name "
-                             "and --foundation-checkpoint.")
+                             "and --foundation-checkpoint. 'pixel' = no learned vision (flatten the image → "
+                             "linear classifier). True baseline floor; size with --pixel-pool-size.")
+    parser.add_argument("--pixel-pool-size", type=int, default=0,
+                        help="Pixel model only. 0 = no pooling (full H*W*3 flatten); >0 = "
+                             "AdaptiveAvgPool2d(pool_size) before flatten (e.g. 32 → 3*32*32=3072 features).")
     parser.add_argument("--foundation-name", choices=["uni", "phikon", "virchow2"], default=None,
                         help="Which foundation model to use when --model foundation. Loaders are in "
                              "models.foundation_loader.")
@@ -45,6 +49,12 @@ def parse_args():
                         help="Fine-tune the foundation backbone instead of using it as a frozen feature extractor. "
                              "Default: backbone is frozen (linear-probe-style fast training).")
     parser.add_argument("--epochs", type=int, default=12, help="Number of training epochs.")
+    parser.add_argument("--image-size", type=int, default=config.IMAGE_SIZE,
+                        help="Input resolution (H=W) fed to the backbone. Default 224 matches "
+                             "all pretrained backbones' native size. Use 448 with --model foundation "
+                             "--foundation-name virchow2 to exploit ViT-H/14's 4× attention budget "
+                             "(32×32=1024 tokens vs 16×16=256 at 224). Requires --batch-size halved "
+                             "(VRAM scales quadratically with token count).")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for training and validation.")
     parser.add_argument("--num-workers", type=int, default=config.NUM_WORKERS,
                         help="DataLoader workers per loader. Affects only data loading speed; "
@@ -288,6 +298,7 @@ def _build_targeted_boosts(args) -> dict:
 
 def _build_loaders_from_args(args):
     return build_loaders(
+        image_size=args.image_size,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         include_hybrid=args.hybrid,
@@ -399,6 +410,8 @@ def main():
         subtype_ood_class=args.subtype_ood_class,
         spatial_late_dim=spatial_late_dim_arg,
         lineage_adapter_dim=args.lineage_adapter_dim,
+        image_size=args.image_size,
+        pixel_pool_size=args.pixel_pool_size,
     )
     # Step 1 — LoRA on foundation backbone (no-op for vit/mobilenet/resnet).
     if args.lora_blocks > 0:

@@ -44,7 +44,10 @@ from pipeline.e2e.models import create_model  # noqa: E402
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate hierarchical cell classifiers.")
-    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet", "foundation"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint. Pass 'foundation' explicitly together with --foundation-name and --foundation-checkpoint.")
+    parser.add_argument("--model", choices=["auto", "vit", "mobilenet", "resnet", "foundation", "pixel"], default="auto", help="Backbone model to evaluate. Use 'auto' to infer from checkpoint. Pass 'foundation' explicitly together with --foundation-name and --foundation-checkpoint.")
+    parser.add_argument("--pixel-pool-size", type=int, default=0,
+                        help="Pixel model only. Must match the value used at training time. "
+                             "Auto-detected from checkpoint flat_head.weight shape when --model auto.")
     parser.add_argument("--foundation-name", choices=["uni", "phikon", "virchow2"], default=None,
                         help="Required when --model foundation. Which pathology SSL encoder was used.")
     parser.add_argument("--foundation-checkpoint", type=str, default=None,
@@ -52,6 +55,10 @@ def parse_args():
     parser.add_argument("--head", choices=["auto", "linear", "mlp"], default="auto", help="Subtype head architecture used when training the checkpoint.")
     parser.add_argument("--weights", type=str, required=True, help="Path to saved model weights.")
     parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="Batch size for validation.")
+    parser.add_argument("--image-size", type=int, default=config.IMAGE_SIZE,
+                        help="Input resolution (H=W). Must match the value used at training time. "
+                             "Default 224; use 448 only for virchow2 checkpoints trained at 448 "
+                             "(timm dynamic_img_size interp on the pos embeds at forward).")
     parser.add_argument("--num-workers", type=int, default=config.NUM_WORKERS,
                         help="DataLoader workers. Pure I/O speed knob; checkpoints unaffected.")
     parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32",
@@ -164,6 +171,10 @@ def _infer_model_from_state_dict(state_dict):
     if not isinstance(state_dict, dict):
         return "resnet"
     keys = state_dict.keys()
+    # Pixel baseline: no learned backbone — `backbone.*` keys are absent entirely.
+    # All other models have at least one `backbone.*` parameter.
+    if not any(k.startswith("backbone.") for k in keys):
+        return "pixel"
     # Phikon (HuggingFace AutoModel wrapped via _PhikonWrap.self.hf)
     if any(k.startswith("backbone.hf.") for k in keys):
         return "foundation"
@@ -180,6 +191,28 @@ def _infer_model_from_state_dict(state_dict):
     if any(k.startswith("backbone.features.") for k in keys):
         return "mobilenet"
     return "resnet"
+
+
+def _detect_pixel_pool_size_from_checkpoint(state_dict, spatial_dim_in_ckpt, image_size):
+    """For a pixel checkpoint, recover pool_size from flat_head.weight column count.
+
+    head_in = feature_dim + spatial_emb_dim
+        spatial_emb_dim = 32 if spatial_encoder is present, else 0
+        feature_dim = 3 * pool_hw * pool_hw
+    If pool_hw == image_size, training used pool_size=0 (no pool). Returns 0 in that case.
+    """
+    if not isinstance(state_dict, dict) or "flat_head.weight" not in state_dict:
+        return 0
+    head_in = int(state_dict["flat_head.weight"].shape[1])
+    spatial_emb_dim = 32 if spatial_dim_in_ckpt and spatial_dim_in_ckpt > 0 else 0
+    feature_dim = head_in - spatial_emb_dim
+    if feature_dim <= 0 or feature_dim % 3 != 0:
+        return 0
+    pool_hw_sq = feature_dim // 3
+    pool_hw = int(pool_hw_sq ** 0.5)
+    if pool_hw * pool_hw != pool_hw_sq:
+        return 0
+    return 0 if pool_hw == image_size else pool_hw
 
 
 def _infer_foundation_name_from_state_dict(state_dict):
@@ -722,6 +755,7 @@ def main():
           f"Shape features: {'ENABLED' if use_shape else 'disabled'}", flush=True)
     print(f"Building loaders (evaluating on '{args.split}' split)...", flush=True)
     _, val_loader, test_loader, lineages, subtype_counts, _ = build_loaders(
+        image_size=args.image_size,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         include_hybrid=args.hybrid,
@@ -761,6 +795,16 @@ def main():
         (SPATIAL_FEATURE_DIM if use_spatial else 0)
         + (SHAPE_FEATURE_DIM if use_shape else 0)
     )
+    # For pixel checkpoints, recover the training-time pool_size from the
+    # flat_head shape so the user doesn't have to remember it.
+    resolved_pixel_pool = args.pixel_pool_size
+    if resolved_model == "pixel" and resolved_pixel_pool == 0:
+        resolved_pixel_pool = _detect_pixel_pool_size_from_checkpoint(
+            state_dict, spatial_dim_for_model, args.image_size,
+        )
+        if resolved_pixel_pool > 0:
+            print(f"Detected pixel pool_size={resolved_pixel_pool} from checkpoint.", flush=True)
+
     model = create_model(
         resolved_model,
         num_lineages=len(lineages),
@@ -775,6 +819,8 @@ def main():
         subtype_ood_class=arch_knobs["subtype_ood_class"],
         spatial_late_dim=arch_knobs["spatial_late_dim"],
         lineage_adapter_dim=arch_knobs["lineage_adapter_dim"],
+        image_size=args.image_size,
+        pixel_pool_size=resolved_pixel_pool,
     )
     # Step 1 — re-apply LoRA wrap if the checkpoint was trained with it. Detected by
     # the presence of `.lora_A` keys in state_dict; alpha is not stored in state_dict

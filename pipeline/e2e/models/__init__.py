@@ -1,4 +1,5 @@
 from .mobilenet_hierarchy import HierarchicalMobileNetV2
+from .pixel_hierarchy import HierarchicalPixelClassifier
 from .resnet_hierarchy import HierarchicalResNet18
 from .vit_hierarchy import HierarchicalViT
 from .foundation_hierarchy import HierarchicalFoundationModel
@@ -7,6 +8,7 @@ MODEL_REGISTRY = {
     "vit": HierarchicalViT,
     "mobilenet": HierarchicalMobileNetV2,
     "resnet": HierarchicalResNet18,
+    "pixel": HierarchicalPixelClassifier,
 }
 
 
@@ -16,7 +18,8 @@ def create_model(model_name: str, num_lineages: int, subtype_counts: list,
                  foundation_freeze: bool = True,
                  head_style: str = "linear", projection_depth: int = 1,
                  subtype_ood_class: bool = False, spatial_late_dim: int = 0,
-                 lineage_adapter_dim: int = 0):
+                 lineage_adapter_dim: int = 0,
+                 image_size: int = 224, pixel_pool_size: int = 0):
     """Create a hierarchical model.
 
     For the standard ImageNet-pretrained backbones (vit/mobilenet/resnet),
@@ -66,6 +69,10 @@ def create_model(model_name: str, num_lineages: int, subtype_counts: list,
     if model_name == "vit":
         return model_class(num_lineages=num_lineages, subtype_counts=subtype_counts,
                            mlp_head=mlp_head, spatial_dim=spatial_dim, **extra_kwargs)
+    if model_name == "pixel":
+        return model_class(num_lineages=num_lineages, subtype_counts=subtype_counts,
+                           mlp_head=mlp_head, spatial_dim=spatial_dim,
+                           pool_size=pixel_pool_size, image_size=image_size)
     # resnet / mobilenet do not yet implement the new knobs; fall back to legacy signature.
     return model_class(num_lineages=num_lineages, subtype_counts=subtype_counts,
                        mlp_head=mlp_head, spatial_dim=spatial_dim)

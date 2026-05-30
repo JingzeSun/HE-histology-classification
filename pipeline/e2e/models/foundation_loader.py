@@ -153,6 +153,12 @@ def _load_virchow2(checkpoint_path):
         embed_dim=1280, depth=32, num_heads=16,
         mlp_ratio=5.3375, reg_tokens=4, global_pool="",
         mlp_layer=SwiGLUPacked, act_layer=nn.SiLU,
+        # dynamic_img_size=True lets the encoder accept inputs other than 224×224
+        # (timm interpolates the pos_embed grid on the fly). No-op at 224; enables
+        # 448-input retraining for the V2-specific resolution lever — ViT-H/14 is
+        # information-bound at 224 (16×16=256 patch tokens) and gains substantially
+        # at 448 (32×32=1024 tokens). Existing 224-trained ckpts still load.
+        dynamic_img_size=True,
     )
 
     if checkpoint_path is None:
