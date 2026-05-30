@@ -11,14 +11,13 @@ demo app that wraps every deployed checkpoint behind a single UI.
 - 🌐 **Code repo:** <https://github.sydney.edu.au/jsun0632/DATA3888-image-13>
 - 🤗 **Model checkpoints (Hugging Face):** <https://huggingface.co/Jsun0632/data3888-image-13>
 
-> ### ▶️ Easiest way to reproduce: open [`reproduce.ipynb`](reproduce.ipynb)
-> A click-through notebook that runs the same steps documented below, in
-> order: **(optional) train** the E2E Phikon model, **pull checkpoints**
-> from Hugging Face if missing, **evaluate**, then **rebuild every report
-> figure — one figure per click**. Section 4 (the figures) needs **no
-> `Data/` and no checkpoints**: it regenerates them from the committed
-> result files. Just open the notebook from the repo root and run top to
-> bottom.
+> **Reproduction notebook.** [`reproduce.ipynb`](reproduce.ipynb) runs the
+> steps documented below in order — optional training of the end-to-end
+> Phikon model, checkpoint retrieval from Hugging Face, evaluation,
+> regeneration of the report figures, and the Streamlit application. The
+> figure stage reproduces from the committed result files and requires
+> neither `Data/` nor the checkpoints. Open the notebook from the
+> repository root and run the cells in order.
 
 ---
 
@@ -516,47 +515,43 @@ python -m app.scripts.sample_demo_images   # writes 3 crops per class into app/a
 
 ## 7. Reproducing report figures
 
-**The report figures regenerate from the committed result files — no
-`Data/`, no checkpoints, just `matplotlib`.** One command rebuilds them
-all and mirrors each into `latex_template/figures/` under its Overleaf
-filename:
+The report figures are regenerated from the result files committed under
+`results/` and `pca/features/`. This requires neither the `Data/` folder
+nor the model checkpoints. A single command rebuilds all of them and
+mirrors each into `latex_template/figures/` under its Overleaf filename:
 
 ```bash
 python scripts/make_all_figures.py
 ```
 
-> Prefer clicking? [`reproduce.ipynb`](reproduce.ipynb) Section 4 runs each
-> of these one figure at a time and shows it inline.
+Each figure is produced directly from the saved result files: the metric
+figures parse the relevant `evaluation_summary.txt` / `summary.json` via
+`scripts/_eval_io.py`, and the PCA figure reads the committed PCA
+coordinates. The figures are therefore generated from the saved results
+rather than from values transcribed by hand. The same steps are available
+cell by cell in [`reproduce.ipynb`](reproduce.ipynb) (Stage 4).
 
-This is the "click of a button" reproduction path: every number is read
-from a saved file under `results/` (each metric figure parses the relevant
-`evaluation_summary.txt` / `summary.json` via `scripts/_eval_io.py`, so the
-figures are generated *directly from the saved results*, not from
-hand-transcribed constants).
-
-| Figure | Producing script | Reads (committed) | Output |
+| Figure | Producing script | Inputs (committed) | Output |
 |---|---|---|---|
-| Fig 1 — Hierarchical pipeline diagram | `scripts/plot_pipeline_figure.py` | — (self-contained) | `latex_template/figures/fig1_hierarchical_pipeline.png` |
-| Fig 2 — Five-model comparison | `scripts/plot_model_comparison.py` | 5× `evaluation_summary.txt` / `summary.json` | `results/findings/model_comparison.png` |
+| Fig 1 — Hierarchical pipeline diagram | `scripts/plot_pipeline_figure.py` | self-contained | `results/findings/fig1_hierarchical_pipeline.png` |
+| Fig 2 — Five-model comparison | `scripts/plot_model_comparison.py` | five `evaluation_summary.txt` / `summary.json` files | `results/findings/model_comparison.png` |
+| Fig 3 — PCA, ViT vs Phikon (immune) | `pca/compare_phikon_vit.py` | `pca/features/immune/`, `pca/features/immune_phikon/` | `pca/plots/immune/12_phikon_vs_vit_scatter.png` |
 | Fig 4 — Cross-model agreement | `scripts/plot_consultation_figures.py` | `results/findings/*/agreement_per_class.csv`, `*/tau_sweep.csv` | `results/findings/per_class_ambiguity.png` |
-| Fig 5 — Gene vs image ceiling | `scripts/plot_gene_vs_image_ceiling.py` | gene + Phikon `evaluation_summary.txt` | `results/findings/gene_vs_image_ceiling.png` |
-| Appendix D — spatial ablation | `scripts/plot_phikon_spatial_ablation.py` | spatial / no-spatial `evaluation_summary.txt` | `results/findings/phikon_spatial_ablation.png` |
+| Fig 5 — Gene baseline vs image ceiling | `scripts/plot_gene_vs_image_ceiling.py` | gene and Phikon `evaluation_summary.txt` | `results/findings/gene_vs_image_ceiling.png` |
+| Appendix D — spatial-feature ablation | `scripts/plot_phikon_spatial_ablation.py` | spatial / no-spatial `evaluation_summary.txt` | `results/findings/phikon_spatial_ablation.png` |
 
-The two figures below recompute from raw embeddings / model weights and
-are **not** part of the one-click build (their committed PNGs are used in
-the report as-is); regenerate them manually only if needed:
+Two figures are not part of this command because they are computed from raw
+images or embeddings rather than from saved metric files. The committed
+PNGs are the versions used in the report; regenerate them only if required:
 
-| Figure | Producing script | Note |
+| Figure | Command | Requirement |
 |---|---|---|
-| Fig 3 — PCA ViT vs Phikon (immune) | `python pca/pca_evaluation.py --lineage immune --features-dir pca/features/immune_phikon --no-tsne` | Replots from the committed `pca/features/*.npy` coordinates |
-| Appendix E — Score-CAM focus | `scripts/evaluate_cam_focus.py` | Needs `Data/` + checkpoints to recompute the CAM overlays |
-| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` (manual) | Text analysis, no figure script |
+| Appendix E — Score-CAM central focus | `python scripts/evaluate_cam_focus.py --pipeline e2e --backbone phikon --data-root Data --save-dir results/findings/cam_focus_phikon` (repeat with `--pipeline flat --backbone vit` and `--pipeline stagewise --backbone resnet` for the other two panels) | `Data/` plus the checkpoints (retrieved automatically via the model registry) |
+| Appendix G — confusion clusters | `results/CONFUSION_CLUSTERS_FINDINGS.md` | Text analysis; no figure script |
 
-> Training and evaluation (§4–§5) reasonably require `Data/`, the
-> checkpoints, and a CUDA environment — per the unit's reproducibility
-> guidance, those may need environment/path adjustment. The **report
-> figures**, however, rebuild from saved results with the single command
-> above.
+Training and evaluation (sections 4–5) require the `Data/` folder, the
+checkpoints, and a CUDA environment, and may need environment or path
+adjustment. The report figures above do not.
 
 ---
 

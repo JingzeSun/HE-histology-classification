@@ -39,19 +39,22 @@ STEPS = [
     ("Fig 5", "Gene-vs-image ceiling",
      [PY, "scripts/plot_gene_vs_image_ceiling.py"],
      ROOT / "results" / "findings" / "gene_vs_image_ceiling.png", "fig5_gene_vs_image.png"),
+    ("Fig 3", "PCA: ViT vs Phikon immune features",
+     [PY, "pca/compare_phikon_vit.py"],
+     ROOT / "pca" / "plots" / "immune" / "12_phikon_vs_vit_scatter.png", "fig3_pca_phikon_vit.png"),
     ("App D", "Phikon spatial-feature ablation (supplementary)",
      [PY, "scripts/plot_phikon_spatial_ablation.py"],
      ROOT / "results" / "findings" / "phikon_spatial_ablation.png", None),
 ]
 
-# Figures that recompute from raw images / model weights — not part of the
-# saved-file one-click build. Their committed PNGs are used as-is.
+# Figures that recompute from raw images and model weights, so they cannot be
+# regenerated from the committed metric files. Their committed PNGs are the
+# versions used in the report; the command below regenerates them only when
+# the Data/ folder and the trained checkpoints are available.
 MANUAL = [
-    ("Fig 3", "PCA ViT vs Phikon (immune)",
-     "python pca/pca_evaluation.py --lineage immune --features-dir pca/features/immune_phikon --no-tsne"
-     "   (replots from committed pca/features/*.npy)"),
-    ("App E", "Score-CAM central-focus",
-     "python scripts/evaluate_cam_focus.py ...   (needs Data/ + checkpoints to recompute CAMs)"),
+    ("App E", "Score-CAM central-focus distributions and exemplars",
+     "python scripts/evaluate_cam_focus.py --pipeline e2e --backbone phikon "
+     "--data-root Data --save-dir results/findings/cam_focus_phikon"),
 ]
 
 
